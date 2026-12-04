@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	entitlements "github.com/kdex-tech/entitlements/go"
 	kdexhttp "github.com/kdex-tech/host-manager/internal/http"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -20,6 +21,9 @@ type CheckRequest struct {
 
 type CheckResponse struct {
 	Passed []string `json:"passed"`
+	// Unsupported lists the check strings /-/check could not evaluate, so a
+	// client can tell them apart from a deny. Omitted when empty.
+	Unsupported []string `json:"unsupported,omitempty"`
 }
 
 func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
@@ -51,38 +55,59 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// /-/check is a batch entitlement-membership test: each check string passes
-	// iff the caller holds a grant satisfying that exact
-	// <resource>:<resourceName>:<verb>, using ordinary entitlement matching. The
-	// check string IS the thing tested -- there is no per-resource branching and
-	// no lookup of a page's or function's declared security. Consulting a
-	// resource's own requirements is the gate's job on the real request; /-/check
-	// only answers "does the caller hold this grant?" (An empty requirement set
-	// reduces VerifyResourceParsedEntitlements to exactly that grant check for
-	// the given verb.)
+	// iff the caller holds a grant satisfying it, using ordinary entitlement
+	// matching. The check string IS the thing tested -- there is no
+	// per-resource branching and no lookup of a page's or function's declared
+	// security. Consulting a resource's own requirements is the gate's job on
+	// the real request; /-/check only answers "does the caller hold this
+	// grant?" Two shapes are evaluated:
+	//
+	//   - <resource>:<resourceName>:<verb>. An empty requirement set reduces
+	//     VerifyResourceParsedEntitlements to exactly that grant check for the
+	//     given verb.
+	//   - contextual, <ctxRes>:<ctxName>@<resource>:<resourceName>:<verb>
+	//     (entitlements 0.7.0), when ValidateEntitlement accepts it. It is
+	//     evaluated by HoldsScope, which verifies it as a requirement exactly
+	//     as the gate does at request time: a flat grant (tags:t:read,
+	//     tags:*:read, tags::all) satisfies vector_stores:vs@tags:t:read; a
+	//     contextual grant never satisfies a flat check; a grant scoped to
+	//     another context name (another store) does not satisfy. A wildcard
+	//     spelled in the CHECK string itself is matched leniently, as on the
+	//     3-part path.
+	//
+	// Anything else -- opaque and short (1- or 2-part) strings, a 4+-part
+	// string ValidateEntitlement rejects (no context, a {placeholder}, a
+	// non-canonically encoded name), a 3-part string whose verify errors -- is
+	// reported in Unsupported, so it is distinguishable from a deny.
 	parsedUserEntitlements := hh.authChecker.GetParsedEntitlements(r.Context())
 	noRequirements := hh.authChecker.ParseRequirements(nil)
 	passed := []string{}
+	var unsupported []string
 
 	for _, check := range req.Checks {
 		parts := strings.Split(check, ":")
-		if len(parts) != 3 {
-			continue // Invalid format
-		}
-
-		resource := parts[0]
-		resourceName := parts[1]
-		verb := parts[2]
-
-		authorized, err := hh.authChecker.VerifyResourceParsedEntitlements(
-			resource, resourceName, parsedUserEntitlements, noRequirements, verb)
-
-		if err == nil && authorized {
-			passed = append(passed, check)
+		switch {
+		case len(parts) == 3:
+			authorized, err := hh.authChecker.VerifyResourceParsedEntitlements(
+				parts[0], parts[1], parsedUserEntitlements, noRequirements, parts[2])
+			if err != nil {
+				unsupported = append(unsupported, check)
+			} else if authorized {
+				passed = append(passed, check)
+			}
+		case len(parts) >= 4 && entitlements.ValidateEntitlement(check) == nil:
+			// ValidateEntitlement accepts a 4+-part string only in contextual
+			// form; any other shape is too_many_segments.
+			if hh.authChecker.HoldsScope(r.Context(), check) {
+				passed = append(passed, check)
+			}
+		default:
+			unsupported = append(unsupported, check)
 		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	err := json.NewEncoder(w).Encode(CheckResponse{Passed: passed})
+	err := json.NewEncoder(w).Encode(CheckResponse{Passed: passed, Unsupported: unsupported})
 	if err != nil {
 		log.Error(err, "failed to encode check response")
 	}

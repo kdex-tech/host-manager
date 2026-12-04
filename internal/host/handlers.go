@@ -577,12 +577,23 @@ func (hh *HostHandler) checkHandler(mux *http.ServeMux, registeredPaths map[stri
 													Type: &openapi.Types{openapi.TypeArray},
 												},
 											},
+											"unsupported": &openapi.SchemaRef{
+												Value: &openapi.Schema{
+													Description: "Check strings that could not be evaluated (opaque, short, malformed or non-canonical), as distinct from a deny. Omitted when empty.",
+													Items: &openapi.SchemaRef{
+														Value: &openapi.Schema{
+															Type: &openapi.Types{openapi.TypeString},
+														},
+													},
+													Type: &openapi.Types{openapi.TypeArray},
+												},
+											},
 										},
 										Type: &openapi.Types{openapi.TypeObject},
 									},
 									[]string{"application/json"},
 								),
-								Description: new("Subset of resource identifiers that passed the check"),
+								Description: new("Subset of resource identifiers that passed the check, plus any that could not be evaluated"),
 							}),
 							openapi.WithStatus(400, &openapi.ResponseRef{
 								Ref: ko.RespRefBadRequest,

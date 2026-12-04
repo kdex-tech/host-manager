@@ -88,6 +88,10 @@ func TestHostHandler_CheckHandler(t *testing.T) {
 
 			assert.Equal(t, http.StatusOK, w.Code)
 
+			var raw map[string]json.RawMessage
+			assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &raw))
+			assert.NotContains(t, raw, "unsupported", "every check here is evaluable")
+
 			var resp CheckResponse
 			err := json.NewDecoder(w.Body).Decode(&resp)
 			assert.NoError(t, err)
@@ -166,6 +170,153 @@ func TestCheck_TestsChecksAgainstUserEntitlementsOnly(t *testing.T) {
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 
 	assert.ElementsMatch(t, want, resp.Passed)
+}
+
+// checkWire is the /-/check response as a client sees it on the wire. Decoding
+// into it (rather than CheckResponse) lets the tests distinguish an absent
+// "unsupported" key from an empty one.
+type checkWire struct {
+	Passed      []string  `json:"passed"`
+	Unsupported *[]string `json:"unsupported"`
+}
+
+// runRealCheck POSTs checks to /-/check as a caller holding held, against the
+// REAL authorization checker, and returns the decoded response plus the raw
+// JSON body.
+func runRealCheck(t *testing.T, held, checks []string) (checkWire, map[string]json.RawMessage) {
+	t.Helper()
+
+	cacheManager, err := cache.NewCacheManager("", "foo", nil)
+	require.NoError(t, err)
+	hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
+	hh.authChecker = auth.NewAuthorizationChecker(nil, logr.Discard())
+
+	reqBody, err := json.Marshal(CheckRequest{Checks: checks})
+	require.NoError(t, err)
+	req := httptest.NewRequest("POST", "/-/check", bytes.NewBuffer(reqBody))
+	req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{
+		"sub":          "alice",
+		"entitlements": held,
+	}))
+	w := httptest.NewRecorder()
+
+	hh.CheckHandler(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	body := w.Body.Bytes()
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body, &raw))
+	var resp checkWire
+	require.NoError(t, json.Unmarshal(body, &resp))
+	require.NotNil(t, resp.Passed, "passed must be a non-nil array")
+	return resp, raw
+}
+
+func unsupportedOf(resp checkWire) []string {
+	if resp.Unsupported == nil {
+		return nil
+	}
+	return *resp.Unsupported
+}
+
+// TestCheck_ContextualChecksUseGateMatching pins #310: a contextual check
+// string (<ctxRes>:<ctxName>@<res>:<name>:<verb>) is evaluated with the same
+// request-time matching the gate uses, instead of being silently dropped. A
+// flat grant satisfies a contextual check; a grant scoped to another store, a
+// different tag or a different verb does not. Every row's check is evaluable,
+// so "unsupported" must be absent from the JSON whether it passes or not.
+func TestCheck_ContextualChecksUseGateMatching(t *testing.T) {
+	const (
+		ctxCheck  = "vector_stores:vs_a@tags:vis%3Asecret:read"
+		ctxAllTag = "vector_stores:vs_a@tags::read"
+		flatCheck = "tags:vis%3Asecret:read"
+	)
+
+	tests := []struct {
+		name  string
+		held  []string
+		check string
+		pass  bool
+	}{
+		// The contextual tag check is satisfied by...
+		{"flat exact grant", []string{"tags:vis%3Asecret:read"}, ctxCheck, true},
+		{"flat star-name grant", []string{"tags:*:read"}, ctxCheck, true},
+		{"flat all grant", []string{"tags::all"}, ctxCheck, true},
+		{"contextual exact grant", []string{ctxCheck}, ctxCheck, true},
+		{"contextual all-tags grant on the store", []string{"vector_stores:vs_a@tags::read"}, ctxCheck, true},
+		{"contextual wildcard store and tag", []string{"vector_stores:*@tags:*:read"}, ctxCheck, true},
+
+		// ...and NOT by:
+		{"contextual grant on another store", []string{"vector_stores:vs_b@tags:vis%3Asecret:read"}, ctxCheck, false},
+		{"flat grant on another tag", []string{"tags:other:read"}, ctxCheck, false},
+		{"contextual grant with another verb", []string{"vector_stores:vs_a@tags:vis%3Asecret:write"}, ctxCheck, false},
+		{"nothing relevant", []string{"pages:/home:read"}, ctxCheck, false},
+
+		// The store-wide contextual check.
+		{"all-tags check, contextual all-tags grant", []string{ctxAllTag}, ctxAllTag, true},
+		{"all-tags check, flat all-tags grant", []string{"tags::read"}, ctxAllTag, true},
+
+		// A contextual grant never satisfies a flat check.
+		{"flat check, contextual-only grant", []string{ctxCheck}, flatCheck, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, raw := runRealCheck(t, tt.held, []string{tt.check})
+			if tt.pass {
+				assert.Equal(t, []string{tt.check}, resp.Passed)
+			} else {
+				assert.Empty(t, resp.Passed)
+			}
+			assert.NotContains(t, raw, "unsupported", "an evaluated check is never unsupported")
+		})
+	}
+}
+
+// TestCheck_Issue310Repro is the exact reproduction from #310: an admin holding
+// vector_stores::all and tags::all passes all four checks, the two contextual
+// ones included.
+func TestCheck_Issue310Repro(t *testing.T) {
+	const vs = "vs_be8456105f3e42318e3fc2e6c6d1d70e"
+	checks := []string{
+		"tags:vis%3Asecret:read",
+		"vector_stores:" + vs + "@tags:vis%3Asecret:read",
+		"vector_stores:" + vs + "@tags::read",
+		"vector_stores:" + vs + ":access_control_config",
+	}
+
+	resp, raw := runRealCheck(t, []string{"vector_stores::all", "tags::all"}, checks)
+
+	assert.ElementsMatch(t, checks, resp.Passed)
+	assert.NotContains(t, raw, "unsupported")
+}
+
+// TestCheck_UnsupportedChecksAreReported pins #310 ask 2: a check string the
+// endpoint can't evaluate is listed under "unsupported", distinguishable from
+// a deny, and never appears in "passed" -- even for a caller holding every
+// grant that could plausibly match it.
+func TestCheck_UnsupportedChecksAreReported(t *testing.T) {
+	held := []string{
+		"email",
+		"pages::all",
+		"vector_stores::all",
+		"tags::all",
+		"a:b:c:d",
+	}
+	unsupported := []string{
+		"email",                             // opaque: not evaluated by /-/check
+		"pages:read",                        // 2-part short form: not evaluated
+		"vector_stores:{vs}@tags:t:read",    // placeholder: not a concrete grant
+		"vector_stores:vs_a@tags:café:read", // non-canonically encoded name
+		"a:b:c:d",                           // 4 parts, no context '@'
+		"pages::read",                       // 3-part, verify errors on empty name
+	}
+	evaluable := "vector_stores:vs_a@tags:t:read"
+
+	resp, _ := runRealCheck(t, held, append(append([]string{}, unsupported...), evaluable))
+
+	assert.Equal(t, []string{evaluable}, resp.Passed)
+	assert.ElementsMatch(t, unsupported, unsupportedOf(resp))
 }
 
 type checkAuthChecker struct {
