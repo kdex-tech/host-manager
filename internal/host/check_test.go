@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	entitlements "github.com/kdex-tech/entitlements/go"
@@ -430,6 +432,67 @@ func TestCheck_ParsesEntitlementsOncePerRequest(t *testing.T) {
 	var resp checkWire
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, []string{"vector_stores:vs_a@tags:t0:read"}, resp.Passed)
+}
+
+// blockingWriter is a ResponseWriter whose Write signals entered and then
+// blocks until release is closed -- a client that stops reading.
+type blockingWriter struct {
+	header  http.Header
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingWriter) Header() http.Header { return b.header }
+func (b *blockingWriter) WriteHeader(int)     {}
+func (b *blockingWriter) Write(p []byte) (int, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return len(p), nil
+}
+
+// TestCheck_DoesNotWriteUnderTheHostLock pins #310 quad M3: CheckHandler
+// releases hh.mu before writing the response, so a slow client can't hold
+// the host's read lock and stall SetHost's write lock.
+func TestCheck_DoesNotWriteUnderTheHostLock(t *testing.T) {
+	for name, checker := range map[string]any{
+		"real checker": auth.NewAuthorizationChecker(nil, logr.Discard()),
+		"auth off":     nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cacheManager, err := cache.NewCacheManager("", "foo", nil)
+			require.NoError(t, err)
+			hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
+			if checker != nil {
+				hh.authChecker = checker.(*auth.AuthorizationChecker)
+			}
+
+			reqBody, err := json.Marshal(CheckRequest{Checks: []string{"tags:t:read"}})
+			require.NoError(t, err)
+			req := httptest.NewRequest("POST", "/-/check", bytes.NewBuffer(reqBody))
+			w := &blockingWriter{header: http.Header{}, entered: make(chan struct{}), release: make(chan struct{})}
+
+			done := make(chan struct{})
+			go func() { defer close(done); hh.CheckHandler(w, req) }()
+			defer func() { close(w.release); <-done }()
+
+			select {
+			case <-w.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler never wrote")
+			}
+
+			locked := make(chan struct{})
+			go func() { hh.mu.Lock(); close(locked); hh.mu.Unlock() }()
+			select {
+			case <-locked:
+			case <-time.After(2 * time.Second):
+				// The deferred release unblocks the writer, so the lock
+				// goroutine still finishes.
+				t.Error("hh.mu is still held while the response is written")
+			}
+		})
+	}
 }
 
 type checkAuthChecker struct {

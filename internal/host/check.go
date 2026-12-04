@@ -55,10 +55,17 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 
 	log := logf.FromContext(r.Context())
 
+	// Hold hh.mu only to read the checker. SetHost replaces hh.authChecker
+	// wholesale with a freshly built one and nothing mutates a checker after
+	// construction (its parse cache is internally locked), so the local stays
+	// valid after RUnlock -- and the response is never written under the lock.
 	hh.mu.RLock()
-	defer hh.mu.RUnlock()
+	checker := hh.authChecker
+	hh.mu.RUnlock()
 
-	if hh.authChecker == nil {
+	w.Header().Set("Content-Type", "application/json")
+
+	if checker == nil {
 		// If auth is disabled, return empty or all?
 		// Usually if checker is nil, auth is disabled and everything passes.
 		// However, KDex tech usually requires explicit grants.
@@ -96,8 +103,8 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// reported in Unsupported, so it is distinguishable from a deny. So is a
 	// string over maxCheckStringBytes or past the maxCheckStrings-th check,
 	// truncated and never parsed.
-	parsedUserEntitlements := hh.authChecker.GetParsedEntitlements(r.Context())
-	noRequirements := hh.authChecker.ParseRequirements(nil)
+	parsedUserEntitlements := checker.GetParsedEntitlements(r.Context())
+	noRequirements := checker.ParseRequirements(nil)
 	passed := []string{}
 	var unsupported []string
 
@@ -110,7 +117,7 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(check, ":")
 		switch {
 		case len(parts) == 3:
-			authorized, err := hh.authChecker.VerifyResourceParsedEntitlements(
+			authorized, err := checker.VerifyResourceParsedEntitlements(
 				parts[0], parts[1], parsedUserEntitlements, noRequirements, parts[2])
 			if err != nil {
 				unsupported = append(unsupported, check)
@@ -120,7 +127,7 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 		case len(parts) >= 4 && entitlements.ValidateEntitlement(check) == nil:
 			// ValidateEntitlement accepts a 4+-part string only in contextual
 			// form; any other shape is too_many_segments.
-			if hh.authChecker.HoldsScopeParsed(parsedUserEntitlements, check) {
+			if checker.HoldsScopeParsed(parsedUserEntitlements, check) {
 				passed = append(passed, check)
 			}
 		default:
@@ -128,7 +135,6 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	err := json.NewEncoder(w).Encode(CheckResponse{Passed: passed, Unsupported: unsupported})
 	if err != nil {
 		log.Error(err, "failed to encode check response")
