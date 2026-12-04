@@ -221,7 +221,7 @@ func TestAllGrantTypes_CarryEntitlements(t *testing.T) {
 	})
 
 	t.Run("refresh_token", func(t *testing.T) {
-		ts, _, err := ex.mintTokensFromSubject("alice", "sim-launcher", "entitlements", AuthMethodOAuth2, nil)
+		ts, _, err := ex.mintTokensFromSubject(context.Background(), "alice", "sim-launcher", "entitlements", AuthMethodOAuth2, nil)
 		require.NoError(t, err)
 		assertEntitlements(t, "refresh_token", ts.AccessToken)
 	})

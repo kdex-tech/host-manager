@@ -79,6 +79,8 @@ type Exchanger struct {
 	// (Valkey) so a key recorded on one replica binds on every other. See
 	// binding_key_record.go and kdex-tech/host-manager#312.
 	bindingKeyCache cache.Cache
+	// bindingKeyMemo is this replica's memo of bindingKeyCache reads (#312).
+	bindingKeyMemo *bindingKeyMemo
 	// subjectResolveCache briefly memoizes the password-less backend claim
 	// resolve backend claim the token bridge does per request, so a burst of
 	// PAT/OAuth calls from one subject doesn't hit the backend every time. Short
@@ -283,6 +285,7 @@ func NewExchanger(
 		ex.authCodeCache = newUncycledCache(cacheManager, "auth-codes", authCodeTTL)
 		// The binding-key record. See #312.
 		ex.bindingKeyCache = newBindingKeyCache(cacheManager, cfg)
+		ex.bindingKeyMemo = newBindingKeyMemo()
 		// Short-lived memoization of the token-bridge backend claim resolve. See #138.
 		ex.subjectResolveCache = newUncycledCache(cacheManager, "subject-resolve", subjectResolveCacheTTL)
 		// Browser-session grant cache + its generation key. See #203.
@@ -541,11 +544,12 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken, targetAudience string) (T
 	// through the host ClaimMappings mapper (below) then folds a backend/mapper
 	// grant into entitlements exactly as the proxy FAT and refresh mints do.
 	// See kdex-tech/host-manager#206 quad (DI-2).
-	// The binding key is the sub here, never a RoleBindingClaim resolution:
-	// a DELIBERATE scope limit, not a claim-availability gap -- a FAT can
-	// carry `email`. RoleBindingClaim v1 is scoped to login/refresh/auth-code
-	// (the paths that replay a login-time IdP-claims snapshot). The kind is
-	// the one the FAT carries, and the exchanged token carries it on (#255).
+	// The binding key is never resolved from the FAT's own claims: a FAT is
+	// mapper-shaped, so its `email` may be the host's output (#311). A User
+	// binds instead on the key the user's last login or refresh recorded,
+	// else the sub, as the PAT the FAT may have come from does
+	// (RecordedBindingSubject, #312). The kind is the one the FAT carries,
+	// and the exchanged token carries it on (#255).
 	kind := e.ContextSubjectKind(AuthContext(claims))
 	// The veto (#255): a FAT whose kind current config contradicts (its
 	// client since removed, or a User named like a client), or issued before
@@ -554,7 +558,11 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken, targetAudience string) (T
 	if err := e.VetoCredential(sub, kind, issuedAtOf(AuthContext(claims)), SiteTokenExchange); err != nil {
 		return TokenSet{}, fmt.Errorf("invalid subject_token: %w", err)
 	}
-	roles, ents, backend, rerr := e.subjectSigningContext(sub, BindingSubject{Key: sub, Kind: kind, Site: SiteTokenExchange})
+	bs, err := e.RecordedBindingSubject(sub, kind, SiteTokenExchange)
+	if err != nil {
+		return TokenSet{}, fmt.Errorf("invalid subject_token: %w", err)
+	}
+	roles, ents, backend, rerr := e.subjectSigningContext(sub, bs)
 	if rerr != nil {
 		return TokenSet{}, fmt.Errorf("%w: failed to resolve entitlements for %s: %v", ErrServerError, sub, rerr)
 	}
@@ -901,6 +909,9 @@ func (e *Exchanger) ExchangeToken(ctx context.Context, oidcTokens OIDCExchange) 
 		}
 	}
 
+	// The login is accepted and minted: only now is its binding key the
+	// user's last (#312).
+	e.recordBindingKey(ctx, sub, bs)
 	e.eventDispatcher.NotifyLoginSuccess(ctx, loginPayload(EventLogin, signingContext, sub, "", grantedScope, string(AuthMethodOIDC)))
 	return ts, nil
 }
@@ -1460,6 +1471,9 @@ func (e *Exchanger) LoginLocal(ctx context.Context, username, password, scope, c
 		}
 	}
 
+	// A password login has no IdP claims, so its binding key is the sub: it
+	// tombstones the record, and the user's last login wins (#312).
+	e.recordBindingKey(ctx, sub, BindingSubject{Key: sub, Kind: kdexv1alpha1.SubjectKindUser, Site: SiteLocalLogin})
 	e.eventDispatcher.NotifyLoginSuccess(ctx, payload())
 	return ts, nil
 }
@@ -1884,7 +1898,7 @@ func (e *Exchanger) RedeemRefreshToken(ctx context.Context, tokenID, clientID st
 	// infrastructure failures, exactly as mintTokensFromCode does, so the
 	// classification is a property of the function that knows what failed
 	// rather than of this one caller. %w keeps the mark in the chain.
-	ts, refreshSigningContext, err := e.mintTokensFromSubject(claims.Subject, claims.ClientID, claims.Scope, claims.AuthMethod, idpClaims)
+	ts, refreshSigningContext, err := e.mintTokensFromSubject(ctx, claims.Subject, claims.ClientID, claims.Scope, claims.AuthMethod, idpClaims)
 	if err != nil {
 		return failed("failed to mint tokens from refresh: %w", err)
 	}
@@ -2333,6 +2347,8 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 		}
 	}
 
+	// Minted: record the key the redemption resolved (#312).
+	e.recordBindingKey(ctx, claims.Subject, bs)
 	return ts, nil
 }
 
@@ -2355,7 +2371,7 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 // payload (loginPayload) out of the SAME re-resolved grant that was actually
 // minted, rather than the stale RefreshTokenClaims snapshot -- see the
 // design spec's "rich for login/session-refresh".
-func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authMethod AuthMethod, idpClaims jwt.MapClaims) (TokenSet, jwt.MapClaims, error) {
+func (e *Exchanger) mintTokensFromSubject(ctx context.Context, subject, clientID, scope string, authMethod AuthMethod, idpClaims jwt.MapClaims) (TokenSet, jwt.MapClaims, error) {
 	// As in mintTokensFromCode: subject is an input, so every failure below
 	// can be attributed. See kdex-tech/host-manager#158.
 	failed := func(format string, args ...any) (TokenSet, jwt.MapClaims, error) {
@@ -2424,6 +2440,9 @@ func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authM
 		}
 	}
 
+	// Minted: record the key the refresh resolved (#312). ctx is the
+	// request's.
+	e.recordBindingKey(ctx, subject, bs)
 	return TokenSet{
 		AccessToken: accessToken,
 		IDToken:     idToken,
@@ -2582,19 +2601,10 @@ func (e *Exchanger) authCodeIdentityClaims(snapshot jwt.MapClaims) jwt.MapClaims
 	return identity
 }
 
-// mappedBindingClaims returns the claims the role-binding key depends on
-// that a host ClaimMappings rule writes, which authCodeIdentityClaims
-// therefore never carries: the RoleBindingClaim itself, and email_verified
-// when binding on a verified email. Empty when binding on `sub`.
+// mappedBindingClaims is the host's Config.bindingClaimsMapped: the claims
+// the role-binding key depends on that a ClaimMappings rule writes.
 func (e *Exchanger) mappedBindingClaims() []string {
-	mapped := e.config.ClaimMappingTargets()
-	var hit []string
-	for _, c := range bindingKeyInputs(e.config.OIDC.RoleBindingClaim, e.config.OIDC.RequireEmailVerified) {
-		if _, target := mapped[c]; target {
-			hit = append(hit, c)
-		}
-	}
-	return hit
+	return e.config.bindingClaimsMapped()
 }
 
 // lineageIDPClaims is the claim set a refresh replays from its record. An

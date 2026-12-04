@@ -59,22 +59,43 @@ type siteSpec struct {
 	// so its role-binding lines are written at V(3) rather than V(2), as the
 	// signer splits V(2)/V(3).
 	perRequest bool
+	// bindingKey is the site's part in the binding-key record (#312):
+	// whether it writes it, reads it, or neither.
+	bindingKey bindingKeyRole
 }
+
+// bindingKeyRole is a site's part in the binding-key record
+// (binding_key_record.go).
+type bindingKeyRole int
+
+const (
+	// bindingKeyNone: the site neither writes nor reads the record.
+	bindingKeyNone bindingKeyRole = iota
+	// bindingKeyRecords: the site resolves a user's binding key from IdP
+	// claims, or is a password login that has none, and writes what it
+	// resolved once its login or mint has succeeded.
+	bindingKeyRecords
+	// bindingKeyReads: the site holds no IdP claims and binds a User on the
+	// recorded key (RecordedBindingSubject).
+	bindingKeyReads
+)
 
 // allSites is every site, the one list of them: the structural test ranges
 // over it, and bindingLogLevel is derived from it. See
 // kdex-tech/host-manager#255.
 var allSites = []siteSpec{
-	{name: SiteLocalLogin, resolvesRoles: true},
-	{name: SiteOIDCLogin, resolvesRoles: true},
-	{name: SiteAuthCode, resolvesRoles: true},
-	{name: SiteRefresh, resolvesRoles: true},
+	{name: SiteLocalLogin, resolvesRoles: true, bindingKey: bindingKeyRecords},
+	{name: SiteOIDCLogin, resolvesRoles: true, bindingKey: bindingKeyRecords},
+	{name: SiteAuthCode, resolvesRoles: true, bindingKey: bindingKeyRecords},
+	{name: SiteRefresh, resolvesRoles: true, bindingKey: bindingKeyRecords},
+	// Not a recording site: it re-resolves from a session token the host's
+	// ClaimMappings shaped.
 	{name: SiteSessionGrantRefresh, resolvesRoles: true, perRequest: true},
 	{name: SiteClientCredentials, resolvesRoles: true},
-	{name: SiteTokenExchange, resolvesRoles: true},
-	{name: SiteHostPAT, resolvesRoles: true, perRequest: true},
-	{name: SiteProxyPAT, resolvesRoles: true, perRequest: true},
-	{name: SiteWhoami, resolvesRoles: true, perRequest: true},
+	{name: SiteTokenExchange, resolvesRoles: true, bindingKey: bindingKeyReads},
+	{name: SiteHostPAT, resolvesRoles: true, perRequest: true, bindingKey: bindingKeyReads},
+	{name: SiteProxyPAT, resolvesRoles: true, perRequest: true, bindingKey: bindingKeyReads},
+	{name: SiteWhoami, resolvesRoles: true, perRequest: true, bindingKey: bindingKeyReads},
 	{name: SiteHostJWT, perRequest: true},
 	{name: SiteAPITokenVerify, perRequest: true},
 	{name: SiteAPITokenMint},
@@ -91,6 +112,16 @@ var siteLogLevels = func() map[string]int {
 		}
 	}
 	return levels
+}()
+
+// bindingKeySites is each site's part in the binding-key record, from
+// allSites; a name allSites does not list is bindingKeyNone.
+var bindingKeySites = func() map[string]bindingKeyRole {
+	roles := make(map[string]bindingKeyRole, len(allSites))
+	for _, s := range allSites {
+		roles[s.name] = s.bindingKey
+	}
+	return roles
 }()
 
 // bindingLogLevel is the role-binding verbosity of a site's lines: V(3) for

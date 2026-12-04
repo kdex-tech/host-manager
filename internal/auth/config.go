@@ -137,6 +137,11 @@ type Config struct {
 	ClaimMappings []dmapper.MappingRule
 	// claimMappingTargets caches ClaimMappingTargets for ClaimMappings.
 	claimMappingTargets map[string]struct{}
+	// mappedBindingClaims caches bindingClaimsMapped, valid while
+	// mappedBindingClaimsCached: Build sets both once ClaimMappings and the
+	// OIDC binding rule are known, and setClaimMappings drops them.
+	mappedBindingClaims       []string
+	mappedBindingClaimsCached bool
 
 	// ClaimMapper is ClaimMappings compiled once, retained so any reader of an
 	// auth context can apply the SAME enrichment the session-token signer does.
@@ -172,6 +177,39 @@ func (c *Config) ClaimMappingTargets() map[string]struct{} {
 func (c *Config) setClaimMappings(rules []dmapper.MappingRule) {
 	c.ClaimMappings = rules
 	c.claimMappingTargets = claimMappingTargets(rules)
+	c.mappedBindingClaims, c.mappedBindingClaimsCached = nil, false
+}
+
+// bindingClaimsMapped returns the claims the role-binding key depends on
+// that a host ClaimMappings rule writes, which authCodeIdentityClaims
+// therefore never carries: the RoleBindingClaim itself, and email_verified
+// when binding on a verified email. Empty when binding on `sub`. Computed
+// once by Build (cacheMappedBindingClaims), since every claim-less request
+// asks (bindingKeyRecordable); a Config assembled without it (a test
+// literal) computes it per call. The returned slice is shared: callers must
+// not modify it.
+func (c *Config) bindingClaimsMapped() []string {
+	if c.mappedBindingClaimsCached {
+		return c.mappedBindingClaims
+	}
+	return c.computeMappedBindingClaims()
+}
+
+func (c *Config) computeMappedBindingClaims() []string {
+	mapped := c.ClaimMappingTargets()
+	var hit []string
+	for _, claim := range bindingKeyInputs(c.OIDC.RoleBindingClaim, c.OIDC.RequireEmailVerified) {
+		if _, target := mapped[claim]; target {
+			hit = append(hit, claim)
+		}
+	}
+	return hit
+}
+
+// cacheMappedBindingClaims computes bindingClaimsMapped once, after
+// ClaimMappings and the OIDC binding rule are set.
+func (c *Config) cacheMappedBindingClaims() {
+	c.mappedBindingClaims, c.mappedBindingClaimsCached = c.computeMappedBindingClaims(), true
 }
 
 func claimMappingTargets(rules []dmapper.MappingRule) map[string]struct{} {
@@ -391,6 +429,7 @@ func (cb *ConfigBuilder) Build(auth *kdexv1alpha1.Auth) (*Config, error) {
 		if err := cb.applyOIDC(cfg, auth); err != nil {
 			return nil, err
 		}
+		cfg.cacheMappedBindingClaims()
 	}
 
 	if auth != nil && auth.DynamicClientRegistration != nil {

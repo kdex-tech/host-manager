@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -260,8 +261,9 @@ func TestBindingKeyRecord_AuthCodeAndRefreshRecord(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, patRoles(t, ex, pat, SiteProxyPAT), "acme-admin", "the redemption recorded the key")
 
-	// Drop the record; the refresh writes it again.
-	require.NoError(t, ex.bindingKeyCache.Delete(ctx, rbcOpaqueSub))
+	// Tombstone the record; the refresh writes it again.
+	require.NoError(t, ex.bindingKeyCache.Set(ctx, rbcOpaqueSub, ""))
+	ex.bindingKeyMemo.forget(rbcOpaqueSub)
 	require.NotContains(t, patRoles(t, ex, pat, SiteProxyPAT), "acme-admin")
 	_, err = ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
 	require.NoError(t, err)
@@ -269,8 +271,8 @@ func TestBindingKeyRecord_AuthCodeAndRefreshRecord(t *testing.T) {
 }
 
 // An auth-code session whose binding claim a ClaimMappings rule writes binds
-// on `sub` (#311), so it records nothing; and a record such a host still
-// holds is not read.
+// on `sub` (#311), so it records nothing but a tombstone; and a record such
+// a host still holds is not read.
 func TestBindingKeyRecord_AuthCodeMappedClaimRecordsNothing(t *testing.T) {
 	ctx := context.Background()
 	ex := newAuthCodeRBCExchanger(t, "binding-key-record-authcode-mapped", time.Hour, mappingWrites("email"))
@@ -280,9 +282,9 @@ func TestBindingKeyRecord_AuthCodeMappedClaimRecordsNothing(t *testing.T) {
 		"email": rbcEmail, "email_verified": true,
 	}), rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
-	_, found, _, err := ex.bindingKeyCache.Get(ctx, rbcOpaqueSub)
+	got, _, _, err := ex.bindingKeyCache.Get(ctx, rbcOpaqueSub)
 	require.NoError(t, err)
-	assert.False(t, found, "nothing is recorded")
+	assert.Empty(t, got, "nothing but a tombstone is recorded")
 
 	require.NoError(t, ex.bindingKeyCache.Set(ctx, rbcOpaqueSub, rbcEmail))
 	assert.NotContains(t, patRoles(t, ex, pat, SiteProxyPAT), "acme-admin", "a planted record is not read")
@@ -316,11 +318,12 @@ func (failingBindingKeyCache) Set(context.Context, string, string, ...cache.SetO
 	return errCacheBackendDown
 }
 
-// A store that fails binds the PAT on its sub, and says so at V(1) under the
-// site, naming neither the key nor the sub. A failed write does not fail the
+// A store that fails binds the PAT on its sub, and says so at V(0) under the
+// site, once per backoff window (TestBindingKeyMemo_BackoffAfterAnError),
+// naming neither the key nor the sub. A failed write does not fail the
 // login.
 func TestBindingKeyRecord_StoreErrorBindsOnSub(t *testing.T) {
-	logs := captureRoleBindingLog(t, 1)
+	logs := captureRoleBindingLog(t, 0)
 	cm, err := cache.NewCacheManager("", "binding-key-record-error", nil)
 	require.NoError(t, err)
 	f := newRecordFixture(t, cm, nil)
@@ -331,9 +334,10 @@ func TestBindingKeyRecord_StoreErrorBindsOnSub(t *testing.T) {
 
 	for _, site := range patSites {
 		assert.NotContains(t, patRoles(t, f.ex, f.userPAT(t, rbcOpaqueSub), site), "acme-admin", site)
-		assert.Contains(t, logs.String(), `"site"="`+site+`"`)
 	}
-	assert.Contains(t, logs.String(), "failed to read the recorded role-binding key")
+	assert.Contains(t, logs.String(), `"site"="`+patSites[0]+`"`)
+	assert.Equal(t, 1, strings.Count(logs.String(), "failed to read the recorded role-binding key"),
+		"the second read is backed off")
 	assert.NotContains(t, logs.String(), rbcEmail)
 	assert.NotContains(t, logs.String(), rbcOpaqueSub)
 }

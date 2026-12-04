@@ -295,13 +295,14 @@ func (e *Exchanger) IsConfiguredClient(id string) bool {
 // under site, at the site's role-binding level, and refuses an identity
 // named like a client (#243). Every site that issues or re-resolves a user
 // identity from its claims goes through it, so none can resolve bindings
-// without the guard, or with a kind other than User. At a recording site
-// (the OIDC login, an auth-code redemption, a refresh) it then records the
-// key it resolved for sub (recordBindingKey).
+// without the guard, or with a kind other than User. It resolves only, and
+// writes nothing: a recording site (bindingKeyRecords) records the key it
+// returns once its login is accepted and its mint has succeeded
+// (recordBindingKey).
 //
-// A site that holds no claims (a PAT path, whoami) cannot resolve the key
-// and does not come here: it reads the recorded key back through
-// RecordedBindingSubject, which keeps the same guard. See #312.
+// A site that holds no claims (a PAT path, a token exchange, whoami)
+// cannot resolve the key and does not come here: it reads the recorded key
+// back through RecordedBindingSubject, which keeps the same guard. See #312.
 func (e *Exchanger) userBindingSubject(claims jwt.MapClaims, sub, site string) (BindingSubject, error) {
 	bindingKey := resolveBindingKey(claims, sub, e.config.OIDC.RoleBindingClaim, e.config.OIDC.RequireEmailVerified)
 	if log := bindingKeyLog.V(bindingLogLevel(site)); log.Enabled() {
@@ -309,11 +310,7 @@ func (e *Exchanger) userBindingSubject(claims jwt.MapClaims, sub, site string) (
 			bindingKeyLogKV(claims, sub, bindingKey, e.config.OIDC.RoleBindingClaim, e.config.OIDC.RequireEmailVerified)...)...)
 	}
 	bs := BindingSubject{Key: bindingKey, Kind: kdexv1alpha1.SubjectKindUser, Site: site}
-	if err := e.refuseClientNamedIdentity(sub, bindingKey); err != nil {
-		return bs, err
-	}
-	e.recordBindingKey(sub, bs)
-	return bs, nil
+	return bs, e.refuseClientNamedIdentity(sub, bindingKey)
 }
 
 // refuseClientNamedIdentity refuses a user identity whose sub or role-binding

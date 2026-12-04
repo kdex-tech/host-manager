@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/kdex-tech/host-manager/internal/cache"
@@ -13,50 +14,60 @@ import (
 
 // The binding-key record (#312). A user's role-binding key comes from IdP
 // claims (resolveBindingKey), which only the sites holding them can compute:
-// the OIDC login, an authorization-code redemption and a refresh. A PAT and
-// whoami hold none, so they bound on the opaque sub, and a user whose
-// KDexRoleBinding names their email held its roles in the browser and lost
-// them on every API key. Each of those three sites therefore records, per
-// sub, the key it resolved, in the host's shared auth store; the claim-less
-// sites read it back (recordedBindingKey).
+// the OIDC login, an authorization-code redemption and a refresh. A PAT,
+// whoami and a token exchange hold none, so they bound on the opaque sub,
+// and a user whose KDexRoleBinding names their email held its roles in the
+// browser and lost them on every API key. The sites that resolve the key
+// therefore record it, per sub, in the host's shared auth store, and the
+// claim-less sites read it back (recordedBindingKey). Which site does which
+// is in allSites (bindingKeyRole).
 //
 //   - The value is the binding key alone, keyed on the sub, in a cache
 //     namespaced per host by the cache manager. Nothing else is stored.
-//   - A key equal to the sub is never stored: it deletes the record, so a
-//     later login that resolves to the sub (an unverified email, say)
-//     un-grants what an earlier one recorded.
-//   - Nothing is recorded, and nothing read, when the host binds on `sub`,
-//     or when a ClaimMappings rule writes a claim the key depends on
+//   - It is written only once the login is accepted (past the enforcing
+//     login gate) and its mint has succeeded: a refused or failed login
+//     writes nothing (recordBindingKey's callers).
+//   - Last login wins. A key equal to the sub is written as a tombstone
+//     (the empty value), never deleted, so a later login that resolves to
+//     the sub (an unverified email, say, or a password login, which has
+//     no IdP claims) un-grants what an earlier one recorded. Reads treat
+//     the tombstone as the sub. A collision fails as an under-grant.
+//   - Nothing is read, and only tombstones are written, when a
+//     ClaimMappings rule writes a claim the key depends on
 //     (mappedBindingClaims): such a key may be the host's own output, which
 //     #311 keeps from binding anywhere but the session that read the raw
-//     id_token.
-//   - The record lives for the host's maxSessionAge from its last write:
-//     every login and refresh rewrites it, and no session that could still
-//     write it outlives that.
+//     id_token. Nothing at all is stored when the host binds on `sub`.
+//   - A record lives for max(maxSessionAge, the host's API-token maxTTL)
+//     from its last write (bindingKeyRecordTTL), so a PAT minted at a login
+//     binds on its key for as long as it can live. Every login and refresh
+//     rewrites it; a read does not extend it.
+//   - Each replica memoizes what it read for bindingKeyMemoTTL, a missing
+//     record too, and a write on a replica updates its memo. Another
+//     replica sees a change within bindingKeyMemoTTL.
 //   - A failed write or read is an under-grant, never an error: the PAT
-//     binds on its sub, as before #312.
+//     binds on what the store last held, or on its sub. A failed write is
+//     retried once.
 
-// bindingKeyLookupTimeout bounds the per-request read on the PAT paths and
-// whoami, so a slow shared store degrades them to binding on the sub rather
+// bindingKeyLookupTimeout bounds the per-request read on the claim-less
+// sites, so a slow shared store degrades them to binding on the sub rather
 // than stalling them.
 const bindingKeyLookupTimeout = 100 * time.Millisecond
 
-// bindingKeyWriteTimeout bounds the write at a login or refresh.
+// bindingKeyWriteTimeout bounds each write attempt at a login or refresh.
 const bindingKeyWriteTimeout = time.Second
 
-// defaultBindingKeyTTL is the record's lifetime for an Exchanger built with
-// no maxSessionAge (a Config literal); Build always sets one, defaulting to
-// the same 24h.
+// defaultBindingKeyTTL is the record's lifetime floor for an Exchanger built
+// with no maxSessionAge (a Config literal); Build always sets one, defaulting
+// to the same 24h.
 const defaultBindingKeyTTL = 24 * time.Hour
 
-// recordingSites is where a user's binding key is resolved from IdP claims,
-// and so where it is recorded. The session-grant refresh is not one: it
-// re-resolves from a session token the host's ClaimMappings shaped.
-var recordingSites = map[string]bool{
-	SiteOIDCLogin: true,
-	SiteAuthCode:  true,
-	SiteRefresh:   true,
-}
+// bindingKeyMemoTTL is how long a replica trusts what it read, and how long
+// it backs off the store after a read failed.
+const bindingKeyMemoTTL = 10 * time.Second
+
+// maxBindingKeyMemoEntries bounds the memo. Past it, expired entries are
+// swept, and if none had expired the memo starts over.
+const maxBindingKeyMemoEntries = 10_000
 
 // bindingKeyClass is the record's cache class. It names the binding rule
 // (the claim, and whether an email must be verified), so changing the rule
@@ -74,14 +85,25 @@ func newBindingKeyCache(cm cache.CacheManager, cfg Config) cache.Cache {
 	if len(bindingKeyInputs(claim, verified)) == 0 {
 		return nil
 	}
-	return newUncycledCache(cm, bindingKeyClass(claim, verified), bindingKeyTTL(cfg.MaxSessionAge))
+	var maxAPITokenTTL time.Duration
+	if cfg.TokenManager != nil {
+		maxAPITokenTTL = cfg.TokenManager.MaxTTL()
+	}
+	return newUncycledCache(cm, bindingKeyClass(claim, verified), bindingKeyRecordTTL(cfg.MaxSessionAge, maxAPITokenTTL))
 }
 
-func bindingKeyTTL(maxSessionAge time.Duration) time.Duration {
-	if maxSessionAge > 0 {
-		return maxSessionAge
+// bindingKeyRecordTTL is a record's lifetime: the longer of the host's
+// maxSessionAge (defaultBindingKeyTTL when unset), which no session that
+// could rewrite the record outlives, and its maximum API-token lifetime
+// (TokenManager.MaxTTL, zero when unbounded), so a PAT minted at a login
+// keeps the login's key for as long as it can live. An unbounded host's
+// PAT can outlive the record, and binds on its sub once its user has not
+// signed in for maxSessionAge.
+func bindingKeyRecordTTL(maxSessionAge, maxAPITokenTTL time.Duration) time.Duration {
+	if maxSessionAge <= 0 {
+		maxSessionAge = defaultBindingKeyTTL
 	}
-	return defaultBindingKeyTTL
+	return max(maxSessionAge, maxAPITokenTTL)
 }
 
 // bindingKeyRecordable reports whether keys are recorded and read at all.
@@ -89,58 +111,80 @@ func (e *Exchanger) bindingKeyRecordable() bool {
 	return e != nil && e.bindingKeyCache != nil && len(e.mappedBindingClaims()) == 0
 }
 
-// recordBindingKey records bs.Key for sub when bs was resolved at a
-// recording site, and deletes the record when the key is the sub. A failure
-// is logged and otherwise ignored: the login or refresh still succeeds, and
-// the PAT binds on its sub.
-func (e *Exchanger) recordBindingKey(sub string, bs BindingSubject) {
-	if !recordingSites[bs.Site] || e == nil || e.bindingKeyCache == nil || sub == "" {
+// recordBindingKey records bs.Key for sub at a recording site, or a
+// tombstone when the key is the sub or keys are not recorded. Its callers
+// call it once the login is accepted and its mint has succeeded. Each write
+// attempt is bounded by bindingKeyWriteTimeout under ctx. A failed attempt
+// is logged at V(0), naming the site only, and retried once; a write that
+// still fails is otherwise ignored: the login or refresh still succeeds.
+func (e *Exchanger) recordBindingKey(ctx context.Context, sub string, bs BindingSubject) {
+	if e == nil || e.bindingKeyCache == nil || sub == "" || bindingKeySites[bs.Site] != bindingKeyRecords {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), bindingKeyWriteTimeout)
-	defer cancel()
-	var err error
+	value, key := bs.Key, bs.Key
 	if bs.Key == sub || !e.bindingKeyRecordable() {
-		err = e.bindingKeyCache.Delete(ctx, sub)
-	} else {
-		err = e.bindingKeyCache.Set(ctx, sub, bs.Key)
+		value, key = "", sub
 	}
-	if err != nil {
-		bindingKeyLog.V(1).Info("failed to record a role-binding key; PATs for this subject bind on sub",
-			"site", bs.Site, "error", err.Error())
+	for attempt := 1; attempt <= 2; attempt++ {
+		err := e.writeBindingKey(ctx, sub, value)
+		if err == nil {
+			e.bindingKeyMemo.put(sub, key)
+			return
+		}
+		bindingKeyLog.Error(err, "failed to record a role-binding key; until a write lands, this subject's PATs bind on what the store last held",
+			"site", bs.Site, "attempt", attempt, "retrying", attempt == 1)
 	}
+	e.bindingKeyMemo.forget(sub)
+}
+
+func (e *Exchanger) writeBindingKey(ctx context.Context, sub, value string) error {
+	ctx, cancel := context.WithTimeout(ctx, bindingKeyWriteTimeout)
+	defer cancel()
+	return e.bindingKeyCache.Set(ctx, sub, value)
 }
 
 // recordedBindingKey is the binding key recorded for sub, else sub: when
-// nothing is recorded, when recording is off, or when the read fails, which
-// is logged at V(1) under site. Never logs the key or the sub.
+// nothing is recorded, when a tombstone is, when recording is off, or when
+// the read fails. A read is served from this replica's memo when it can be;
+// a failed one is logged at V(0) under site, naming neither the key nor the
+// sub, and backs reads off to the sub for bindingKeyMemoTTL.
 func (e *Exchanger) recordedBindingKey(sub, site string) string {
 	if !e.bindingKeyRecordable() || sub == "" {
+		return sub
+	}
+	key, hit, backedOff := e.bindingKeyMemo.get(sub)
+	if hit {
+		return key
+	}
+	if backedOff {
 		return sub
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), bindingKeyLookupTimeout)
 	defer cancel()
 	key, found, _, err := e.bindingKeyCache.Get(ctx, sub)
 	if err != nil {
-		bindingKeyLog.V(1).Info("failed to read the recorded role-binding key; binding on sub",
-			"site", site, "error", err.Error())
+		e.bindingKeyMemo.backOff()
+		bindingKeyLog.Error(err, "failed to read the recorded role-binding key; binding on sub",
+			"site", site, "retry_after", bindingKeyMemoTTL.String())
 		return sub
 	}
 	if !found || key == "" {
-		return sub
+		key = sub
 	}
+	e.bindingKeyMemo.put(sub, key)
 	return key
 }
 
 // RecordedBindingSubject is the binding subject of a credential that carries
-// no IdP claims (a PAT, or whoami's context): for a User, the key a login or
-// refresh recorded for sub (recordedBindingKey); for any other kind, sub. A
-// recorded key that now names a client is refused as the login would have
-// been (refuseClientNamedIdentity). It changes the key only: the caller has
+// no IdP claims (a PAT, a token exchange's FAT, or whoami's context): for a
+// User at a reading site (bindingKeyReads), the key a login or refresh
+// recorded for sub (recordedBindingKey); otherwise sub. A recorded key that
+// now names a client is refused as the login would have been
+// (refuseClientNamedIdentity). It changes the key only: the caller has
 // already vetoed the credential.
 func (e *Exchanger) RecordedBindingSubject(sub string, kind kdexv1alpha1.SubjectKind, site string) (BindingSubject, error) {
 	bs := BindingSubject{Key: sub, Kind: kind, Site: site}
-	if kind != kdexv1alpha1.SubjectKindUser {
+	if kind != kdexv1alpha1.SubjectKindUser || bindingKeySites[site] != bindingKeyReads {
 		return bs, nil
 	}
 	bs.Key = e.recordedBindingKey(sub, site)
@@ -148,4 +192,80 @@ func (e *Exchanger) RecordedBindingSubject(sub string, kind kdexv1alpha1.Subject
 		return bs, nil
 	}
 	return bs, e.refuseClientNamedIdentity(bs.Key)
+}
+
+// bindingKeyMemo is one replica's memo of the record: per sub, the binding
+// key it last read or wrote (the sub when none), until bindingKeyMemoTTL
+// after; and, after a failed read, until when it backs off the store. All
+// its methods are nil-safe.
+type bindingKeyMemo struct {
+	mu           sync.Mutex
+	now          func() time.Time
+	entries      map[string]bindingKeyMemoEntry
+	backoffUntil time.Time
+}
+
+type bindingKeyMemoEntry struct {
+	key   string
+	until time.Time
+}
+
+func newBindingKeyMemo() *bindingKeyMemo {
+	return &bindingKeyMemo{now: time.Now, entries: map[string]bindingKeyMemoEntry{}}
+}
+
+// get is sub's memoized key, if one is live, and whether reads are backed
+// off.
+func (m *bindingKeyMemo) get(sub string) (key string, hit, backedOff bool) {
+	if m == nil {
+		return "", false, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	if e, ok := m.entries[sub]; ok && now.Before(e.until) {
+		return e.key, true, false
+	}
+	return "", false, now.Before(m.backoffUntil)
+}
+
+// put memoizes key for sub.
+func (m *bindingKeyMemo) put(sub, key string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	if _, ok := m.entries[sub]; !ok && len(m.entries) >= maxBindingKeyMemoEntries {
+		for s, e := range m.entries {
+			if !now.Before(e.until) {
+				delete(m.entries, s)
+			}
+		}
+		if len(m.entries) >= maxBindingKeyMemoEntries {
+			clear(m.entries)
+		}
+	}
+	m.entries[sub] = bindingKeyMemoEntry{key: key, until: now.Add(bindingKeyMemoTTL)}
+}
+
+// forget drops sub's memoized key, so the next read goes to the store.
+func (m *bindingKeyMemo) forget(sub string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.entries, sub)
+}
+
+// backOff stops reads of the store for bindingKeyMemoTTL.
+func (m *bindingKeyMemo) backOff() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.backoffUntil = m.now().Add(bindingKeyMemoTTL)
 }

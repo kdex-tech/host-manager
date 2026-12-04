@@ -70,7 +70,7 @@ func TestLoginLocal_RefusesAClientNamedSubject(t *testing.T) {
 func TestMintTokensFromSubject_RefusesAClientNamedSubject(t *testing.T) {
 	e := withClient(newTestExchanger(t, identityProvider(clientNamed), &v1alpha1.Auth{}), clientNamed)
 
-	ts, _, err := e.mintTokensFromSubject(clientNamed, "c", "openid entitlements", AuthMethodLocal, nil)
+	ts, _, err := e.mintTokensFromSubject(context.Background(), clientNamed, "c", "openid entitlements", AuthMethodLocal, nil)
 
 	require.ErrorIs(t, err, ErrSubjectNamesClient)
 	assert.Empty(t, ts.AccessToken)

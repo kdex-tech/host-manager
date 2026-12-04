@@ -202,9 +202,10 @@ func (hh *HostHandler) writeWhoamiRPC(w http.ResponseWriter, r *http.Request, id
 		// the resolution is a map lookup plus a regex scan. It is the same
 		// resolution the PAT bridge performs per request: the kind the
 		// credential carries, the one enforcement used (#255), and for a
-		// User the binding key its last login or refresh recorded, one read
-		// of the shared store, else the sub (#312). A recorded key that names
-		// a client resolves nothing, as the PAT bridge refuses it.
+		// User the binding key its last login or refresh recorded (a read of
+		// the shared store, memoized per replica for 10s), else the sub
+		// (#312). A recorded key that names a client resolves nothing, as the
+		// PAT bridge refuses it.
 		sub, _ := ac["sub"].(string)
 		bs, rerr := exchanger.RecordedBindingSubject(sub, exchanger.ContextSubjectKind(ac), auth.SiteWhoami)
 		var effective []string
