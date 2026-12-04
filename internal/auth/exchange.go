@@ -2210,6 +2210,14 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 	// grants, for which resolveBindingKey degrades to claims.Subject (its
 	// historical behavior). See kdex-tech/host-manager#189.
 	idpClaims := e.authCodeIdentityClaims(claims.IDPClaims)
+	if mapped := e.mappedBindingClaims(); len(mapped) > 0 {
+		// The binding claim was not carried (a ClaimMappings rule writes it),
+		// so this session binds on `sub`. Say so once per redemption, or an
+		// operator sees only a missing role. Claim names only, never values.
+		bindingKeyLog.V(1).Info(
+			"the role-binding claim is a claimMappings target, so this authorization-code session binds roles on sub",
+			"site", SiteAuthCode, "role_binding_claim", e.config.OIDC.RoleBindingClaim, "claims", mapped)
+	}
 	bs, err := e.userBindingSubject(idpClaims, claims.Subject, SiteAuthCode)
 	if err != nil {
 		return failed("%w", err)
@@ -2468,23 +2476,32 @@ func foldIDPClaims(signingContext, idpClaims jwt.MapClaims, roles, entitlements 
 }
 
 // authCodeIdentityClaims narrows an authorization code's IDPClaims to the
-// claims that came from whoever authenticated the subject: the signer's
-// identity claims (sign.IdentityClaims) and the configured role-binding
-// claim. The snapshot is the SESSION token's claims (oauth2.go
-// AuthorizeHandler), not an id_token's, so the rest of it is this host's own
-// output: the roles and entitlements it resolved at login and whatever a
-// ClaimMappings rule emitted. Carried forward, foldIDPClaims would union
-// those stale roles into every token of the code's refresh lineage, and a
-// replayed mapper output would shadow the fresh backend value
-// (mergeBackendClaims never overwrites), so a revoked KDexRoleBinding or a
-// changed backend grant would outlive itself until maxSessionAge. Both are
-// re-derived at every mint instead. nil when nothing is left, so a code from
-// a non-OIDC grant stores no IDPClaims. See kdex-tech/host-manager#311.
+// claims the mint may treat as what the subject's authenticator asserted:
+// the signer's identity claims (sign.IdentityClaims) and the configured
+// role-binding claim, minus every claim a host ClaimMappings rule writes.
+// The snapshot is the SESSION token's claims (oauth2.go AuthorizeHandler),
+// not an id_token's, so the rest of it is this host's own output: the roles
+// and entitlements it resolved at login and whatever a ClaimMappings rule
+// emitted. Carried forward, the replay would union those stale roles into
+// every token of the code's refresh lineage, and a replayed mapper output
+// would shadow the fresh backend value (mergeBackendClaims never
+// overwrites), so a revoked KDexRoleBinding or a changed backend grant would
+// outlive itself until maxSessionAge. Both are re-derived at every mint
+// instead.
+//
+// A ClaimMappings target is dropped even when it is an identity claim: the
+// mapper runs after the signer copies them, so the session token's value may
+// be the host's, and binding roles on it would differ from the OIDC login,
+// which binds on the raw id_token. With the binding claim dropped the
+// session binds on `sub` (an under-grant; mintTokensFromCode logs why). nil
+// when nothing is left, so a code from a non-OIDC grant stores no
+// IDPClaims. See kdex-tech/host-manager#311.
 func (e *Exchanger) authCodeIdentityClaims(snapshot jwt.MapClaims) jwt.MapClaims {
 	carried := sign.IdentityClaims()
 	if claim := e.config.OIDC.RoleBindingClaim; claim != "" {
 		carried = append(carried, claim)
 	}
+	mapped := e.config.ClaimMappingTargets()
 	var identity jwt.MapClaims
 	for _, claim := range carried {
 		v, ok := snapshot[claim]
@@ -2494,12 +2511,38 @@ func (e *Exchanger) authCodeIdentityClaims(snapshot jwt.MapClaims) jwt.MapClaims
 		if _, reserved := reservedMintClaims[claim]; reserved {
 			continue
 		}
+		if _, target := mapped[claim]; target {
+			continue
+		}
 		if identity == nil {
 			identity = jwt.MapClaims{}
 		}
 		identity[claim] = v
 	}
 	return identity
+}
+
+// mappedBindingClaims returns the claims the role-binding key depends on
+// that a host ClaimMappings rule writes, which authCodeIdentityClaims
+// therefore never carries: the RoleBindingClaim itself, and email_verified
+// when binding on a verified email. Empty when binding on `sub`.
+func (e *Exchanger) mappedBindingClaims() []string {
+	claim := e.config.OIDC.RoleBindingClaim
+	if claim == "" || claim == "sub" {
+		return nil
+	}
+	depends := []string{claim}
+	if claim == "email" && e.config.OIDC.RequireEmailVerified {
+		depends = append(depends, "email_verified")
+	}
+	mapped := e.config.ClaimMappingTargets()
+	var hit []string
+	for _, c := range depends {
+		if _, target := mapped[c]; target {
+			hit = append(hit, c)
+		}
+	}
+	return hit
 }
 
 // mergeIDPList unions an IdP-asserted roles/entitlements claim with the list

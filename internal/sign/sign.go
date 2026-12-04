@@ -152,12 +152,19 @@ func DropReservedClaims(mapped map[string]any) {
 func ReservedTargets(rules []dmapper.MappingRule) []string {
 	var targets []string
 	for _, rule := range rules {
-		top, _, _ := strings.Cut(rule.TargetPropPath, ".")
-		if slices.Contains(reservedClaims, top) {
+		if slices.Contains(reservedClaims, TargetClaim(rule)) {
 			targets = append(targets, rule.TargetPropPath)
 		}
 	}
 	return targets
+}
+
+// TargetClaim is the top-level claim a claimMappings rule writes: a mapper's
+// result is keyed by it, so a rule writing beneath a claim (email.alias)
+// replaces that claim (email).
+func TargetClaim(rule dmapper.MappingRule) string {
+	top, _, _ := strings.Cut(rule.TargetPropPath, ".")
+	return top
 }
 
 // WarnReservedTargets logs the rules among these that write a reserved claim,
@@ -247,11 +254,12 @@ var profileClaims = []string{
 // IdentityClaims returns a copy of the identity claims a signed token carries
 // from its signing context: the email-scope family and the profile-scope
 // allow-list. Every other claim a token carries is the mint's own (the
-// reserved claims, roles, entitlements) or a claimMappings rule's output.
-// So these are the only claims of an already-minted token that came from
-// whoever authenticated the subject, and the only ones the mint may carry
-// forward from it (the authorization-code mint does). See
-// kdex-tech/host-manager#311.
+// reserved claims, roles, entitlements) or a claimMappings rule's output. An
+// already-minted token's identity claims came from whoever authenticated the
+// subject UNLESS a claimMappings rule wrote them: the mapper runs after the
+// copy, and none of these is reserved. So a caller carrying them forward from
+// a minted token (the authorization-code mint does) must drop the ones the
+// host's rules target. See kdex-tech/host-manager#311.
 func IdentityClaims() []string {
 	return append([]string{"email", "email_verified"}, profileClaims...)
 }

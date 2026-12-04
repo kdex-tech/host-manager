@@ -148,6 +148,19 @@ type Config struct {
 	TokenTTL     time.Duration
 }
 
+// ClaimMappingTargets is the set of top-level claims the host's ClaimMappings
+// write (sign.TargetClaim). A session token's value for one of these may be
+// the host's output, not what the subject's authenticator asserted, so a
+// mint that reads claims back from a minted token must not treat it as
+// IdP-asserted (authCodeIdentityClaims). See kdex-tech/host-manager#311.
+func (c *Config) ClaimMappingTargets() map[string]struct{} {
+	targets := make(map[string]struct{}, len(c.ClaimMappings))
+	for _, rule := range c.ClaimMappings {
+		targets[sign.TargetClaim(rule)] = struct{}{}
+	}
+	return targets
+}
+
 // EnrichAuthContext applies mapper (compiled ClaimMappings) to the auth context
 // IN PLACE, so any enrichment a mapping performs (e.g. folding a backend-supplied
 // source claim into entitlements) is reflected BEFORE the context is used to

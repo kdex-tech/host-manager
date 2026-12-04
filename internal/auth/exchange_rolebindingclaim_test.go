@@ -324,8 +324,8 @@ const (
 // a verified `email` exactly as applyOIDC configures from
 // KDexHost.Spec.Auth.OIDCProvider, and a real scopeProvider whose only
 // KDexRoleBinding names rbcEmail. A non-zero refreshTTL enables refresh
-// tokens.
-func newAuthCodeRBCExchanger(t *testing.T, cacheName string, refreshTTL time.Duration) *Exchanger {
+// tokens. Each opt adjusts the Config before the Exchanger is built.
+func newAuthCodeRBCExchanger(t *testing.T, cacheName string, refreshTTL time.Duration, opts ...func(*Config)) *Exchanger {
 	t.Helper()
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -350,6 +350,9 @@ func newAuthCodeRBCExchanger(t *testing.T, cacheName string, refreshTTL time.Dur
 	cfg.OIDC.BlockKey = "0123456789abcdef0123456789abcdef"
 	cfg.OIDC.RoleBindingClaim = "email"
 	cfg.OIDC.RequireEmailVerified = true
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 
 	cm, err := cache.NewCacheManager("", cacheName, nil)
 	require.NoError(t, err)
@@ -377,6 +380,22 @@ func rbcAuthCode(t *testing.T, ex *Exchanger, idpClaims jwt.MapClaims) string {
 	require.NoError(t, err)
 	require.NotEmpty(t, code)
 	return code
+}
+
+// rotateAndAssert runs check on ts for steps[0], then for each later step
+// rotates the refresh token once and runs check on the rotated set, so a
+// test pins a property across a whole refresh lineage.
+func rotateAndAssert(t *testing.T, ex *Exchanger, ts TokenSet, steps []string, check func(t *testing.T, step string, ts TokenSet)) {
+	t.Helper()
+	for i, step := range steps {
+		if i > 0 {
+			require.NotEmpty(t, ts.RefreshToken, "the %s needs a refresh token to rotate", step)
+			var err error
+			ts, err = ex.RedeemRefreshToken(context.Background(), ts.RefreshToken, rbcClientID)
+			require.NoError(t, err, step)
+		}
+		check(t, step, ts)
+	}
 }
 
 // TestAuthCodeEmailRoleBinding_SurvivesRefreshRotations is the #311
