@@ -94,7 +94,7 @@ type HostHandler struct {
 		CheckAccess(context.Context, string, string, []kdexv1alpha1.SecurityRequirement, ...string) (bool, error)
 		BindRequirements(entitlements.ParsedRequirements, entitlements.Binding) (entitlements.ParsedRequirements, error)
 		GetParsedEntitlements(context.Context) entitlements.ParsedEntitlements
-		DominatesCheck(context.Context, string) bool
+		HeldForDominance(context.Context) []string
 		HoldsScope(context.Context, string) bool
 		HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool
 		ParseRequirements([]kdexv1alpha1.SecurityRequirement) entitlements.ParsedRequirements

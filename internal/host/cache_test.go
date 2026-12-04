@@ -360,7 +360,7 @@ func (m *mockAuthChecker) HoldsScope(context.Context, string) bool { return fals
 func (m *mockAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
-func (m *mockAuthChecker) DominatesCheck(context.Context, string) bool { return false }
+func (m *mockAuthChecker) HeldForDominance(context.Context) []string { return nil }
 
 // The render caches are keyed by CR-status checksums only, so a binary whose
 // render format changed would read the previous binary's renders as current.

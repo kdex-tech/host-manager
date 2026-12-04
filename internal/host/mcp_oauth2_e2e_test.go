@@ -510,4 +510,4 @@ func (g *e2eEntitlementGateChecker) HoldsScope(context.Context, string) bool { r
 func (g *e2eEntitlementGateChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
-func (g *e2eEntitlementGateChecker) DominatesCheck(context.Context, string) bool { return false }
+func (g *e2eEntitlementGateChecker) HeldForDominance(context.Context) []string { return nil }

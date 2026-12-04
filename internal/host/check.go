@@ -23,8 +23,10 @@ const maxCheckRequestBytes = 64 << 10
 // whose parse cache would otherwise intern caller-chosen strings -- and is
 // listed in Unsupported, cut to its first maxCheckStringBytes bytes on a UTF-8
 // boundary. That bounds the response too: at most maxCheckStrings evaluated
-// entries plus an overflow the body cap bounds, each at most
-// maxCheckStringBytes before JSON escaping.
+// entries plus an overflow, all echoed from a request body capped at
+// maxCheckRequestBytes. JSON escaping can grow an echoed byte up to 6x (the
+// encoder HTML-escapes <, > and & as \u003c etc.), so the response stays
+// within roughly 6 x maxCheckRequestBytes plus per-entry framing.
 const (
 	maxCheckStrings     = 256
 	maxCheckStringBytes = 512
@@ -99,8 +101,10 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// resourceName (tags::read, tags:*:read) or context name
 	// (vector_stores:*@tags:t:read) -- is matched strictly, on either shape:
 	// the check asks "do I hold THIS authority?", so it passes only if some
-	// held grant dominates it (DominatesCheck; wildcards count held-side
-	// only). tags::read passes for tags::read, tags:*:read or tags::all, not
+	// held grant dominates it (entitlements.Dominates; wildcards count
+	// held-side only), against a held set (HeldForDominance) resolved once
+	// per request, on the first wildcard check. tags::read passes for
+	// tags::read, tags:*:read or tags::all, not
 	// for tags:one:read. A 3-part wildcard check ValidateEntitlement rejects
 	// is unsupported.
 	//
@@ -112,6 +116,20 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// past the maxCheckStrings-th check, truncated and never parsed.
 	parsedUserEntitlements := checker.GetParsedEntitlements(r.Context())
 	noRequirements := checker.ParseRequirements(nil)
+	var held []string
+	heldResolved := false
+	dominates := func(check string) bool {
+		if !heldResolved {
+			held = checker.HeldForDominance(r.Context())
+			heldResolved = true
+		}
+		for _, h := range held {
+			if entitlements.Dominates(h, check) {
+				return true
+			}
+		}
+		return false
+	}
 	passed := []string{}
 	var unsupported []string
 
@@ -130,7 +148,7 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 		case len(parts) == 3 && isWildcardName(parts[1]):
 			if entitlements.ValidateEntitlement(check) != nil {
 				unsupported = append(unsupported, check)
-			} else if checker.DominatesCheck(r.Context(), check) {
+			} else if dominates(check) {
 				passed = append(passed, check)
 			}
 		case len(parts) == 3:
@@ -146,7 +164,7 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 			// form; any other shape is too_many_segments.
 			var holds bool
 			if hasWildcardContextOrName(parts) {
-				holds = checker.DominatesCheck(r.Context(), check)
+				holds = dominates(check)
 			} else {
 				holds = checker.HoldsScopeParsed(parsedUserEntitlements, check)
 			}

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	entitlements "github.com/kdex-tech/entitlements/go"
 	"github.com/stretchr/testify/assert"
 	"kdex.dev/crds/api/v1alpha1"
 )
@@ -605,4 +606,53 @@ func TestAuthorizationChecker_DominatesCheck(t *testing.T) {
 	assert.True(t, ac.DominatesCheck(alice, "vector_stores:vs_a@tags::read"))
 	assert.False(t, ac.DominatesCheck(alice, "vector_stores:*@docs:d1:read"))
 	assert.True(t, ac.DominatesCheck(alice, "vector_stores:vs_a@docs:d1:read"))
+}
+
+// TestAuthorizationChecker_HeldForDominanceAnonymityMatchesTheGate pins #310
+// quad 2 Q2-1: HeldForDominance hand-copies the library's private anonymity
+// rule (anonymous iff no scheme holds a non-empty list), so for every caller
+// class the wildcard path must decide "anonymous?" exactly as the gate does.
+// The probe requirement is one only the anonymous entitlements satisfy, so
+// HoldsScopeParsed (the gate) and Dominates over HeldForDominance (the
+// wildcard path) agree iff both treat the caller as anonymous or both don't.
+func TestAuthorizationChecker_HeldForDominanceAnonymityMatchesTheGate(t *testing.T) {
+	const anonOnly = "anon_res::read" // wildcard: takes the dominance path
+	ac := NewAuthorizationChecker([]string{anonOnly}, logr.Discard())
+
+	tests := []struct {
+		name      string
+		ctx       context.Context
+		anonymous bool
+	}{
+		{"anonymous, no auth context", context.Background(), true},
+		{"empty entitlements with other claims", SetAuthContext(context.Background(), AuthContext{
+			"sub":          "alice",
+			"email":        "alice@example.com",
+			"entitlements": []string{},
+		}), true},
+		{"PAT-bridge", SetAuthContext(context.Background(), AuthContext{
+			"sub":          "alice",
+			"entitlements": []string{"pages:/home:read"},
+			PATBridgeClaim: true,
+		}), false},
+		{"authenticated", SetAuthContext(context.Background(), AuthContext{
+			"sub":          "alice",
+			"entitlements": []string{"pages:/home:read"},
+		}), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gate := ac.HoldsScopeParsed(ac.GetParsedEntitlements(tt.ctx), anonOnly)
+			wildcard := false
+			for _, h := range ac.HeldForDominance(tt.ctx) {
+				if entitlements.Dominates(h, anonOnly) {
+					wildcard = true
+				}
+			}
+			assert.Equal(t, tt.anonymous, gate, "gate's anonymity decision")
+			assert.Equal(t, gate, wildcard, "wildcard path must agree with the gate")
+			assert.Equal(t, gate, ac.DominatesCheck(tt.ctx, anonOnly))
+		})
+	}
 }

@@ -484,6 +484,71 @@ func TestCheck_ParsesEntitlementsOncePerRequest(t *testing.T) {
 	assert.Equal(t, []string{"vector_stores:vs_a@tags:t0:read"}, resp.Passed)
 }
 
+// TestCheck_ResolvesWildcardHeldSetOncePerRequest pins #310 quad 2 Q2-1: the
+// held set wildcard checks are compared against is resolved once per request,
+// lazily -- once for 256 wildcard checks (3-part and contextual alike), and not
+// at all for a request with no wildcard check.
+func TestCheck_ResolvesWildcardHeldSetOncePerRequest(t *testing.T) {
+	run := func(t *testing.T, mockAC *checkAuthChecker, checks []string) checkWire {
+		t.Helper()
+		cacheManager, err := cache.NewCacheManager("", "foo", nil)
+		require.NoError(t, err)
+		hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
+		hh.authChecker = mockAC
+		reqBody, err := json.Marshal(CheckRequest{Checks: checks})
+		require.NoError(t, err)
+		req := httptest.NewRequest("POST", "/-/check", bytes.NewBuffer(reqBody))
+		w := httptest.NewRecorder()
+		hh.CheckHandler(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		var resp checkWire
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp
+	}
+
+	t.Run("256 wildcard checks", func(t *testing.T) {
+		checks := make([]string, maxCheckStrings)
+		for i := range checks {
+			if i%2 == 0 {
+				checks[i] = fmt.Sprintf("tags%d::read", i)
+			} else {
+				checks[i] = fmt.Sprintf("vector_stores:*@tags:t%d:read", i)
+			}
+		}
+		mockAC := &checkAuthChecker{held: []string{"tags0::all", "vector_stores:*@tags:t1:read"}}
+		resp := run(t, mockAC, checks)
+		assert.Equal(t, 1, mockAC.heldCalls, "held set resolved once per request")
+		assert.Equal(t, []string{"tags0::read", "vector_stores:*@tags:t1:read"}, resp.Passed)
+	})
+
+	t.Run("no wildcard check", func(t *testing.T) {
+		mockAC := &checkAuthChecker{}
+		run(t, mockAC, []string{"tags:t:read", "vector_stores:vs_a@tags:t:read"})
+		assert.Zero(t, mockAC.heldCalls, "held set resolved lazily")
+	})
+}
+
+// TestCheck_FlatNonCanonicalNameIsEvaluatedButContextualIsUnsupported pins
+// #310 quad 2 Q2-2, an asymmetry the docs must not paper over: a FLAT check
+// with a non-canonically encoded name (pages:café:read) is matched as written
+// -- evaluated, and passed for a caller holding exactly that string -- while
+// the same name inside a CONTEXTUAL check is rejected by ValidateEntitlement
+// and reported unsupported.
+func TestCheck_FlatNonCanonicalNameIsEvaluatedButContextualIsUnsupported(t *testing.T) {
+	const (
+		flat       = "pages:café:read"
+		contextual = "vector_stores:vs_a@pages:café:read"
+	)
+
+	resp, raw := runRealCheck(t, []string{flat}, []string{flat})
+	assert.Equal(t, []string{flat}, resp.Passed, "flat non-canonical check is evaluated")
+	assert.NotContains(t, raw, "unsupported")
+
+	resp, _ = runRealCheck(t, []string{flat, contextual}, []string{contextual})
+	assert.Empty(t, resp.Passed)
+	assert.Equal(t, []string{contextual}, unsupportedOf(resp), "contextual non-canonical check is unsupported")
+}
+
 // blockingWriter is a ResponseWriter whose Write signals entered and then
 // blocks until release is closed -- a client that stops reading.
 type blockingWriter struct {
@@ -552,6 +617,9 @@ type checkAuthChecker struct {
 	seen []string
 	// parseCalls counts GetParsedEntitlements calls.
 	parseCalls int
+	// held is what HeldForDominance returns; heldCalls counts its calls.
+	held      []string
+	heldCalls int
 }
 
 func (m *checkAuthChecker) CalculateRequirements(string, string, []kdexv1alpha1.SecurityRequirement, ...string) ([]kdexv1alpha1.SecurityRequirement, error) {
@@ -595,7 +663,7 @@ func (m *checkAuthChecker) HoldsScopeParsed(_ entitlements.ParsedEntitlements, s
 	return m.allowed[scope]
 }
 
-func (m *checkAuthChecker) DominatesCheck(_ context.Context, check string) bool {
-	m.seen = append(m.seen, check)
-	return m.allowed[check]
+func (m *checkAuthChecker) HeldForDominance(context.Context) []string {
+	m.heldCalls++
+	return m.held
 }

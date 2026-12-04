@@ -381,10 +381,10 @@ func (m *snifferGateChecker) HoldsScope(context.Context, string) bool { return f
 func (m *snifferGateChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
-func (m *snifferGateChecker) DominatesCheck(context.Context, string) bool { return false }
+func (m *snifferGateChecker) HeldForDominance(context.Context) []string { return nil }
 
 func (statelessDenier) HoldsScope(context.Context, string) bool { return false }
 func (statelessDenier) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
-func (statelessDenier) DominatesCheck(context.Context, string) bool { return false }
+func (statelessDenier) HeldForDominance(context.Context) []string { return nil }

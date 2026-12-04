@@ -320,4 +320,4 @@ func (m *mockApitokenAuthChecker) HoldsScope(context.Context, string) bool { ret
 func (m *mockApitokenAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
-func (m *mockApitokenAuthChecker) DominatesCheck(context.Context, string) bool { return false }
+func (m *mockApitokenAuthChecker) HeldForDominance(context.Context) []string { return nil }

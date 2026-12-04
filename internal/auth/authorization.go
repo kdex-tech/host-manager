@@ -111,30 +111,34 @@ func (ac *AuthorizationChecker) GetParsedEntitlements(ctx context.Context) entit
 // check (entitlements.Dominates): wildcards count on the held side only, so a
 // wildcard spelled in check -- tags::read, vector_stores:*@tags:t:read --
 // passes only for a grant at least that broad, never for a narrower one
-// (tags:one:read). The held set is the caller's authContext "entitlements"
-// as GetParsedEntitlements files them under the default "bearer" scheme (the
-// scheme HoldsScope verifies; the PAT-bridge "oauth2" mirror carries the same
-// strings), or the checker's anonymous entitlements when the caller holds
-// none in any scheme -- the library's own anonymity rule.
+// (tags:one:read). The held set is HeldForDominance's. A batch resolves
+// HeldForDominance once and loops entitlements.Dominates itself.
 func (ac *AuthorizationChecker) DominatesCheck(ctx context.Context, check string) bool {
-	userEntitlements := ac.userEntitlements(ctx)
-	held := userEntitlements["bearer"]
-	anonymous := true
-	for _, list := range userEntitlements {
-		if len(list) > 0 {
-			anonymous = false
-			break
-		}
-	}
-	if anonymous {
-		held = ac.anonymousEntitlements
-	}
-	for _, h := range held {
+	for _, h := range ac.HeldForDominance(ctx) {
 		if entitlements.Dominates(h, check) {
 			return true
 		}
 	}
 	return false
+}
+
+// HeldForDominance returns the raw entitlement strings a wildcard check is
+// compared against with entitlements.Dominates: the caller's authContext
+// "entitlements" as GetParsedEntitlements files them under the default
+// "bearer" scheme (the scheme HoldsScope verifies; the PAT-bridge "oauth2"
+// mirror carries the same strings), or the checker's anonymous entitlements
+// when the caller holds none in any scheme. That is a copy of the library's
+// private anonymity rule (it doesn't export one);
+// TestAuthorizationChecker_HeldForDominanceAnonymityMatchesTheGate pins it to
+// the gate's verdict. The result must not be mutated.
+func (ac *AuthorizationChecker) HeldForDominance(ctx context.Context) []string {
+	userEntitlements := ac.userEntitlements(ctx)
+	for _, list := range userEntitlements {
+		if len(list) > 0 {
+			return userEntitlements["bearer"]
+		}
+	}
+	return ac.anonymousEntitlements
 }
 
 // userEntitlements buckets the caller's raw entitlement strings by scheme,
