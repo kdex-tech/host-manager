@@ -282,3 +282,4 @@ func (g *entitlementGateChecker) HoldsScope(context.Context, string) bool { retu
 func (g *entitlementGateChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
+func (g *entitlementGateChecker) DominatesCheck(context.Context, string) bool { return false }

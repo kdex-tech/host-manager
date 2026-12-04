@@ -583,3 +583,26 @@ func TestAuthorizationChecker_HoldsScopeParsedMatchesHoldsScope(t *testing.T) {
 		assert.Equal(t, want, ac.HoldsScope(ctx, scope), "HoldsScope %s", scope)
 	}
 }
+
+// TestAuthorizationChecker_DominatesCheck pins the held set DominatesCheck
+// compares against: the caller's authContext entitlements, or -- for a caller
+// with none -- the checker's anonymous entitlements, which an authenticated
+// caller never receives.
+func TestAuthorizationChecker_DominatesCheck(t *testing.T) {
+	ac := NewAuthorizationChecker([]string{"pages::read"}, logr.Discard())
+
+	anon := context.Background()
+	assert.True(t, ac.DominatesCheck(anon, "pages::read"), "anonymous entitlement dominates")
+	assert.True(t, ac.DominatesCheck(anon, "pages:*:read"))
+	assert.False(t, ac.DominatesCheck(anon, "pages::all"))
+
+	alice := SetAuthContext(context.Background(), AuthContext{
+		"sub":          "alice",
+		"entitlements": []string{"tags:*:all", "vector_stores:vs_a@docs:d1:read"},
+	})
+	assert.False(t, ac.DominatesCheck(alice, "pages::read"), "anonymous grants don't apply to an authenticated caller")
+	assert.True(t, ac.DominatesCheck(alice, "tags::write"))
+	assert.True(t, ac.DominatesCheck(alice, "vector_stores:vs_a@tags::read"))
+	assert.False(t, ac.DominatesCheck(alice, "vector_stores:*@docs:d1:read"))
+	assert.True(t, ac.DominatesCheck(alice, "vector_stores:vs_a@docs:d1:read"))
+}

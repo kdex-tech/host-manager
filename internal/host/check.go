@@ -93,9 +93,16 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	//     as the gate does at request time: a flat grant (tags:t:read,
 	//     tags:*:read, tags::all) satisfies vector_stores:vs@tags:t:read; a
 	//     contextual grant never satisfies a flat check; a grant scoped to
-	//     another context name (another store) does not satisfy. A wildcard
-	//     spelled in the CHECK string itself is matched leniently, as on the
-	//     3-part path.
+	//     another context name (another store) does not satisfy.
+	//
+	// A wildcard spelled in the CHECK string itself -- an empty or "*"
+	// resourceName (tags::read, tags:*:read) or context name
+	// (vector_stores:*@tags:t:read) -- is matched strictly, on either shape:
+	// the check asks "do I hold THIS authority?", so it passes only if some
+	// held grant dominates it (DominatesCheck; wildcards count held-side
+	// only). tags::read passes for tags::read, tags:*:read or tags::all, not
+	// for tags:one:read. A 3-part wildcard check ValidateEntitlement rejects
+	// is unsupported.
 	//
 	// Anything else -- opaque and short (1- or 2-part) strings, a 4+-part
 	// string ValidateEntitlement rejects (no context, a {placeholder}, a
@@ -120,6 +127,12 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 			// An empty verb would silently default to read in the library;
 			// the check did not ask about read, so it is not evaluated.
 			unsupported = append(unsupported, check)
+		case len(parts) == 3 && isWildcardName(parts[1]):
+			if entitlements.ValidateEntitlement(check) != nil {
+				unsupported = append(unsupported, check)
+			} else if checker.DominatesCheck(r.Context(), check) {
+				passed = append(passed, check)
+			}
 		case len(parts) == 3:
 			authorized, err := checker.VerifyResourceParsedEntitlements(
 				parts[0], parts[1], parsedUserEntitlements, noRequirements, parts[2])
@@ -131,7 +144,13 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 		case len(parts) >= 4 && entitlements.ValidateEntitlement(check) == nil:
 			// ValidateEntitlement accepts a 4+-part string only in contextual
 			// form; any other shape is too_many_segments.
-			if checker.HoldsScopeParsed(parsedUserEntitlements, check) {
+			var holds bool
+			if hasWildcardContextOrName(parts) {
+				holds = checker.DominatesCheck(r.Context(), check)
+			} else {
+				holds = checker.HoldsScopeParsed(parsedUserEntitlements, check)
+			}
+			if holds {
 				passed = append(passed, check)
 			}
 		default:
@@ -143,6 +162,27 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Error(err, "failed to encode check response")
 	}
+}
+
+// isWildcardName mirrors the entitlements library's rule: an empty or "*"
+// resourceName or context name means "all".
+func isWildcardName(name string) bool {
+	return name == "" || name == "*"
+}
+
+// hasWildcardContextOrName reports whether a contextual check, split on ':',
+// spells a wildcard resourceName or context name. Each middle segment is
+// <ctxName>@<resource>, split at the LAST '@' as the library does.
+func hasWildcardContextOrName(parts []string) bool {
+	if isWildcardName(parts[len(parts)-2]) {
+		return true
+	}
+	for _, seg := range parts[1 : len(parts)-2] {
+		if at := strings.LastIndex(seg, "@"); at >= 0 && isWildcardName(seg[:at]) {
+			return true
+		}
+	}
+	return false
 }
 
 // truncateCheck returns check cut to at most maxCheckStringBytes bytes, on a

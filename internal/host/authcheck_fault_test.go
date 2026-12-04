@@ -145,3 +145,4 @@ func (faultyChecker) HoldsScope(context.Context, string) bool { return false }
 func (faultyChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
+func (faultyChecker) DominatesCheck(context.Context, string) bool { return false }

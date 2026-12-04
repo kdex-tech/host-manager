@@ -149,3 +149,4 @@ func (p *panickingAuthChecker) HoldsScope(context.Context, string) bool { return
 func (p *panickingAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
+func (p *panickingAuthChecker) DominatesCheck(context.Context, string) bool { return false }

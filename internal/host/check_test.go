@@ -313,16 +313,64 @@ func TestCheck_UnsupportedChecksAreReported(t *testing.T) {
 		"vector_stores:{vs}@tags:t:read",    // placeholder: not a concrete grant
 		"vector_stores:vs_a@tags:café:read", // non-canonically encoded name
 		"a:b:c:d",                           // 4 parts, no context '@'
-		"pages::read",                       // 3-part, verify errors on empty name
 		"pages:/home:",                      // 3-part, empty verb (would default to read)
 		"tags:t:",                           // ditto, held via tags::all
 	}
-	evaluable := "vector_stores:vs_a@tags:t:read"
+	// pages::read is a wildcard check, evaluated by dominance: pages::all
+	// dominates it.
+	evaluable := []string{"vector_stores:vs_a@tags:t:read", "pages::read"}
 
-	resp, _ := runRealCheck(t, held, append(append([]string{}, unsupported...), evaluable))
+	resp, _ := runRealCheck(t, held, append(append([]string{}, unsupported...), evaluable...))
 
-	assert.Equal(t, []string{evaluable}, resp.Passed)
+	assert.ElementsMatch(t, evaluable, resp.Passed)
 	assert.ElementsMatch(t, unsupported, unsupportedOf(resp))
+}
+
+// TestCheck_WildcardChecksRequireADominatingGrant pins #310 quad F1: a check
+// string asks "do I hold THIS authority?", so a wildcard spelled in the CHECK
+// (an empty or "*" resourceName or context name) passes only if some held
+// grant dominates it -- wildcards count on the held side only. 3-part and
+// contextual wildcard checks are both evaluated, never unsupported.
+func TestCheck_WildcardChecksRequireADominatingGrant(t *testing.T) {
+	const (
+		ctxAllTags  = "vector_stores:vs_a@tags::read"
+		anyStoreTag = "vector_stores:*@tags:t:read"
+	)
+	tests := []struct {
+		check string
+		held  string
+		pass  bool
+	}{
+		{"tags::read", "tags::read", true},
+		{"tags::read", "tags:*:read", true},
+		{"tags::read", "tags::all", true},
+		{"tags::read", "tags:all", true},
+		{"tags::read", "tags:*:all", true},
+		{"tags::read", "tags:one:read", false},
+		{"tags:*:read", "tags::read", true},
+		{"tags:*:read", "tags:one:read", false},
+
+		{ctxAllTags, ctxAllTags, true},
+		{ctxAllTags, "tags::read", true},
+		{ctxAllTags, "vector_stores:*@tags:*:read", true},
+		{ctxAllTags, "vector_stores:vs_a@tags:one:read", false},
+		{"vector_stores:vs_a@tags:*:read", "tags:one:read", false},
+
+		{anyStoreTag, "tags:t:read", true},
+		{anyStoreTag, "vector_stores:vs_a@tags:t:read", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.check+" held "+tt.held, func(t *testing.T) {
+			resp, raw := runRealCheck(t, []string{tt.held}, []string{tt.check})
+			if tt.pass {
+				assert.Equal(t, []string{tt.check}, resp.Passed)
+			} else {
+				assert.Empty(t, resp.Passed)
+			}
+			assert.NotContains(t, raw, "unsupported", "a wildcard check is evaluated")
+		})
+	}
 }
 
 // paddedCheck returns prefix + filler + suffix, padded with 'a' to exactly n
@@ -545,4 +593,9 @@ func (m *checkAuthChecker) HoldsScope(ctx context.Context, scope string) bool {
 func (m *checkAuthChecker) HoldsScopeParsed(_ entitlements.ParsedEntitlements, scope string) bool {
 	m.seen = append(m.seen, scope)
 	return m.allowed[scope]
+}
+
+func (m *checkAuthChecker) DominatesCheck(_ context.Context, check string) bool {
+	m.seen = append(m.seen, check)
+	return m.allowed[check]
 }

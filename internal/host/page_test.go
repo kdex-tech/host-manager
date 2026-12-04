@@ -266,3 +266,4 @@ func (m *pageMockAuthChecker) HoldsScope(context.Context, string) bool { return 
 func (m *pageMockAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
+func (m *pageMockAuthChecker) DominatesCheck(context.Context, string) bool { return false }

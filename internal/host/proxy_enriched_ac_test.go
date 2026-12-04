@@ -33,6 +33,7 @@ type testAuthChecker interface {
 	CheckAccess(context.Context, string, string, []kdexv1alpha1.SecurityRequirement, ...string) (bool, error)
 	BindRequirements(entitlements.ParsedRequirements, entitlements.Binding) (entitlements.ParsedRequirements, error)
 	GetParsedEntitlements(context.Context) entitlements.ParsedEntitlements
+	DominatesCheck(context.Context, string) bool
 	HoldsScope(context.Context, string) bool
 	HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool
 	ParseRequirements([]kdexv1alpha1.SecurityRequirement) entitlements.ParsedRequirements
@@ -189,6 +190,7 @@ func (c *recordingAuthChecker) HoldsScope(context.Context, string) bool { return
 func (c *recordingAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
 	return false
 }
+func (c *recordingAuthChecker) DominatesCheck(context.Context, string) bool { return false }
 
 // TestProxy_FunctionClaimMappingCannotWidenOrRenameTheFAT pins
 // kdex-tech/host-manager#211 end to end. A KDexFunction author writes the

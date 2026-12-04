@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -12,8 +13,11 @@ import (
 
 // AuthorizationChecker validates whether a user has the required permissions.
 type AuthorizationChecker struct {
-	ec  *entitlements.EntitlementsChecker
-	log logr.Logger
+	// anonymousEntitlements are the raw strings ec grants a caller with no
+	// entitlements, kept for DominatesCheck. Never mutated after construction.
+	anonymousEntitlements []string
+	ec                    *entitlements.EntitlementsChecker
+	log                   logr.Logger
 	// scopeBuckets files a token's `scope` claim into the "oidc" or "oauth2"
 	// scheme bucket by its auth_method. It is deliberately OFF, and nothing in
 	// production turns it on. Until the DCR consent work, no token this host
@@ -32,8 +36,9 @@ type AuthorizationChecker struct {
 // NewAuthorizationChecker creates a new authorization checker.
 func NewAuthorizationChecker(anonymousEntitlements []string, log logr.Logger) *AuthorizationChecker {
 	return &AuthorizationChecker{
-		ec:  entitlements.NewEntitlementsChecker(anonymousEntitlements, "", false).WithLogger(log.WithName("entitlements")),
-		log: log,
+		anonymousEntitlements: slices.Clone(anonymousEntitlements),
+		ec:                    entitlements.NewEntitlementsChecker(anonymousEntitlements, "", false).WithLogger(log.WithName("entitlements")),
+		log:                   log,
 	}
 }
 
@@ -99,6 +104,42 @@ func (ac *AuthorizationChecker) CalculateRequirements(
 }
 
 func (ac *AuthorizationChecker) GetParsedEntitlements(ctx context.Context) entitlements.ParsedEntitlements {
+	return ac.ParseEntitlements(ac.userEntitlements(ctx))
+}
+
+// DominatesCheck reports whether some entitlement the caller holds DOMINATES
+// check (entitlements.Dominates): wildcards count on the held side only, so a
+// wildcard spelled in check -- tags::read, vector_stores:*@tags:t:read --
+// passes only for a grant at least that broad, never for a narrower one
+// (tags:one:read). The held set is the caller's authContext "entitlements"
+// as GetParsedEntitlements files them under the default "bearer" scheme (the
+// scheme HoldsScope verifies; the PAT-bridge "oauth2" mirror carries the same
+// strings), or the checker's anonymous entitlements when the caller holds
+// none in any scheme -- the library's own anonymity rule.
+func (ac *AuthorizationChecker) DominatesCheck(ctx context.Context, check string) bool {
+	userEntitlements := ac.userEntitlements(ctx)
+	held := userEntitlements["bearer"]
+	anonymous := true
+	for _, list := range userEntitlements {
+		if len(list) > 0 {
+			anonymous = false
+			break
+		}
+	}
+	if anonymous {
+		held = ac.anonymousEntitlements
+	}
+	for _, h := range held {
+		if entitlements.Dominates(h, check) {
+			return true
+		}
+	}
+	return false
+}
+
+// userEntitlements buckets the caller's raw entitlement strings by scheme,
+// the map GetParsedEntitlements parses.
+func (ac *AuthorizationChecker) userEntitlements(ctx context.Context) entitlements.Entitlements {
 	authContext, _ := GetAuthContext(ctx)
 
 	userEntitlements := entitlements.Entitlements{}
@@ -149,7 +190,7 @@ func (ac *AuthorizationChecker) GetParsedEntitlements(ctx context.Context) entit
 		}
 	}
 
-	return ac.ParseEntitlements(userEntitlements)
+	return userEntitlements
 }
 
 func (ac *AuthorizationChecker) ParseEntitlements(e entitlements.Entitlements) entitlements.ParsedEntitlements {
