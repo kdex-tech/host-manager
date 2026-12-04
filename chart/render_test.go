@@ -63,6 +63,17 @@ func renderChart(t *testing.T, sets ...string) string {
 	// lives in the PARENT chart, gated on .Values.valkey.enabled. A Chart.yaml
 	// alone is a valid (empty) chart and satisfies the presence check.
 	stub := filepath.Join(dst, "charts", "valkey")
+	// A real dependency archive left in charts/ by `make lint` (helm
+	// dependency build) would render the subchart's own Deployment ahead of
+	// the parent's and break docOfKind-based assertions: drop it so the stub
+	// below is the only valkey.
+	if archives, _ := filepath.Glob(filepath.Join(dst, "charts", "*.tgz")); len(archives) > 0 {
+		for _, a := range archives {
+			if err := os.Remove(a); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if err := os.MkdirAll(stub, 0o755); err != nil {
 		t.Fatal(err)
 	}
