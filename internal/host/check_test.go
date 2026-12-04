@@ -404,11 +404,41 @@ func TestCheck_ChecksBeyondTheCountCapAreUnsupported(t *testing.T) {
 	assert.True(t, json.Valid(raw["passed"]))
 }
 
+// TestCheck_ParsesEntitlementsOncePerRequest pins #310 quad M2/M6: the
+// caller's entitlements are parsed once per /-/check request, however many
+// contextual checks it carries. The double's HoldsScope re-parses (as the real
+// one does), so the handler must evaluate through HoldsScopeParsed.
+func TestCheck_ParsesEntitlementsOncePerRequest(t *testing.T) {
+	cacheManager, err := cache.NewCacheManager("", "foo", nil)
+	require.NoError(t, err)
+	hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
+	mockAC := &checkAuthChecker{allowed: map[string]bool{"vector_stores:vs_a@tags:t0:read": true}}
+	hh.authChecker = mockAC
+
+	checks := []string{"tags:t:read"}
+	for i := range 5 {
+		checks = append(checks, fmt.Sprintf("vector_stores:vs_a@tags:t%d:read", i))
+	}
+	reqBody, err := json.Marshal(CheckRequest{Checks: checks})
+	require.NoError(t, err)
+	req := httptest.NewRequest("POST", "/-/check", bytes.NewBuffer(reqBody))
+	w := httptest.NewRecorder()
+	hh.CheckHandler(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	assert.Equal(t, 1, mockAC.parseCalls, "GetParsedEntitlements once per request")
+	var resp checkWire
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, []string{"vector_stores:vs_a@tags:t0:read"}, resp.Passed)
+}
+
 type checkAuthChecker struct {
 	allowed            map[string]bool
 	parsedEntitlements entitlements.ParsedEntitlements
 	// seen records every check string handed to the checker for evaluation.
 	seen []string
+	// parseCalls counts GetParsedEntitlements calls.
+	parseCalls int
 }
 
 func (m *checkAuthChecker) CalculateRequirements(string, string, []kdexv1alpha1.SecurityRequirement, ...string) ([]kdexv1alpha1.SecurityRequirement, error) {
@@ -420,6 +450,7 @@ func (m *checkAuthChecker) CheckAccess(context.Context, string, string, []kdexv1
 }
 
 func (m *checkAuthChecker) GetParsedEntitlements(context.Context) entitlements.ParsedEntitlements {
+	m.parseCalls++
 	return m.parsedEntitlements
 }
 
@@ -441,7 +472,12 @@ func (m *checkAuthChecker) VerifyResourceParsedEntitlements(resource, resourceNa
 	return m.allowed[key], nil
 }
 
-func (m *checkAuthChecker) HoldsScope(_ context.Context, scope string) bool {
+// HoldsScope re-parses the caller's entitlements, as the real one does.
+func (m *checkAuthChecker) HoldsScope(ctx context.Context, scope string) bool {
+	return m.HoldsScopeParsed(m.GetParsedEntitlements(ctx), scope)
+}
+
+func (m *checkAuthChecker) HoldsScopeParsed(_ entitlements.ParsedEntitlements, scope string) bool {
 	m.seen = append(m.seen, scope)
 	return m.allowed[scope]
 }

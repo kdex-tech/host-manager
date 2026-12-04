@@ -559,3 +559,27 @@ func TestAuthorizationChecker_ColonInIdentityIsADenial(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, ok)
 }
+
+// TestAuthorizationChecker_HoldsScopeParsedMatchesHoldsScope pins that
+// HoldsScopeParsed, given the caller's already-parsed entitlements, decides
+// exactly as HoldsScope does: contextual, flat and opaque scopes alike.
+func TestAuthorizationChecker_HoldsScopeParsedMatchesHoldsScope(t *testing.T) {
+	ac := NewAuthorizationChecker(nil, logr.Discard())
+	ctx := SetAuthContext(context.Background(), AuthContext{
+		"sub":          "alice",
+		"entitlements": []string{"tags:t:read", "vector_stores:vs_a@tags:u:read", "email"},
+	})
+	parsed := ac.GetParsedEntitlements(ctx)
+
+	for scope, want := range map[string]bool{
+		"vector_stores:vs_a@tags:t:read": true,  // flat grant covers every context
+		"vector_stores:vs_a@tags:u:read": true,  // contextual exact
+		"vector_stores:vs_b@tags:u:read": false, // another store
+		"tags:u:read":                    false, // contextual never covers flat
+		"email":                          true,  // opaque exact
+		"profile":                        false, // opaque, not held
+	} {
+		assert.Equal(t, want, ac.HoldsScopeParsed(parsed, scope), "HoldsScopeParsed %s", scope)
+		assert.Equal(t, want, ac.HoldsScope(ctx, scope), "HoldsScope %s", scope)
+	}
+}

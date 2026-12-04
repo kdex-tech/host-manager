@@ -142,3 +142,6 @@ func TestProxyGateErroredCheckIs500NotADenial(t *testing.T) {
 }
 
 func (faultyChecker) HoldsScope(context.Context, string) bool { return false }
+func (faultyChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}

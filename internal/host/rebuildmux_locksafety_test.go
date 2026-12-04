@@ -146,3 +146,6 @@ func TestRebuildMux_NoOrphanLockOnPanic(t *testing.T) {
 }
 
 func (p *panickingAuthChecker) HoldsScope(context.Context, string) bool { return false }
+func (p *panickingAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}

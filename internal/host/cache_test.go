@@ -357,6 +357,9 @@ func TestSetHost_DoesNotEvictUncycledCache(t *testing.T) {
 }
 
 func (m *mockAuthChecker) HoldsScope(context.Context, string) bool { return false }
+func (m *mockAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}
 
 // The render caches are keyed by CR-status checksums only, so a binary whose
 // render format changed would read the previous binary's renders as current.

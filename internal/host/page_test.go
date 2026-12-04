@@ -263,3 +263,6 @@ func TestPageHandlerFunc_Redirection(t *testing.T) {
 }
 
 func (m *pageMockAuthChecker) HoldsScope(context.Context, string) bool { return false }
+func (m *pageMockAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}

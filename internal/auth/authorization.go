@@ -56,13 +56,18 @@ func (ac *AuthorizationChecker) CheckAccess(
 	return ac.VerifyResourceParsedEntitlements(resource, resourceName, parsedEntitlements, requirements, verbs...)
 }
 
-// HoldsScope reports whether the caller satisfies scope verified as a
-// requirement string, with the gate's ordinary matching (contexts included).
-// An opaque scope matches only by exact name, so no wildcard or `all` grant
-// implies it.
+// HoldsScope reports whether the caller satisfies scope, verified as a
+// requirement string with the gate's ordinary matching (contexts included);
+// opaque scopes match only by exact name.
 func (ac *AuthorizationChecker) HoldsScope(ctx context.Context, scope string) bool {
+	return ac.HoldsScopeParsed(ac.GetParsedEntitlements(ctx), scope)
+}
+
+// HoldsScopeParsed is HoldsScope against entitlements the caller already
+// parsed with GetParsedEntitlements, so a batch of scopes parses them once.
+func (ac *AuthorizationChecker) HoldsScopeParsed(ent entitlements.ParsedEntitlements, scope string) bool {
 	requirements := ac.ParseRequirements([]kdexv1alpha1.SecurityRequirement{{"bearer": {scope}}})
-	return ac.ec.VerifyParsedEntitlements(ac.GetParsedEntitlements(ctx), requirements)
+	return ac.ec.VerifyParsedEntitlements(ent, requirements)
 }
 
 func (ac *AuthorizationChecker) CalculateRequirements(

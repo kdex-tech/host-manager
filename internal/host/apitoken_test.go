@@ -317,3 +317,6 @@ func (m *mockApitokenAuthChecker) VerifyResourceParsedEntitlements(s1, s2 string
 }
 
 func (m *mockApitokenAuthChecker) HoldsScope(context.Context, string) bool { return false }
+func (m *mockApitokenAuthChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}

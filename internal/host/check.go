@@ -82,7 +82,7 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	//     given verb.
 	//   - contextual, <ctxRes>:<ctxName>@<resource>:<resourceName>:<verb>
 	//     (entitlements 0.7.0), when ValidateEntitlement accepts it. It is
-	//     evaluated by HoldsScope, which verifies it as a requirement exactly
+	//     evaluated by HoldsScopeParsed, which verifies it as a requirement exactly
 	//     as the gate does at request time: a flat grant (tags:t:read,
 	//     tags:*:read, tags::all) satisfies vector_stores:vs@tags:t:read; a
 	//     contextual grant never satisfies a flat check; a grant scoped to
@@ -120,7 +120,7 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 		case len(parts) >= 4 && entitlements.ValidateEntitlement(check) == nil:
 			// ValidateEntitlement accepts a 4+-part string only in contextual
 			// form; any other shape is too_many_segments.
-			if hh.authChecker.HoldsScope(r.Context(), check) {
+			if hh.authChecker.HoldsScopeParsed(parsedUserEntitlements, check) {
 				passed = append(passed, check)
 			}
 		default:

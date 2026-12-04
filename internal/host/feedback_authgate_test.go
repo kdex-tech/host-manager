@@ -378,5 +378,11 @@ func (statelessDenier) VerifyResourceParsedEntitlements(string, string, entitlem
 }
 
 func (m *snifferGateChecker) HoldsScope(context.Context, string) bool { return false }
+func (m *snifferGateChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}
 
 func (statelessDenier) HoldsScope(context.Context, string) bool { return false }
+func (statelessDenier) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}

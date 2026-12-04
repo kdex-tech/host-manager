@@ -507,3 +507,6 @@ func normalizeAud(t *testing.T, claims jwt.MapClaims) []string {
 }
 
 func (g *e2eEntitlementGateChecker) HoldsScope(context.Context, string) bool { return false }
+func (g *e2eEntitlementGateChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}

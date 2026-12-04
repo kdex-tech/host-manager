@@ -279,3 +279,6 @@ func TestProxyPAT_HostAudienceOnOAuth2APIKeyFunction(t *testing.T) {
 }
 
 func (g *entitlementGateChecker) HoldsScope(context.Context, string) bool { return false }
+func (g *entitlementGateChecker) HoldsScopeParsed(entitlements.ParsedEntitlements, string) bool {
+	return false
+}
