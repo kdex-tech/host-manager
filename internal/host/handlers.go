@@ -593,7 +593,7 @@ func (hh *HostHandler) checkHandler(mux *http.ServeMux, registeredPaths map[stri
 									},
 									[]string{"application/json"},
 								),
-								Description: new("Subset of resource identifiers that passed the check, plus any that could not be evaluated"),
+								Description: new("Check strings the caller holds (passed); strings that could not be evaluated are listed separately in unsupported."),
 							}),
 							openapi.WithStatus(400, &openapi.ResponseRef{
 								Ref: ko.RespRefBadRequest,

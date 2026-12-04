@@ -314,6 +314,8 @@ func TestCheck_UnsupportedChecksAreReported(t *testing.T) {
 		"vector_stores:vs_a@tags:café:read", // non-canonically encoded name
 		"a:b:c:d",                           // 4 parts, no context '@'
 		"pages::read",                       // 3-part, verify errors on empty name
+		"pages:/home:",                      // 3-part, empty verb (would default to read)
+		"tags:t:",                           // ditto, held via tags::all
 	}
 	evaluable := "vector_stores:vs_a@tags:t:read"
 

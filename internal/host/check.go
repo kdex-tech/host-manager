@@ -99,10 +99,10 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	//
 	// Anything else -- opaque and short (1- or 2-part) strings, a 4+-part
 	// string ValidateEntitlement rejects (no context, a {placeholder}, a
-	// non-canonically encoded name), a 3-part string whose verify errors -- is
-	// reported in Unsupported, so it is distinguishable from a deny. So is a
-	// string over maxCheckStringBytes or past the maxCheckStrings-th check,
-	// truncated and never parsed.
+	// non-canonically encoded name), a 3-part string with an empty verb or
+	// whose verify errors -- is reported in Unsupported, so it is
+	// distinguishable from a deny. So is a string over maxCheckStringBytes or
+	// past the maxCheckStrings-th check, truncated and never parsed.
 	parsedUserEntitlements := checker.GetParsedEntitlements(r.Context())
 	noRequirements := checker.ParseRequirements(nil)
 	passed := []string{}
@@ -116,6 +116,10 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		parts := strings.Split(check, ":")
 		switch {
+		case len(parts) == 3 && parts[2] == "":
+			// An empty verb would silently default to read in the library;
+			// the check did not ask about read, so it is not evaluated.
+			unsupported = append(unsupported, check)
 		case len(parts) == 3:
 			authorized, err := checker.VerifyResourceParsedEntitlements(
 				parts[0], parts[1], parsedUserEntitlements, noRequirements, parts[2])
