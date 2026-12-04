@@ -132,8 +132,11 @@ type Config struct {
 	// EVERY token the host issues: the session Signer above bakes them in, and
 	// the per-function FAT signer (proxy.go) prepends them to its own
 	// fn.Spec.ClaimMappings — so a rule authored once on the host applies
-	// uniformly. See #138.
+	// uniformly. See #138. Build sets it with setClaimMappings, which also
+	// caches its targets (ClaimMappingTargets).
 	ClaimMappings []dmapper.MappingRule
+	// claimMappingTargets caches ClaimMappingTargets for ClaimMappings.
+	claimMappingTargets map[string]struct{}
 
 	// ClaimMapper is ClaimMappings compiled once, retained so any reader of an
 	// auth context can apply the SAME enrichment the session-token signer does.
@@ -152,10 +155,28 @@ type Config struct {
 // write (sign.TargetClaim). A session token's value for one of these may be
 // the host's output, not what the subject's authenticator asserted, so a
 // mint that reads claims back from a minted token must not treat it as
-// IdP-asserted (authCodeIdentityClaims). See kdex-tech/host-manager#311.
+// IdP-asserted (authCodeIdentityClaims). Computed once by Build (via
+// setClaimMappings), since every auth-code redemption and refresh reads it;
+// a Config assembled without either (a test literal) computes it per call.
+// The returned map is shared: callers must not modify it. See
+// kdex-tech/host-manager#311.
 func (c *Config) ClaimMappingTargets() map[string]struct{} {
-	targets := make(map[string]struct{}, len(c.ClaimMappings))
-	for _, rule := range c.ClaimMappings {
+	if c.claimMappingTargets != nil {
+		return c.claimMappingTargets
+	}
+	return claimMappingTargets(c.ClaimMappings)
+}
+
+// setClaimMappings installs rules as the host's ClaimMappings together with
+// their target set, so the two never disagree.
+func (c *Config) setClaimMappings(rules []dmapper.MappingRule) {
+	c.ClaimMappings = rules
+	c.claimMappingTargets = claimMappingTargets(rules)
+}
+
+func claimMappingTargets(rules []dmapper.MappingRule) map[string]struct{} {
+	targets := make(map[string]struct{}, len(rules))
+	for _, rule := range rules {
 		targets[sign.TargetClaim(rule)] = struct{}{}
 	}
 	return targets
@@ -325,7 +346,7 @@ func (cb *ConfigBuilder) Build(auth *kdexv1alpha1.Auth) (*Config, error) {
 
 		// Expose the host claimMappings so the per-function FAT signer can apply
 		// them too (they otherwise only shape the session token). See #138.
-		cfg.ClaimMappings = auth.ClaimMappings
+		cfg.setClaimMappings(auth.ClaimMappings)
 
 		var mapper *dmapper.Mapper
 		if len(auth.ClaimMappings) > 0 {

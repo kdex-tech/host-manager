@@ -7,6 +7,26 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestBindingKeyInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		claim           string
+		requireVerified bool
+		want            []string
+	}{
+		{"default empty binds on sub", "", true, nil},
+		{"explicit sub", "sub", true, nil},
+		{"email verified", "email", true, []string{"email", "email_verified"}},
+		{"email unverified allowed", "email", false, []string{"email"}},
+		{"custom claim", "upn", true, []string{"upn"}},
+		{"custom claim, flag ignored", "upn", false, []string{"upn"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, bindingKeyInputs(tc.claim, tc.requireVerified))
+		})
+	}
+}
+
 func TestResolveBindingKey(t *testing.T) {
 	const sub = "104187opaque"
 	cases := []struct {

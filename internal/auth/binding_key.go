@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -159,6 +160,21 @@ func resolveBindings(sp InternalIdentityProvider, bs BindingSubject) ([]string, 
 	return roles, entitlements, err
 }
 
+// bindingKeyInputs is the claims resolveBindingKey reads to bind on claim:
+// none when binding on `sub` (or "", its default), else the claim itself,
+// plus email_verified when binding on a verified email. It is the one
+// statement of that rule, shared by resolveBindingKey and by
+// mappedBindingClaims, which must agree on what the binding depends on.
+func bindingKeyInputs(claim string, requireVerified bool) []string {
+	if claim == "" || claim == "sub" {
+		return nil
+	}
+	if claim == "email" && requireVerified {
+		return []string{claim, "email_verified"}
+	}
+	return []string{claim}
+}
+
 // resolveBindingKey returns the value KDexRoleBinding.Subject is matched against
 // for a login, given the login's claims and the identity subject `sub`. It
 // implements the RoleBindingClaim feature: identity stays `sub`, but binding
@@ -170,14 +186,15 @@ func resolveBindings(sp InternalIdentityProvider, bs BindingSubject) ([]string, 
 //   - roleBindingClaim == "email" && requireEmailVerified && email_verified not
 //     truthy: returns sub, so an unverified address cannot inherit email-keyed roles.
 func resolveBindingKey(claims jwt.MapClaims, sub, roleBindingClaim string, requireEmailVerified bool) string {
-	if roleBindingClaim == "" || roleBindingClaim == "sub" {
+	inputs := bindingKeyInputs(roleBindingClaim, requireEmailVerified)
+	if len(inputs) == 0 {
 		return sub
 	}
 	v, ok := claims[roleBindingClaim].(string)
 	if !ok || v == "" {
 		return sub
 	}
-	if roleBindingClaim == "email" && requireEmailVerified && !emailVerifiedTruthy(claims) {
+	if slices.Contains(inputs, "email_verified") && !emailVerifiedTruthy(claims) {
 		return sub
 	}
 	return v

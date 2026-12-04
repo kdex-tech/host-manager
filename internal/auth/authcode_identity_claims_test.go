@@ -12,6 +12,7 @@ package auth
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,11 +26,78 @@ import (
 // target.
 func mappingWrites(target string) func(*Config) {
 	return func(cfg *Config) {
-		cfg.ClaimMappings = append(cfg.ClaimMappings, dmapper.MappingRule{
+		cfg.setClaimMappings(append(slices.Clone(cfg.ClaimMappings), dmapper.MappingRule{
 			SourceExpression: `"mapped"`,
 			TargetPropPath:   target,
-		})
+		}))
 	}
+}
+
+// An auth-code refresh lineage is re-narrowed against the CURRENT mapping
+// set at every refresh, not only when the code is issued and redeemed: a
+// rule that starts writing the binding claim mid-session (a
+// KDexHostExtension applied later) takes effect at the session's next
+// refresh. The session then binds on `sub`, says why at V(1), and the
+// rotated record no longer stores the claim. See kdex-tech/host-manager#311.
+func TestAuthCodeRefresh_RenarrowsAgainstCurrentMappings(t *testing.T) {
+	ctx := context.Background()
+	ex := newAuthCodeRBCExchanger(t, "auth-code-renarrow-test", time.Hour)
+
+	ts, err := ex.RedeemAuthorizationCode(ctx, rbcAuthCode(t, ex, jwt.MapClaims{
+		"email": rbcEmail, "email_verified": true,
+	}), rbcClientID, rbcRedirectURI, "")
+	require.NoError(t, err)
+	require.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+		"precondition: with no mapping the redemption binds on email")
+	stored, ok := ex.lookupRefreshClaims(ctx, ts.RefreshToken)
+	require.True(t, ok)
+	require.Contains(t, stored.IDPClaims, "email", "precondition: the redemption's record carries email")
+
+	// The host's config changes mid-session: a rule now writes `email`.
+	mappingWrites("email")(&ex.config)
+	logs := captureRoleBindingLog(t, 1)
+
+	refreshed, err := ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
+	require.NoError(t, err)
+	assert.NotContains(t, accessTokenRoles(t, refreshed.AccessToken), "acme-admin",
+		"a refresh after the rule was added must bind on sub")
+	assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, refreshed.AccessToken))
+	assert.Contains(t, logs.String(), "the role-binding claim is a claimMappings target")
+	assert.Contains(t, logs.String(), `"`+SiteRefresh+`"`, "the log line names the refresh site")
+
+	rotated, ok := ex.lookupRefreshClaims(ctx, refreshed.RefreshToken)
+	require.True(t, ok)
+	assert.NotContains(t, rotated.IDPClaims, "email", "the rotated record must not re-store the mapped claim")
+	assert.True(t, rotated.AuthCodeLineage, "the rotated record stays in the auth-code lineage")
+}
+
+// The OIDC-login lineage binds on the raw id_token by design, so a rule
+// added mid-session does NOT re-narrow its stored claims: the refresh keeps
+// binding on the IdP's email and re-stores it.
+func TestOIDCLoginRefresh_NotRenarrowed(t *testing.T) {
+	ctx := context.Background()
+	f := newOIDCRBCFixture(t, "oidc-login-no-renarrow-test", nil)
+
+	login := f.login(t)
+	require.NotEmpty(t, login.RefreshToken)
+	stored, ok := f.ex.lookupRefreshClaims(ctx, login.RefreshToken)
+	require.True(t, ok)
+	require.Contains(t, stored.IDPClaims, "email")
+	require.False(t, stored.AuthCodeLineage, "the OIDC login's record is not an auth-code lineage")
+
+	mappingWrites("email")(&f.ex.config)
+	logs := captureRoleBindingLog(t, 1)
+
+	refreshed, err := f.ex.RedeemRefreshToken(ctx, login.RefreshToken, "")
+	require.NoError(t, err)
+	assert.Contains(t, accessTokenRoles(t, refreshed.AccessToken), "acme-admin",
+		"the OIDC-login refresh still binds on the id_token's email")
+	assert.NotContains(t, logs.String(), "claimMappings target")
+
+	rotated, ok := f.ex.lookupRefreshClaims(ctx, refreshed.RefreshToken)
+	require.True(t, ok)
+	assert.Equal(t, rbcEmail, rotated.IDPClaims["email"], "the OIDC-login record keeps the raw id_token claims")
+	assert.False(t, rotated.AuthCodeLineage)
 }
 
 func bindOn(claim string) func(*Config) {

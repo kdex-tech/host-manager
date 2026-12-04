@@ -174,22 +174,40 @@ type RefreshTokenClaims struct {
 	PredecessorID string `json:"pid,omitempty"`
 	Scope         string `json:"scp"`
 	Subject       string `json:"sub"`
-	// IDPClaims is the claim set the upstream IdP asserted at login, minus
-	// reservedMintClaims. Rotation re-mints through mintTokensFromSubject,
+	// AuthCodeLineage marks a session issued by an authorization-code
+	// redemption (mintTokensFromCode) and every rotation of it. Its IDPClaims
+	// are the narrowed identity set taken from a SESSION token, which the
+	// host's ClaimMappings already shaped, so each refresh re-narrows them
+	// against the current mapping set (authCodeIdentityClaims). AuthMethod
+	// cannot say this: the auth-code and password grants both record
+	// "oauth2". False on every other lineage, the OIDC login's included
+	// (it binds on the raw id_token by design), and on records written
+	// before this field existed, which keep the pre-existing replay;
+	// omitempty keeps those round-tripping unchanged. See
+	// kdex-tech/host-manager#311.
+	AuthCodeLineage bool `json:"acl,omitempty"`
+	// IDPClaims is the claim set the session's mint carries forward. For the
+	// OIDC login it is what the upstream IdP asserted at login, minus
+	// reservedMintClaims. For an auth-code lineage it is only the narrowed
+	// identity set (authCodeIdentityClaims): the signer's identity claims and
+	// the role-binding claim, never a ClaimMappings target, re-narrowed at
+	// every refresh. Rotation re-mints through mintTokensFromSubject,
 	// which knows only what FindInternalRolesAndEntitlements returns -- so
 	// without this every IdP-supplied claim (email, profile, and any custom
 	// claim a host's ClaimMappings reads as an INPUT) would vanish at the
-	// first rotation, an hour into the session. Empty for non-OIDC grants
-	// and for records written before this field existed; omitempty keeps
-	// those round-tripping unchanged.
+	// first rotation, an hour into the session. Empty for the other grants
+	// (local, password, client) and for records written before this field
+	// existed; omitempty keeps those round-tripping unchanged.
 	//
-	// Deliberately NOT allowlisted down to the claims the signer projects: a
-	// host's ClaimMappings is CEL over the WHOLE signing context, so any claim
-	// can be a mapper INPUT, and a fixed allowlist is exactly what would drop
-	// the custom one some tenant depends on. The cost is that identity claims
-	// (email, name, ...) now sit in the refresh-token cache beside the `sub`
-	// already there -- same store, same trust boundary, more PII at rest.
-	// See kdex-tech/host-manager#189.
+	// The OIDC login's set is deliberately NOT allowlisted down to the claims
+	// the signer projects: a host's ClaimMappings is CEL over the WHOLE
+	// signing context, so any claim can be a mapper INPUT, and a fixed
+	// allowlist is exactly what would drop the custom one some tenant depends
+	// on. (The auth-code set is narrowed because its source is this host's
+	// own session token, not the IdP; see authCodeIdentityClaims.) The cost
+	// is that identity claims (email, name, ...) now sit in the refresh-token
+	// cache beside the `sub` already there -- same store, same trust
+	// boundary, more PII at rest. See kdex-tech/host-manager#189 and #311.
 	IDPClaims jwt.MapClaims `json:"idpc,omitempty"`
 	// UpstreamRefreshToken is the refresh token the IdP issued for this
 	// session, held so a rotation can re-derive the user from the IdP instead
@@ -1826,7 +1844,7 @@ func (e *Exchanger) RedeemRefreshToken(ctx context.Context, tokenID, clientID st
 	// to do it with. This is the only point at which an account disabled,
 	// suspended, or stripped of its groups upstream can reach a session that
 	// is already established. See kdex-tech/host-manager#190.
-	idpClaims := claims.IDPClaims
+	idpClaims := e.lineageIDPClaims(claims)
 	upstreamRefreshToken := claims.UpstreamRefreshToken
 	if upstreamRefreshToken != "" {
 		refreshed, rotatedUpstream, uerr := e.refreshUpstreamClaims(ctx, upstreamRefreshToken, claims.Subject)
@@ -1867,6 +1885,7 @@ func (e *Exchanger) RedeemRefreshToken(ctx context.Context, tokenID, clientID st
 	// this one replaced -- the key its grace record lives under -- so
 	// RevokeRefreshToken can tear that record down too (see there).
 	ts.RefreshToken, err = e.createRefreshToken(ctx, RefreshTokenClaims{
+		AuthCodeLineage:      claims.AuthCodeLineage,
 		AuthMethod:           claims.AuthMethod,
 		ClientID:             claims.ClientID,
 		IDPClaims:            idpClaims,
@@ -2231,14 +2250,7 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 	// claims.Subject (its historical behavior). See kdex-tech/host-manager#189
 	// and #311.
 	idpClaims := e.authCodeIdentityClaims(claims.IDPClaims)
-	if mapped := e.mappedBindingClaims(); len(mapped) > 0 {
-		// The binding claim was not carried (a ClaimMappings rule writes it),
-		// so this session binds on `sub`. Say so once per redemption, or an
-		// operator sees only a missing role. Claim names only, never values.
-		bindingKeyLog.V(1).Info(
-			"the role-binding claim is a claimMappings target, so this authorization-code session binds roles on sub",
-			"site", SiteAuthCode, "role_binding_claim", e.config.OIDC.RoleBindingClaim, "claims", mapped)
-	}
+	e.logMappedBindingFallback(SiteAuthCode)
 	bs, err := e.userBindingSubject(idpClaims, claims.Subject, SiteAuthCode)
 	if err != nil {
 		return failed("%w", err)
@@ -2301,11 +2313,12 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 		// ClaimMappings the same claims. Without it a rotation re-minted with
 		// nil idpClaims and fell back to `sub` (#311).
 		ts.RefreshToken, err = e.createRefreshToken(ctx, RefreshTokenClaims{
-			AuthMethod: claims.AuthMethod,
-			ClientID:   claims.ClientID,
-			IDPClaims:  idpClaims,
-			Scope:      grantedScopeStr,
-			Subject:    claims.Subject,
+			AuthCodeLineage: true,
+			AuthMethod:      claims.AuthMethod,
+			ClientID:        claims.ClientID,
+			IDPClaims:       idpClaims,
+			Scope:           grantedScopeStr,
+			Subject:         claims.Subject,
 		})
 		if err != nil {
 			return TokenSet{}, fmt.Errorf("%w: failed to create refresh token: %v", ErrServerError, err)
@@ -2531,7 +2544,10 @@ func mergeGrants(signingContext jwt.MapClaims, roles, entitlements []string) {
 // session binds on `sub` (an under-grant; mintTokensFromCode logs why). A
 // mint-owned or grant claim (isMintOwnedClaim) is never carried, whatever
 // RoleBindingClaim names. nil when nothing is left, so a code from a
-// non-OIDC grant stores no IDPClaims. See kdex-tech/host-manager#311.
+// non-OIDC grant stores no IDPClaims. Applied at /-/authorize, at redemption
+// and at every refresh of the lineage (RefreshTokenClaims.AuthCodeLineage),
+// each against the current mapping set; it is idempotent. See
+// kdex-tech/host-manager#311.
 func (e *Exchanger) authCodeIdentityClaims(snapshot jwt.MapClaims) jwt.MapClaims {
 	carried := sign.IdentityClaims()
 	if claim := e.config.OIDC.RoleBindingClaim; claim != "" {
@@ -2563,22 +2579,46 @@ func (e *Exchanger) authCodeIdentityClaims(snapshot jwt.MapClaims) jwt.MapClaims
 // therefore never carries: the RoleBindingClaim itself, and email_verified
 // when binding on a verified email. Empty when binding on `sub`.
 func (e *Exchanger) mappedBindingClaims() []string {
-	claim := e.config.OIDC.RoleBindingClaim
-	if claim == "" || claim == "sub" {
-		return nil
-	}
-	depends := []string{claim}
-	if claim == "email" && e.config.OIDC.RequireEmailVerified {
-		depends = append(depends, "email_verified")
-	}
 	mapped := e.config.ClaimMappingTargets()
 	var hit []string
-	for _, c := range depends {
+	for _, c := range bindingKeyInputs(e.config.OIDC.RoleBindingClaim, e.config.OIDC.RequireEmailVerified) {
 		if _, target := mapped[c]; target {
 			hit = append(hit, c)
 		}
 	}
 	return hit
+}
+
+// lineageIDPClaims is the claim set a refresh replays from its record. An
+// auth-code lineage's claims came from a session token the host's
+// ClaimMappings shaped, so they are re-narrowed against the CURRENT mapping
+// set, as redemption does: a rule added mid-session takes effect at the next
+// refresh (binding on `sub`, logged at V(1)), and the rotated record stores
+// the narrowed set. Every other lineage's claims are returned as stored --
+// the OIDC login's above all, which binds on the raw id_token by design.
+// See kdex-tech/host-manager#311.
+func (e *Exchanger) lineageIDPClaims(claims RefreshTokenClaims) jwt.MapClaims {
+	if !claims.AuthCodeLineage {
+		return claims.IDPClaims
+	}
+	e.logMappedBindingFallback(SiteRefresh)
+	return e.authCodeIdentityClaims(claims.IDPClaims)
+}
+
+// logMappedBindingFallback says, at V(1), that an auth-code session binds
+// roles on `sub` because a ClaimMappings rule writes a claim its binding key
+// depends on (mappedBindingClaims), which authCodeIdentityClaims therefore
+// did not carry. Once per redemption or refresh at site, or an operator sees
+// only a missing role. Claim names only, never values. A no-op when nothing
+// the binding reads is mapped.
+func (e *Exchanger) logMappedBindingFallback(site string) {
+	mapped := e.mappedBindingClaims()
+	if len(mapped) == 0 {
+		return
+	}
+	bindingKeyLog.V(1).Info(
+		"the role-binding claim is a claimMappings target, so this authorization-code session binds roles on sub",
+		"site", site, "role_binding_claim", e.config.OIDC.RoleBindingClaim, "claims", mapped)
 }
 
 // mergeIDPList unions an IdP-asserted roles/entitlements claim with the list
