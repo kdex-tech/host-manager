@@ -106,9 +106,18 @@ const ClaimClientID = "client_id"
 var mintDecidedClaims = []string{"auth_method", ClaimSubjectKind, ClaimClientID}
 
 // projectedClaims are the inline claims Project copies from the signing
-// context (see Project): every mint-decided claim, plus the rest.
-var projectedClaims = append(slices.Clone(mintDecidedClaims),
-	"email", "email_verified", "entitlements", "idp", "roles", "scope", "scp", "grant_type", "act")
+// context (see Project): every mint-decided claim, every identity claim,
+// plus the rest.
+var projectedClaims = slices.Concat(mintDecidedClaims, identityClaims,
+	[]string{"entitlements", "idp", "roles", "scope", "scp", "grant_type", "act"})
+
+// emailClaims is the OIDC email-scope family. email_verified rides with email.
+var emailClaims = []string{"email", "email_verified"}
+
+// identityClaims are the claims a token carries from its signing context
+// that describe the subject: the email-scope family and the profile-scope
+// allow-list. See IdentityClaims.
+var identityClaims = slices.Concat(emailClaims, profileClaims)
 
 // MintDecidedClaims returns a copy of the claims the mint decides, so a test
 // outside this package can pin each one as reserved and carried through
@@ -261,7 +270,7 @@ var profileClaims = []string{
 // a minted token (the authorization-code mint does) must drop the ones the
 // host's rules target. See kdex-tech/host-manager#311.
 func IdentityClaims() []string {
-	return append([]string{"email", "email_verified"}, profileClaims...)
+	return slices.Clone(identityClaims)
 }
 
 // Project derives the deterministic claim set that will be signed for a
@@ -336,15 +345,11 @@ func (s *Signer) Project(signingContext jwt.MapClaims) (jwt.MapClaims, error) {
 	//
 	// All three are mint-decided (mintDecidedClaims), which projectedClaims is
 	// built from, so a claim the mint decides is always carried through, and
-	// reserved, so the mapper below cannot overwrite it.
+	// reserved, so the mapper below cannot overwrite it. projectedClaims also
+	// holds every identity claim (email family, profile allow-list), so the
+	// claims the authorization-code mint carries (IdentityClaims) are by
+	// construction the ones copied here.
 	for _, claim := range projectedClaims {
-		if val, ok := signingContext[claim]; ok {
-			projected[claim] = val
-		}
-	}
-
-	// profile claims
-	for _, claim := range profileClaims {
 		if val, ok := signingContext[claim]; ok {
 			projected[claim] = val
 		}
@@ -536,8 +541,9 @@ func confineByScope(projected jwt.MapClaims, grantedScopes []string) {
 	if !granted("email") {
 		// email_verified rides with email: it is meaningless (and a leak of
 		// login-time IdP state) on a token whose email scope was not granted.
-		delete(projected, "email")
-		delete(projected, "email_verified")
+		for _, claim := range emailClaims {
+			delete(projected, claim)
+		}
 	}
 	if !granted("profile") {
 		for _, claim := range profileClaims {

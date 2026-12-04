@@ -295,9 +295,9 @@ func TestAuthCodeEmailRoleBinding(t *testing.T) {
 	ctx := context.Background()
 	ex := newAuthCodeRBCExchanger(t, "auth-code-rbc-test", 0)
 
-	// IDPClaims mirrors what the /-/authorize handler snapshots from the
-	// session's authContext (idpClaimSnapshot(jwt.MapClaims(authCtx))): the
-	// non-reserved claims asserted at login, including email/email_verified.
+	// IDPClaims mirrors what the /-/authorize handler carries from the
+	// session's authContext (authCodeIdentityClaims(jwt.MapClaims(authCtx))):
+	// its identity claims, including email/email_verified.
 	ts, err := ex.RedeemAuthorizationCode(ctx, rbcAuthCode(t, ex, jwt.MapClaims{
 		"email":          rbcEmail,
 		"email_verified": true,
@@ -416,18 +416,14 @@ func TestAuthCodeEmailRoleBinding_SurvivesRefreshRotations(t *testing.T) {
 	}), rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
 
-	for i, step := range []string{"redemption", "first refresh", "second refresh"} {
-		if i > 0 {
-			require.NotEmpty(t, ts.RefreshToken, "the %s needs a refresh token to rotate", step)
-			ts, err = ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
-			require.NoError(t, err, step)
-		}
+	steps := []string{"redemption", "first refresh", "second refresh"}
+	rotateAndAssert(t, ex, ts, steps, func(t *testing.T, step string, ts TokenSet) {
 		assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
 			"the email-keyed KDexRoleBinding must resolve a role on the %s", step)
 		assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken),
 			"identity must remain the opaque IdP sub on the %s", step)
 		assert.Equal(t, rbcOpaqueSub, ts.Subject, "TokenSet.Subject on the %s", step)
-	}
+	})
 }
 
 // TestAuthCodeRefresh_DoesNotReplaySessionGrants pins what an authorization
@@ -451,18 +447,15 @@ func TestAuthCodeRefresh_DoesNotReplaySessionGrants(t *testing.T) {
 	}), rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
 
-	for i, step := range []string{"redemption", "first refresh", "second refresh"} {
-		if i > 0 {
-			ts, err = ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
-			require.NoError(t, err, step)
-		}
+	steps := []string{"redemption", "first refresh", "second refresh"}
+	rotateAndAssert(t, ex, ts, steps, func(t *testing.T, step string, ts TokenSet) {
 		roles := accessTokenRoles(t, ts.AccessToken)
 		assert.Contains(t, roles, "acme-admin", step)
 		assert.NotContains(t, roles, "stale-role",
 			"a role from the session snapshot must not be replayed on the %s", step)
 		assert.NotContains(t, tokenEntitlements(t, ts.AccessToken), "pages:stale:read",
 			"an entitlement from the session snapshot must not be replayed on the %s", step)
-	}
+	})
 }
 
 // TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection is the
@@ -472,7 +465,7 @@ func TestAuthCodeRefresh_DoesNotReplaySessionGrants(t *testing.T) {
 // it never exercises how IDPClaims is actually produced in production.
 //
 // In production (oauth2.go AuthorizeHandler), IDPClaims is a snapshot of the
-// SESSION token's claims (idpClaimSnapshot(jwt.MapClaims(authCtx))), and that
+// SESSION token's claims (authCodeIdentityClaims(jwt.MapClaims(authCtx))), and that
 // session token was itself minted by a real login via SignScoped, which runs
 // sign.Signer.Project. Project's custom-claim whitelist historically allow-
 // listed "email" but not "email_verified", so the session token -- and thus
@@ -529,12 +522,7 @@ func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testin
 	ts, err := f.ex.RedeemAuthorizationCode(ctx, code, rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
 
-	for i, step := range []string{"redemption", "refresh"} {
-		if i > 0 {
-			require.NotEmpty(t, ts.RefreshToken, "the redemption must issue a refresh token")
-			ts, err = f.ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
-			require.NoError(t, err, step)
-		}
+	rotateAndAssert(t, f.ex, ts, []string{"redemption", "refresh"}, func(t *testing.T, step string, ts TokenSet) {
 		assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
 			"the email-keyed KDexRoleBinding must resolve a role on the auth-code %s under "+
 				"the DEFAULT secure config (RequireEmailVerified unset => true); this requires "+
@@ -543,7 +531,7 @@ func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testin
 		assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken),
 			"identity must remain the opaque IdP sub on the %s -- only role resolution keys on email", step)
 		assert.Equal(t, rbcOpaqueSub, ts.Subject, "TokenSet.Subject must also remain the opaque sub on the %s", step)
-	}
+	})
 }
 
 // TestMintPaths_ClaimMappingsSeeIdPClaims is #311's "also in scope": the

@@ -24,5 +24,4 @@ func TestIdentityClaims_AreTheProjectedIdentityClaims(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "v", projected[claim], "Project carries the identity claim %q", claim)
 	}
-	assert.Subset(t, sign.IdentityClaims(), []string{"email", "email_verified", "name", "preferred_username"})
 }

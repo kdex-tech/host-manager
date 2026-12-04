@@ -288,19 +288,22 @@ func (o *OAuth2) AuthorizeHandler(w http.ResponseWriter, r *http.Request) {
 
 	// 4. Generate Authorization Code
 	//
-	// IDPClaims snapshots the session's authContext claims (the login-time IdP
-	// assertions, e.g. email/email_verified) so the code-redemption mint can
-	// resolve the RoleBindingClaim binding key without a fresh IdP round-trip
-	// -- mirroring what the refresh path replays. authCtx is `AuthContext`
-	// (defined as `type AuthContext jwt.MapClaims`, context.go), which has no
-	// Claims() accessor, so it is converted to jwt.MapClaims directly. See
-	// kdex-tech/host-manager#189.
+	// IDPClaims carries the session's identity claims (email/email_verified,
+	// the profile family and the role-binding claim) so the code-redemption
+	// mint can resolve the RoleBindingClaim binding key without a fresh IdP
+	// round-trip -- mirroring what the refresh path replays. It is narrowed
+	// HERE, by the same authCodeIdentityClaims redemption applies, so the code
+	// never stores the session's roles, entitlements or ClaimMappings output;
+	// redemption narrows again for codes issued before this. authCtx is
+	// `AuthContext` (defined as `type AuthContext jwt.MapClaims`, context.go),
+	// which has no Claims() accessor, so it is converted to jwt.MapClaims
+	// directly. See kdex-tech/host-manager#189 and #311.
 	claims := AuthorizationCodeClaims{
 		AuthMethod:          AuthMethodOAuth2,
 		ClientID:            clientId,
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: codeChallengeMethod,
-		IDPClaims:           idpClaimSnapshot(jwt.MapClaims(authCtx)),
+		IDPClaims:           o.AuthExchanger.authCodeIdentityClaims(jwt.MapClaims(authCtx)),
 		RedirectURI:         redirectURI,
 		Resource:            resource,
 		Scope:               scope,
