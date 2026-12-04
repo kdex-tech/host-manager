@@ -800,8 +800,12 @@ func (e *Exchanger) ExchangeToken(ctx context.Context, oidcTokens OIDCExchange) 
 	}
 
 	signingContext[ClaimSubjectKind] = string(bs.Kind)
-	signingContext["roles"] = mergeIDPList(signingContext["roles"], roles)
-	signingContext["entitlements"] = mergeIDPList(signingContext["entitlements"], entitlements)
+	// The context IS the id_token's claims, so replaying their snapshot
+	// changes nothing here: the fold runs so the IdP/internal roles and
+	// entitlements union is the one every mint of this person's tokens
+	// performs (mintTokensFromSubject, mintTokensFromCode). See
+	// kdex-tech/host-manager#311.
+	foldIDPClaims(signingContext, idpClaims, roles, entitlements)
 
 	// 3. Mint the session access token the same way LoginLocal does -- scope
 	// filter with the browser-session default, then SignScoped. This path used
@@ -1963,7 +1967,9 @@ type AuthorizationCodeClaims struct {
 	// mirroring RefreshTokenClaims.IDPClaims. It is carried so the code-redemption
 	// mint can compute the role-binding key (e.g. email) the same way the login and
 	// refresh paths do, without a fresh IdP round-trip. omitempty keeps codes for
-	// non-OIDC grants unchanged.
+	// non-OIDC grants unchanged. It is a snapshot of the SESSION token, so the
+	// redemption carries forward only its identity claims
+	// (authCodeIdentityClaims, #311).
 	IDPClaims jwt.MapClaims `json:"idpc,omitempty"`
 	// JTI is the random per-code identifier used to enforce single-use
 	// semantics. Set on mint, looked up + deleted on redeem. See
@@ -2196,15 +2202,15 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 
 	// Role/entitlement resolution keys on the configured binding key, computed
 	// from the IdP-claims snapshot the /-/authorize handler stored in the auth
-	// code (claims.IDPClaims) exactly as the OIDC login path (ExchangeToken)
-	// computes it from the verified id_token, and exactly as
-	// mintTokensFromSubject's refresh path computes it from its own replayed
-	// snapshot -- so a session bound to an email-keyed KDexRoleBinding at
-	// login keeps that role across the authorization-code redemption too.
-	// claims.IDPClaims is nil for non-OIDC grants, for which resolveBindingKey
-	// degrades to claims.Subject (its historical behavior). See
-	// kdex-tech/host-manager#189.
-	bs, err := e.userBindingSubject(claims.IDPClaims, claims.Subject, SiteAuthCode)
+	// code exactly as the OIDC login path (ExchangeToken) computes it from the
+	// verified id_token, and exactly as mintTokensFromSubject's refresh path
+	// computes it from its own replayed snapshot -- so a session bound to an
+	// email-keyed KDexRoleBinding at login keeps that role across the
+	// authorization-code redemption too. idpClaims is nil for non-OIDC
+	// grants, for which resolveBindingKey degrades to claims.Subject (its
+	// historical behavior). See kdex-tech/host-manager#189.
+	idpClaims := e.authCodeIdentityClaims(claims.IDPClaims)
+	bs, err := e.userBindingSubject(idpClaims, claims.Subject, SiteAuthCode)
 	if err != nil {
 		return failed("%w", err)
 	}
@@ -2219,11 +2225,12 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 	signingContext := jwt.MapClaims{
 		"sub":            claims.Subject,
 		"auth_method":    string(claims.AuthMethod),
-		"roles":          roles,
-		"entitlements":   entitlements,
 		ClaimSubjectKind: string(bs.Kind),
 	}
 	setClientID(signingContext, claims.ClientID)
+	// The same replay the refresh rotation runs, so a ClaimMappings rule
+	// reading `email` sees it on an MCP client's token too (#311).
+	foldIDPClaims(signingContext, idpClaims, roles, entitlements)
 	mergeBackendClaims(signingContext, backend)
 
 	grantedScopes := applyScopeFilter(signingContext, claims.Scope, nil)
@@ -2254,9 +2261,14 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 	}
 
 	if e.IsRefreshTokenEnabled() {
+		// The record carries the same claim set this mint replayed, so every
+		// rotation resolves roles on the same binding key and hands
+		// ClaimMappings the same claims. Without it a rotation re-minted with
+		// nil idpClaims and fell back to `sub` (#311).
 		ts.RefreshToken, err = e.createRefreshToken(ctx, RefreshTokenClaims{
 			AuthMethod: claims.AuthMethod,
 			ClientID:   claims.ClientID,
+			IDPClaims:  idpClaims,
 			Scope:      grantedScopeStr,
 			Subject:    claims.Subject,
 		})
@@ -2320,25 +2332,17 @@ func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authM
 	setClientID(signingContext, clientID)
 
 	// Replay what the IdP asserted at login, then union its roles/entitlements
-	// with the FRESHLY-resolved internal ones -- the same merge ExchangeToken
-	// runs, so a rotated session is claim-identical to the one login minted
-	// while internal grants stay live. Empty for every non-OIDC grant, which
-	// leaves those paths exactly as they were.
+	// with the FRESHLY-resolved internal ones -- the same fold ExchangeToken
+	// and mintTokensFromCode run, so a rotated session is claim-identical to
+	// the one login minted while internal grants stay live. Empty for every
+	// non-OIDC grant, which leaves those paths exactly as they were.
 	// See kdex-tech/host-manager#189.
-	for k, v := range idpClaims {
-		if _, reserved := reservedMintClaims[k]; reserved {
-			continue
-		}
-		signingContext[k] = v
-	}
+	foldIDPClaims(signingContext, idpClaims, roles, entitlements)
 	if authMethod == AuthMethodOIDC {
 		// Derived, never carried: `idp` is in reservedMintClaims precisely so
 		// a stored value cannot rebind the identity provider.
 		signingContext["idp"] = "oidc"
 	}
-
-	signingContext["roles"] = mergeIDPList(signingContext["roles"], roles)
-	signingContext["entitlements"] = mergeIDPList(signingContext["entitlements"], entitlements)
 
 	mergeBackendClaims(signingContext, backend)
 
@@ -2440,6 +2444,62 @@ func idpClaimSnapshot(signingContext jwt.MapClaims) jwt.MapClaims {
 		snapshot[k] = v
 	}
 	return snapshot
+}
+
+// foldIDPClaims replays an IdP-claims snapshot into a signing context, minus
+// reservedMintClaims, and unions the IdP's roles/entitlements with the ones
+// this host resolved for the subject. It is the one place every mint of a
+// person's tokens folds the IdP's view in -- the OIDC login (ExchangeToken),
+// its refresh (mintTokensFromSubject) and the authorization-code redemption
+// an OAuth2/MCP client makes from that session (mintTokensFromCode) -- so a
+// host's ClaimMappings sees the same input on all three. A nil snapshot
+// leaves only the resolved roles/entitlements. What the token then CARRIES is
+// decided by the signer's projection and scope confinement, not by this.
+// See kdex-tech/host-manager#189 and #311.
+func foldIDPClaims(signingContext, idpClaims jwt.MapClaims, roles, entitlements []string) {
+	for k, v := range idpClaims {
+		if _, reserved := reservedMintClaims[k]; reserved {
+			continue
+		}
+		signingContext[k] = v
+	}
+	signingContext["roles"] = mergeIDPList(signingContext["roles"], roles)
+	signingContext["entitlements"] = mergeIDPList(signingContext["entitlements"], entitlements)
+}
+
+// authCodeIdentityClaims narrows an authorization code's IDPClaims to the
+// claims that came from whoever authenticated the subject: the signer's
+// identity claims (sign.IdentityClaims) and the configured role-binding
+// claim. The snapshot is the SESSION token's claims (oauth2.go
+// AuthorizeHandler), not an id_token's, so the rest of it is this host's own
+// output: the roles and entitlements it resolved at login and whatever a
+// ClaimMappings rule emitted. Carried forward, foldIDPClaims would union
+// those stale roles into every token of the code's refresh lineage, and a
+// replayed mapper output would shadow the fresh backend value
+// (mergeBackendClaims never overwrites), so a revoked KDexRoleBinding or a
+// changed backend grant would outlive itself until maxSessionAge. Both are
+// re-derived at every mint instead. nil when nothing is left, so a code from
+// a non-OIDC grant stores no IDPClaims. See kdex-tech/host-manager#311.
+func (e *Exchanger) authCodeIdentityClaims(snapshot jwt.MapClaims) jwt.MapClaims {
+	carried := sign.IdentityClaims()
+	if claim := e.config.OIDC.RoleBindingClaim; claim != "" {
+		carried = append(carried, claim)
+	}
+	var identity jwt.MapClaims
+	for _, claim := range carried {
+		v, ok := snapshot[claim]
+		if !ok {
+			continue
+		}
+		if _, reserved := reservedMintClaims[claim]; reserved {
+			continue
+		}
+		if identity == nil {
+			identity = jwt.MapClaims{}
+		}
+		identity[claim] = v
+	}
+	return identity
 }
 
 // mergeIDPList unions an IdP-asserted roles/entitlements claim with the list

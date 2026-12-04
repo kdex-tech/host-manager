@@ -244,6 +244,18 @@ var profileClaims = []string{
 	"zoneinfo",
 }
 
+// IdentityClaims returns a copy of the identity claims a signed token carries
+// from its signing context: the email-scope family and the profile-scope
+// allow-list. Every other claim a token carries is the mint's own (the
+// reserved claims, roles, entitlements) or a claimMappings rule's output.
+// So these are the only claims of an already-minted token that came from
+// whoever authenticated the subject, and the only ones the mint may carry
+// forward from it (the authorization-code mint does). See
+// kdex-tech/host-manager#311.
+func IdentityClaims() []string {
+	return append([]string{"email", "email_verified"}, profileClaims...)
+}
+
 // Project derives the deterministic claim set that will be signed for a
 // given signingContext. iat/exp/jti are deliberately omitted: they identify
 // the token, not the identity, and putting them in the projection defeats

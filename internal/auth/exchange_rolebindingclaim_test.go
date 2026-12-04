@@ -19,10 +19,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kdex-tech/dmapper"
 	"github.com/kdex-tech/host-manager/internal/cache"
 	"github.com/kdex-tech/host-manager/internal/keys"
 	"github.com/kdex-tech/host-manager/internal/sign"
@@ -290,17 +292,42 @@ func TestExchangeTokenEmailRoleBinding_UnverifiedEmailFallsBackToSub(t *testing.
 // could never match and the test fails with no "acme-admin" role on the
 // minted token.
 func TestAuthCodeEmailRoleBinding(t *testing.T) {
-	const (
-		opaqueSub   = "104187opaque"
-		email       = "alice@acme.io"
-		clientID    = "app"
-		redirectURI = "https://app.example.com/cb"
-	)
-
 	ctx := context.Background()
+	ex := newAuthCodeRBCExchanger(t, "auth-code-rbc-test", 0)
 
-	// Real signer so mintTokensFromCode can complete on redemption, mirroring
-	// newReplayTestExchanger (exchange_authcode_replay_test.go).
+	// IDPClaims mirrors what the /-/authorize handler snapshots from the
+	// session's authContext (idpClaimSnapshot(jwt.MapClaims(authCtx))): the
+	// non-reserved claims asserted at login, including email/email_verified.
+	ts, err := ex.RedeemAuthorizationCode(ctx, rbcAuthCode(t, ex, jwt.MapClaims{
+		"email":          rbcEmail,
+		"email_verified": true,
+	}), rbcClientID, rbcRedirectURI, "")
+	require.NoError(t, err)
+
+	assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+		"the email-keyed KDexRoleBinding must resolve a role for this auth-code redemption")
+	assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken),
+		"identity must remain the opaque IdP sub -- only role resolution keys on email")
+	assert.Equal(t, rbcOpaqueSub, ts.Subject, "TokenSet.Subject must also remain the opaque sub")
+}
+
+const (
+	rbcOpaqueSub   = "104187opaque"
+	rbcEmail       = "alice@acme.io"
+	rbcClientID    = "app"
+	rbcRedirectURI = "https://app.example.com/cb"
+)
+
+// newAuthCodeRBCExchanger is the authorization-code fixture: a real signer
+// (so mintTokensFromCode completes, mirroring newReplayTestExchanger in
+// exchange_authcode_replay_test.go), the rbcClientID client, roles bound on
+// a verified `email` exactly as applyOIDC configures from
+// KDexHost.Spec.Auth.OIDCProvider, and a real scopeProvider whose only
+// KDexRoleBinding names rbcEmail. A non-zero refreshTTL enables refresh
+// tokens.
+func newAuthCodeRBCExchanger(t *testing.T, cacheName string, refreshTTL time.Duration) *Exchanger {
+	t.Helper()
+
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	cs := crypto.Signer(priv)
@@ -313,54 +340,110 @@ func TestAuthCodeEmailRoleBinding(t *testing.T) {
 		Signer:     *signer,
 		ActivePair: &keys.KeyPair{ActiveKey: true, KeyId: "test-kid", Private: cs},
 		Clients: map[string]AuthClient{
-			clientID: {
-				ClientID:     clientID,
-				RedirectURIs: []string{redirectURI},
+			rbcClientID: {
+				ClientID:     rbcClientID,
+				RedirectURIs: []string{rbcRedirectURI},
 			},
 		},
+		RefreshTokenTTL: refreshTTL,
 	}
 	cfg.OIDC.BlockKey = "0123456789abcdef0123456789abcdef"
-	// The feature under test: bind roles on `email`, not `sub`, exactly as
-	// applyOIDC would configure from KDexHost.Spec.Auth.OIDCProvider.
 	cfg.OIDC.RoleBindingClaim = "email"
 	cfg.OIDC.RequireEmailVerified = true
 
-	cm, err := cache.NewCacheManager("", "auth-code-rbc-test", nil)
+	cm, err := cache.NewCacheManager("", cacheName, nil)
 	require.NoError(t, err)
 
-	sp := newRoleBindingScopeProvider(t, email)
-	ex, err := NewExchanger(ctx, cfg, cm, sp, nil)
+	ex, err := NewExchanger(context.Background(), cfg, cm, newRoleBindingScopeProvider(t, rbcEmail), nil)
 	require.NoError(t, err)
+	return ex
+}
 
-	// IDPClaims mirrors what the /-/authorize handler snapshots from the
-	// session's authContext (idpClaimSnapshot(jwt.MapClaims(authCtx))): the
-	// non-reserved claims asserted at login, including email/email_verified.
-	code, err := ex.CreateAuthorizationCode(ctx, AuthorizationCodeClaims{
+// rbcAuthCode mints an authorization code for rbcOpaqueSub carrying
+// idpClaims. "roles" must be requested: SignScoped strips the `roles` claim
+// unless the granted scope includes it (sign.go), independent of
+// role-binding resolution.
+func rbcAuthCode(t *testing.T, ex *Exchanger, idpClaims jwt.MapClaims) string {
+	t.Helper()
+	code, err := ex.CreateAuthorizationCode(context.Background(), AuthorizationCodeClaims{
 		AuthMethod:  AuthMethodOAuth2,
-		ClientID:    clientID,
-		RedirectURI: redirectURI,
-		Subject:     opaqueSub,
+		ClientID:    rbcClientID,
+		RedirectURI: rbcRedirectURI,
+		Subject:     rbcOpaqueSub,
 		Exp:         time.Now().Add(time.Minute).Unix(),
-		// "roles" must be requested: SignScoped strips the `roles` claim
-		// unless the granted scope includes it (sign.go), independent of
-		// role-binding resolution.
-		Scope: "openid roles",
-		IDPClaims: jwt.MapClaims{
-			"email":          email,
-			"email_verified": true,
-		},
+		Scope:       "openid roles entitlements",
+		IDPClaims:   idpClaims,
 	})
 	require.NoError(t, err)
 	require.NotEmpty(t, code)
+	return code
+}
 
-	ts, err := ex.RedeemAuthorizationCode(ctx, code, clientID, redirectURI, "")
+// TestAuthCodeEmailRoleBinding_SurvivesRefreshRotations is the #311
+// regression: an MCP / OAuth2 authorization-code session must keep its
+// email-keyed role across refresh rotations, not only at redemption. The
+// auth-code mint stored its refresh record without IDPClaims, so every
+// rotation re-minted through mintTokensFromSubject with nil idpClaims,
+// resolveBindingKey fell back to the opaque `sub`, and the role vanished at
+// the first refresh. Two rotations: the first proves the redemption's
+// record carries the claims, the second that a rotation's record does too.
+func TestAuthCodeEmailRoleBinding_SurvivesRefreshRotations(t *testing.T) {
+	ctx := context.Background()
+	ex := newAuthCodeRBCExchanger(t, "auth-code-rbc-refresh-test", time.Hour)
+
+	ts, err := ex.RedeemAuthorizationCode(ctx, rbcAuthCode(t, ex, jwt.MapClaims{
+		"email":          rbcEmail,
+		"email_verified": true,
+	}), rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
 
-	assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
-		"the email-keyed KDexRoleBinding must resolve a role for this auth-code redemption")
-	assert.Equal(t, opaqueSub, accessTokenSubject(t, ts.AccessToken),
-		"identity must remain the opaque IdP sub -- only role resolution keys on email")
-	assert.Equal(t, opaqueSub, ts.Subject, "TokenSet.Subject must also remain the opaque sub")
+	for i, step := range []string{"redemption", "first refresh", "second refresh"} {
+		if i > 0 {
+			require.NotEmpty(t, ts.RefreshToken, "the %s needs a refresh token to rotate", step)
+			ts, err = ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
+			require.NoError(t, err, step)
+		}
+		assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+			"the email-keyed KDexRoleBinding must resolve a role on the %s", step)
+		assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken),
+			"identity must remain the opaque IdP sub on the %s", step)
+		assert.Equal(t, rbcOpaqueSub, ts.Subject, "TokenSet.Subject on the %s", step)
+	}
+}
+
+// TestAuthCodeRefresh_DoesNotReplaySessionGrants pins what an authorization
+// code's IDPClaims may carry forward. The snapshot is taken from the SESSION
+// token (oauth2.go AuthorizeHandler), so besides the IdP's identity claims it
+// holds this host's own derived output: the roles and entitlements resolved
+// at login, and any claim a ClaimMappings rule emitted. Replayed, those would
+// outlive a revoked KDexRoleBinding for the whole refresh lineage (the replay
+// unions roles, and mergeBackendClaims never overwrites a replayed claim with
+// the fresh backend value). Only the identity claims and the role-binding
+// claim are carried; everything host-derived is re-derived at every mint.
+func TestAuthCodeRefresh_DoesNotReplaySessionGrants(t *testing.T) {
+	ctx := context.Background()
+	ex := newAuthCodeRBCExchanger(t, "auth-code-rbc-stale-test", time.Hour)
+
+	ts, err := ex.RedeemAuthorizationCode(ctx, rbcAuthCode(t, ex, jwt.MapClaims{
+		"email":          rbcEmail,
+		"email_verified": true,
+		"roles":          []any{"stale-role"},
+		"entitlements":   []any{"pages:stale:read"},
+	}), rbcClientID, rbcRedirectURI, "")
+	require.NoError(t, err)
+
+	for i, step := range []string{"redemption", "first refresh", "second refresh"} {
+		if i > 0 {
+			ts, err = ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
+			require.NoError(t, err, step)
+		}
+		roles := accessTokenRoles(t, ts.AccessToken)
+		assert.Contains(t, roles, "acme-admin", step)
+		assert.NotContains(t, roles, "stale-role",
+			"a role from the session snapshot must not be replayed on the %s", step)
+		assert.NotContains(t, tokenEntitlements(t, ts.AccessToken), "pages:stale:read",
+			"an entitlement from the session snapshot must not be replayed on the %s", step)
+	}
 }
 
 // TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection is the
@@ -398,25 +481,127 @@ func TestAuthCodeEmailRoleBinding(t *testing.T) {
 // carries no "acme-admin" role because email_verified never survived the
 // session token's projection into the auth code's IDPClaims snapshot.
 func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testing.T) {
-	const (
-		opaqueSub   = "104187opaque"
-		email       = "alice@acme.io"
-		clientID    = "app"
-		redirectURI = "https://app.example.com/cb"
-	)
-
 	ctx := context.Background()
+	// RequireEmailVerified is left nil/unset, which config.go resolves to the
+	// secure DEFAULT (true) -- the exact config under which the defect
+	// silently under-granted the role.
+	f := newOIDCRBCFixture(t, "rbc-authorize-roundtrip-test", nil)
+	require.Equal(t, "email", f.cfg.OIDC.RoleBindingClaim)
+	require.True(t, f.cfg.OIDC.RequireEmailVerified, "precondition: exercising the DEFAULT secure config")
+
+	// Step 1: a REAL OIDC login mints the session access token exactly as
+	// production does -- ExchangeToken -> SignScoped -> sign.Project /
+	// confineByScope. Role resolution inside ExchangeToken itself reads the
+	// RAW (pre-projection) id_token claims, so this step alone would already
+	// grant the role; the defect is downstream, in what the MINTED token
+	// carries forward.
+	sessionTS := f.login(t)
+
+	// Steps 2-3: the session token, decoded as the auth middleware would,
+	// drives the REAL /-/authorize handler -- no hand-built
+	// AuthorizationCodeClaims anywhere in this test. "roles" must be
+	// requested: SignScoped strips the `roles` claim unless the granted scope
+	// includes it, independent of role-binding resolution.
+	code := f.authorize(t, sessionTS.AccessToken, "openid roles")
+
+	// Step 4: redeem the code exactly as the token endpoint does, then
+	// refresh once: the refresh record the redemption stored must carry the
+	// binding claim too (#311).
+	ts, err := f.ex.RedeemAuthorizationCode(ctx, code, rbcClientID, rbcRedirectURI, "")
+	require.NoError(t, err)
+
+	for i, step := range []string{"redemption", "refresh"} {
+		if i > 0 {
+			require.NotEmpty(t, ts.RefreshToken, "the redemption must issue a refresh token")
+			ts, err = f.ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
+			require.NoError(t, err, step)
+		}
+		assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+			"the email-keyed KDexRoleBinding must resolve a role on the auth-code %s under "+
+				"the DEFAULT secure config (RequireEmailVerified unset => true); this requires "+
+				"email_verified to survive the session token's projection so the auth code's "+
+				"IDPClaims snapshot carries it", step)
+		assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken),
+			"identity must remain the opaque IdP sub on the %s -- only role resolution keys on email", step)
+		assert.Equal(t, rbcOpaqueSub, ts.Subject, "TokenSet.Subject must also remain the opaque sub on the %s", step)
+	}
+}
+
+// TestMintPaths_ClaimMappingsSeeIdPClaims is #311's "also in scope": the
+// three mints of one person's tokens -- the OIDC login, the
+// authorization-code redemption an MCP client makes from that session, and
+// that code's refresh -- must hand a host's ClaimMappings the same IdP
+// claims. The auth-code mint folded in only the resolved roles and backend
+// claims, so a rule reading `email` saw nothing on an MCP token.
+//
+// It also pins that the replay adds no claim to what is EMITTED: for the same
+// scopes, the auth-code tokens carry exactly the OIDC-login token's claim
+// keys, except `idp` (decided from the auth method; an auth-code token is an
+// OAuth2 grant) and `client_id` (the client it was issued to, #295). The
+// signer's projection and scope confinement, not the replay, decide what a
+// token carries.
+func TestMintPaths_ClaimMappingsSeeIdPClaims(t *testing.T) {
+	ctx := context.Background()
+	f := newOIDCRBCFixture(t, "rbc-claim-parity-test", []dmapper.MappingRule{{
+		SourceExpression: `has(self.email) ? self.email : "absent"`,
+		TargetPropPath:   "mapped_email",
+	}})
+
+	login := f.login(t)
+	code := f.authorize(t, login.AccessToken, strings.Join(defaultSessionScopes, " "))
+	redeemed, err := f.ex.RedeemAuthorizationCode(ctx, code, rbcClientID, rbcRedirectURI, "")
+	require.NoError(t, err)
+	require.NotEmpty(t, redeemed.RefreshToken)
+	refreshed, err := f.ex.RedeemRefreshToken(ctx, redeemed.RefreshToken, rbcClientID)
+	require.NoError(t, err)
+
+	loginClaims := unverifiedClaims(t, login.AccessToken)
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{"oidc login", login.AccessToken},
+		{"auth-code redemption", redeemed.AccessToken},
+		{"auth-code refresh", refreshed.AccessToken},
+	} {
+		claims := unverifiedClaims(t, tc.token)
+		assert.Equal(t, rbcEmail, claims["mapped_email"],
+			"a ClaimMappings rule reading `email` must see it on the %s", tc.name)
+		assert.Equal(t, rbcOpaqueSub, claims["sub"], tc.name)
+		assert.Contains(t, accessTokenRoles(t, tc.token), "acme-admin", tc.name)
+		if tc.name == "oidc login" {
+			continue
+		}
+		want := claimKeys(loginClaims)
+		delete(want, "idp")
+		want[ClaimClientID] = struct{}{}
+		assert.Equal(t, want, claimKeys(claims),
+			"the %s must emit the OIDC login's claim keys for the same scopes (bar idp, client_id)", tc.name)
+	}
+}
+
+// oidcRBCFixture is a host whose OIDC login binds roles on a verified
+// `email` (RequireEmailVerified at its default), with the rbcClientID OAuth
+// client and refresh tokens at the config default, behind the mock IdP.
+type oidcRBCFixture struct {
+	cfg *Config
+	ex  *Exchanger
+}
+
+func newOIDCRBCFixture(t *testing.T, cacheName string, claimMappings []dmapper.MappingRule) oidcRBCFixture {
+	t.Helper()
+
 	ih := &IH{}
 	server := MockRunningServer(ih)
-	defer server.Close()
+	t.Cleanup(server.Close)
 
-	cacheManager, err := cache.NewCacheManager("", "rbc-authorize-roundtrip-test", new(1*time.Hour))
+	cacheManager, err := cache.NewCacheManager("", cacheName, new(1*time.Hour))
 	require.NoError(t, err)
 
 	cfg, err := NewConfigBuilder().WithAuthClientLoader(
 		func() (map[string]AuthClient, error) {
 			return map[string]AuthClient{
-				clientID: {ClientID: clientID, RedirectURIs: []string{redirectURI}},
+				rbcClientID: {ClientID: rbcClientID, RedirectURIs: []string{rbcRedirectURI}},
 			}, nil
 		},
 	).WithKeyLoader(
@@ -429,59 +614,51 @@ func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testin
 		cacheManager,
 	).Build(
 		&v1alpha1.Auth{
+			ClaimMappings: claimMappings,
 			OIDCProvider: &v1alpha1.OIDCProvider{
-				OIDCProviderURL: server.URL,
-				// The feature under test: bind roles on `email`, not `sub`.
-				// RequireEmailVerified is left nil/unset, which config.go
-				// resolves to the secure DEFAULT (true) -- the exact config
-				// under which the defect silently under-granted the role.
+				OIDCProviderURL:  server.URL,
 				RoleBindingClaim: "email",
 			},
 		},
 	)
 	require.NoError(t, err)
-	require.Equal(t, "email", cfg.OIDC.RoleBindingClaim)
-	require.True(t, cfg.OIDC.RequireEmailVerified, "precondition: exercising the DEFAULT secure config")
 
 	ih.Handler = MockOIDCProvider(*cfg)
 
-	sp := newRoleBindingScopeProvider(t, email)
-	ex, err := NewExchanger(ctx, *cfg, cacheManager, sp, nil)
+	ex, err := NewExchanger(context.Background(), *cfg, cacheManager, newRoleBindingScopeProvider(t, rbcEmail), nil)
 	require.NoError(t, err)
+	return oidcRBCFixture{cfg: cfg, ex: ex}
+}
 
-	// Step 1: a REAL OIDC login mints the session access token exactly as
-	// production does -- ExchangeToken -> SignScoped -> sign.Project /
-	// confineByScope. Role resolution inside ExchangeToken itself reads the
-	// RAW (pre-projection) id_token claims, so this step alone would already
-	// grant the role; the defect is downstream, in what the MINTED token
-	// carries forward.
-	oidcTokens, err := ex.ExchangeCode(ctx, "rbc:"+opaqueSub+"|"+email+"|true")
+// login performs a real OIDC login for rbcOpaqueSub with a verified rbcEmail
+// (the mock IdP's "rbc:" code) and returns the session token set.
+func (f oidcRBCFixture) login(t *testing.T) TokenSet {
+	t.Helper()
+	ctx := context.Background()
+	oidcTokens, err := f.ex.ExchangeCode(ctx, "rbc:"+rbcOpaqueSub+"|"+rbcEmail+"|true")
 	require.NoError(t, err)
-	sessionTS, err := ex.ExchangeToken(ctx, oidcTokens)
+	ts, err := f.ex.ExchangeToken(ctx, oidcTokens)
 	require.NoError(t, err)
+	return ts
+}
 
-	// Step 2: decode the session token the way the auth middleware would, to
-	// build the AuthContext the real AuthorizeHandler reads.
-	sessionClaims := jwt.MapClaims{}
-	_, _, err = jwt.NewParser(jwt.WithoutClaimsValidation()).ParseUnverified(sessionTS.AccessToken, sessionClaims)
-	require.NoError(t, err)
-
-	// Step 3: drive the REAL /-/authorize handler -- no hand-built
-	// AuthorizationCodeClaims anywhere in this test.
-	o := &OAuth2{AuthConfig: cfg, AuthExchanger: ex}
+// authorize drives the REAL /-/authorize handler for rbcClientID with the
+// session token decoded into the request's AuthContext, as the auth
+// middleware would, and returns the authorization code it issued.
+func (f oidcRBCFixture) authorize(t *testing.T, sessionToken, scope string) string {
+	t.Helper()
+	o := &OAuth2{AuthConfig: f.cfg, AuthExchanger: f.ex}
 
 	u, _ := url.Parse("/-/oauth/authorize")
 	q := u.Query()
-	q.Set("client_id", clientID)
+	q.Set("client_id", rbcClientID)
 	q.Set("response_type", "code")
-	q.Set("redirect_uri", redirectURI)
-	// "roles" must be requested: SignScoped strips the `roles` claim unless
-	// the granted scope includes it, independent of role-binding resolution.
-	q.Set("scope", "openid roles")
+	q.Set("redirect_uri", rbcRedirectURI)
+	q.Set("scope", scope)
 	u.RawQuery = q.Encode()
 
 	req := httptest.NewRequest("GET", u.String(), nil)
-	req = req.WithContext(SetAuthContext(req.Context(), AuthContext(sessionClaims)))
+	req = req.WithContext(SetAuthContext(req.Context(), AuthContext(unverifiedClaims(t, sessionToken))))
 
 	w := httptest.NewRecorder()
 	o.AuthorizeHandler(w, req)
@@ -492,17 +669,25 @@ func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testin
 	require.NoError(t, err)
 	code := loc.Query().Get("code")
 	require.NotEmpty(t, code, "a real authorization code should have been minted")
+	return code
+}
 
-	// Step 4: redeem the code exactly as the token endpoint does.
-	ts, err := ex.RedeemAuthorizationCode(ctx, code, clientID, redirectURI, "")
+// unverifiedClaims decodes a minted token's claims without verifying it.
+func unverifiedClaims(t *testing.T, token string) jwt.MapClaims {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	_, _, err := jwt.NewParser(jwt.WithoutClaimsValidation()).ParseUnverified(token, claims)
 	require.NoError(t, err)
+	return claims
+}
 
-	assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
-		"the email-keyed KDexRoleBinding must resolve a role on the auth-code path under "+
-			"the DEFAULT secure config (RequireEmailVerified unset => true); this requires "+
-			"email_verified to survive the session token's projection so the auth code's "+
-			"IDPClaims snapshot carries it")
-	assert.Equal(t, opaqueSub, accessTokenSubject(t, ts.AccessToken),
-		"identity must remain the opaque IdP sub -- only role resolution keys on email")
-	assert.Equal(t, opaqueSub, ts.Subject, "TokenSet.Subject must also remain the opaque sub")
+// claimKeys is the set of claim names a token carries. The per-token
+// identifiers (iat/exp/jti) are on every token, so they are kept: a missing
+// one is as much a difference as an extra claim.
+func claimKeys(claims jwt.MapClaims) map[string]struct{} {
+	set := make(map[string]struct{}, len(claims))
+	for k := range claims {
+		set[k] = struct{}{}
+	}
+	return set
 }
