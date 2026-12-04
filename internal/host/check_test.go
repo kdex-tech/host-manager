@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -319,9 +321,94 @@ func TestCheck_UnsupportedChecksAreReported(t *testing.T) {
 	assert.ElementsMatch(t, unsupported, unsupportedOf(resp))
 }
 
+// paddedCheck returns prefix + filler + suffix, padded with 'a' to exactly n
+// bytes.
+func paddedCheck(t *testing.T, prefix, suffix string, n int) string {
+	t.Helper()
+	pad := n - len(prefix) - len(suffix)
+	require.Positive(t, pad)
+	return prefix + strings.Repeat("a", pad) + suffix
+}
+
+// TestCheck_OverlongCheckIsTruncatedIntoUnsupported pins the per-string cap
+// (#310 quad M1/M7): a check string longer than maxCheckStringBytes is never
+// evaluated -- even one the caller holds verbatim -- and is echoed in
+// unsupported cut to its first maxCheckStringBytes bytes. A string of exactly
+// the cap is evaluated as usual.
+func TestCheck_OverlongCheckIsTruncatedIntoUnsupported(t *testing.T) {
+	const prefix, suffix = "vector_stores:vs_a@tags:", ":read"
+	overlong := paddedCheck(t, prefix, suffix, maxCheckStringBytes+1)
+	atCap := paddedCheck(t, prefix, suffix, maxCheckStringBytes)
+	require.NoError(t, entitlements.ValidateEntitlement(overlong), "the overlong check must be otherwise evaluable")
+
+	t.Run("overlong held check is unsupported and truncated", func(t *testing.T) {
+		resp, _ := runRealCheck(t, []string{overlong}, []string{overlong})
+		assert.Empty(t, resp.Passed)
+		assert.Equal(t, []string{overlong[:maxCheckStringBytes]}, unsupportedOf(resp))
+	})
+
+	t.Run("check at the cap is evaluated", func(t *testing.T) {
+		resp, raw := runRealCheck(t, []string{atCap}, []string{atCap})
+		assert.Equal(t, []string{atCap}, resp.Passed)
+		assert.NotContains(t, raw, "unsupported")
+	})
+
+	t.Run("truncation cuts on a UTF-8 boundary", func(t *testing.T) {
+		// "é" is 2 bytes and straddles the cap: bytes 511 and 512.
+		s := strings.Repeat("a", maxCheckStringBytes-1) + "é" + "tail"
+		resp, raw := runRealCheck(t, nil, []string{s})
+		assert.Equal(t, []string{strings.Repeat("a", maxCheckStringBytes-1)}, unsupportedOf(resp))
+		assert.True(t, json.Valid(raw["unsupported"]))
+	})
+}
+
+// TestCheck_OverlongCheckNeverReachesTheChecker pins that an overlong check
+// string -- 3-part or contextual -- is not handed to the authorization checker
+// at all (so it can never be interned into the entitlements parse cache).
+func TestCheck_OverlongCheckNeverReachesTheChecker(t *testing.T) {
+	cacheManager, err := cache.NewCacheManager("", "foo", nil)
+	require.NoError(t, err)
+	hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
+	mockAC := &checkAuthChecker{}
+	hh.authChecker = mockAC
+
+	flat := paddedCheck(t, "tags:", ":read", maxCheckStringBytes+1)
+	ctx := paddedCheck(t, "vector_stores:vs_a@tags:", ":read", maxCheckStringBytes+1)
+
+	reqBody, err := json.Marshal(CheckRequest{Checks: []string{flat, ctx, "tags:t:read"}})
+	require.NoError(t, err)
+	req := httptest.NewRequest("POST", "/-/check", bytes.NewBuffer(reqBody))
+	w := httptest.NewRecorder()
+	hh.CheckHandler(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	assert.Equal(t, []string{"tags:t:read"}, mockAC.seen, "only the short check reaches the checker")
+	var resp checkWire
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, []string{flat[:maxCheckStringBytes], ctx[:maxCheckStringBytes]}, unsupportedOf(resp))
+}
+
+// TestCheck_ChecksBeyondTheCountCapAreUnsupported pins the count cap: only the
+// first maxCheckStrings checks are evaluated; the rest are listed in
+// unsupported, and the response stays valid JSON.
+func TestCheck_ChecksBeyondTheCountCapAreUnsupported(t *testing.T) {
+	checks := make([]string, maxCheckStrings+1)
+	for i := range checks {
+		checks[i] = fmt.Sprintf("tags:t%d:read", i)
+	}
+
+	resp, raw := runRealCheck(t, []string{"tags::all"}, checks)
+
+	assert.Equal(t, checks[:maxCheckStrings], resp.Passed)
+	assert.Equal(t, []string{checks[maxCheckStrings]}, unsupportedOf(resp))
+	assert.True(t, json.Valid(raw["passed"]))
+}
+
 type checkAuthChecker struct {
 	allowed            map[string]bool
 	parsedEntitlements entitlements.ParsedEntitlements
+	// seen records every check string handed to the checker for evaluation.
+	seen []string
 }
 
 func (m *checkAuthChecker) CalculateRequirements(string, string, []kdexv1alpha1.SecurityRequirement, ...string) ([]kdexv1alpha1.SecurityRequirement, error) {
@@ -350,7 +437,11 @@ func (m *checkAuthChecker) VerifyResourceParsedEntitlements(resource, resourceNa
 		verb = verbs[0]
 	}
 	key := resource + ":" + resourceName + ":" + verb
+	m.seen = append(m.seen, key)
 	return m.allowed[key], nil
 }
 
-func (m *checkAuthChecker) HoldsScope(context.Context, string) bool { return false }
+func (m *checkAuthChecker) HoldsScope(_ context.Context, scope string) bool {
+	m.seen = append(m.seen, scope)
+	return m.allowed[scope]
+}

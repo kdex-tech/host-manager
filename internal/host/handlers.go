@@ -533,7 +533,7 @@ func (hh *HostHandler) checkHandler(mux *http.ServeMux, registeredPaths map[stri
 				path: {
 					Description: "Enables checking multiple resource entitlements for the current user in a single request.",
 					Post: &openapi.Operation{
-						Description: "POST a list of resource identifiers to check authorization.",
+						Description: "POST a list of resource identifiers to check authorization. At most 256 checks of at most 512 bytes each are evaluated; the rest are reported in unsupported.",
 						OperationID: "check-post",
 						RequestBody: &openapi.RequestBodyRef{
 							Value: &openapi.RequestBody{
@@ -579,7 +579,7 @@ func (hh *HostHandler) checkHandler(mux *http.ServeMux, registeredPaths map[stri
 											},
 											"unsupported": &openapi.SchemaRef{
 												Value: &openapi.Schema{
-													Description: "Check strings that could not be evaluated (opaque, short, malformed or non-canonical), as distinct from a deny. Omitted when empty.",
+													Description: "Check strings that could not be evaluated (opaque, short, malformed or non-canonical), as distinct from a deny. Also lists, unevaluated, every check after the 256th and every check longer than 512 bytes; such a string is truncated to its first 512 bytes (on a UTF-8 boundary). Omitted when empty.",
 													Items: &openapi.SchemaRef{
 														Value: &openapi.Schema{
 															Type: &openapi.Types{openapi.TypeString},

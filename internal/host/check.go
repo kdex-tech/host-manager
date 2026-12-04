@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	entitlements "github.com/kdex-tech/entitlements/go"
 	kdexhttp "github.com/kdex-tech/host-manager/internal/http"
@@ -14,6 +15,20 @@ import (
 // slice of strings; 64 KiB is far more than needed and bounds the
 // memory-exhaustion DoS surface.
 const maxCheckRequestBytes = 64 << 10
+
+// maxCheckStrings caps how many check strings one /check request evaluates,
+// and maxCheckStringBytes caps the length of each one. A check string longer
+// than maxCheckStringBytes, and every check after the maxCheckStrings-th, is
+// not evaluated or parsed at all -- it never reaches the entitlements library,
+// whose parse cache would otherwise intern caller-chosen strings -- and is
+// listed in Unsupported, cut to its first maxCheckStringBytes bytes on a UTF-8
+// boundary. That bounds the response too: at most maxCheckStrings evaluated
+// entries plus an overflow the body cap bounds, each at most
+// maxCheckStringBytes before JSON escaping.
+const (
+	maxCheckStrings     = 256
+	maxCheckStringBytes = 512
+)
 
 type CheckRequest struct {
 	Checks []string `json:"checks"`
@@ -78,13 +93,20 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// Anything else -- opaque and short (1- or 2-part) strings, a 4+-part
 	// string ValidateEntitlement rejects (no context, a {placeholder}, a
 	// non-canonically encoded name), a 3-part string whose verify errors -- is
-	// reported in Unsupported, so it is distinguishable from a deny.
+	// reported in Unsupported, so it is distinguishable from a deny. So is a
+	// string over maxCheckStringBytes or past the maxCheckStrings-th check,
+	// truncated and never parsed.
 	parsedUserEntitlements := hh.authChecker.GetParsedEntitlements(r.Context())
 	noRequirements := hh.authChecker.ParseRequirements(nil)
 	passed := []string{}
 	var unsupported []string
 
-	for _, check := range req.Checks {
+	for i, check := range req.Checks {
+		if i >= maxCheckStrings || len(check) > maxCheckStringBytes {
+			// Over a cap: never parsed or evaluated (see maxCheckStrings).
+			unsupported = append(unsupported, truncateCheck(check))
+			continue
+		}
 		parts := strings.Split(check, ":")
 		switch {
 		case len(parts) == 3:
@@ -111,4 +133,18 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Error(err, "failed to encode check response")
 	}
+}
+
+// truncateCheck returns check cut to at most maxCheckStringBytes bytes, on a
+// UTF-8 rune boundary so the echoed prefix stays well-formed. No marker is
+// appended: a listed string of exactly the cap may be a truncated one.
+func truncateCheck(check string) string {
+	if len(check) <= maxCheckStringBytes {
+		return check
+	}
+	n := maxCheckStringBytes
+	for n > 0 && !utf8.RuneStart(check[n]) {
+		n--
+	}
+	return check[:n]
 }
