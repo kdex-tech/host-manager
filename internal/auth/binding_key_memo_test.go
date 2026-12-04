@@ -122,3 +122,11 @@ func TestBindingKeyMemo_WriteUpdatesTheMemo(t *testing.T) {
 	assert.Equal(t, rbcOpaqueSub, recordedKey(t, f.ex))
 	assert.EqualValues(t, 1, store.gets.Load(), "the writes updated the memo; only the first read hit the store")
 }
+
+// forget drops sub's memoized key, so the test's next read goes to the
+// store.
+func (m *bindingKeyMemo) forget(sub string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.entries, sub)
+}

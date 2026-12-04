@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"hash/maphash"
 	"strconv"
 	"sync"
 	"time"
@@ -42,11 +43,15 @@ import (
 //     binds on its key for as long as it can live. Every login and refresh
 //     rewrites it; a read does not extend it.
 //   - Each replica memoizes what it read for bindingKeyMemoTTL, a missing
-//     record too, and a write on a replica updates its memo. Another
-//     replica sees a change within bindingKeyMemoTTL.
+//     record too, and a write on a replica updates its memo. A read fills
+//     the memo only if no write for its sub landed on this replica while
+//     it was reading, so a write always wins over a concurrent read.
+//     Another replica sees a change within bindingKeyMemoTTL.
 //   - A failed write or read is an under-grant, never an error: the PAT
 //     binds on what the store last held, or on its sub. A failed write is
-//     retried once.
+//     retried once; a write that still fails is memoized on this replica,
+//     which then serves what the login resolved for bindingKeyMemoTTL,
+//     while other replicas read what the store last held.
 
 // bindingKeyLookupTimeout bounds the per-request read on the claim-less
 // sites, so a slow shared store degrades them to binding on the sub rather
@@ -114,9 +119,13 @@ func (e *Exchanger) bindingKeyRecordable() bool {
 // recordBindingKey records bs.Key for sub at a recording site, or a
 // tombstone when the key is the sub or keys are not recorded. Its callers
 // call it once the login is accepted and its mint has succeeded. Each write
-// attempt is bounded by bindingKeyWriteTimeout under ctx. A failed attempt
-// is logged at V(0), naming the site only, and retried once; a write that
-// still fails is otherwise ignored: the login or refresh still succeeds.
+// attempt is bounded by bindingKeyWriteTimeout, under ctx's values but not
+// its cancellation, so a client that disconnects once its login is minted
+// does not cancel the write. A failed attempt is logged at V(0), naming the
+// site only, and retried once. Either way this replica memoizes the key the
+// site resolved (the sub for a tombstone), so a write that still fails at
+// least stops this replica serving the old key; the login or refresh still
+// succeeds.
 func (e *Exchanger) recordBindingKey(ctx context.Context, sub string, bs BindingSubject) {
 	if e == nil || e.bindingKeyCache == nil || sub == "" || bindingKeySites[bs.Site] != bindingKeyRecords {
 		return
@@ -125,18 +134,19 @@ func (e *Exchanger) recordBindingKey(ctx context.Context, sub string, bs Binding
 	if bs.Key == sub || !e.bindingKeyRecordable() {
 		value, key = "", sub
 	}
+	ctx = context.WithoutCancel(ctx)
+	defer e.bindingKeyMemo.put(sub, key)
 	for attempt := 1; attempt <= 2; attempt++ {
 		err := e.writeBindingKey(ctx, sub, value)
 		if err == nil {
-			e.bindingKeyMemo.put(sub, key)
 			return
 		}
 		bindingKeyLog.Error(err, "failed to record a role-binding key; until a write lands, this subject's PATs bind on what the store last held",
 			"site", bs.Site, "attempt", attempt, "retrying", attempt == 1)
 	}
-	e.bindingKeyMemo.forget(sub)
 }
 
+// writeBindingKey is one write attempt, bounded by bindingKeyWriteTimeout.
 func (e *Exchanger) writeBindingKey(ctx context.Context, sub, value string) error {
 	ctx, cancel := context.WithTimeout(ctx, bindingKeyWriteTimeout)
 	defer cancel()
@@ -145,8 +155,9 @@ func (e *Exchanger) writeBindingKey(ctx context.Context, sub, value string) erro
 
 // recordedBindingKey is the binding key recorded for sub, else sub: when
 // nothing is recorded, when a tombstone is, when recording is off, or when
-// the read fails. A read is served from this replica's memo when it can be;
-// a failed one is logged at V(0) under site, naming neither the key nor the
+// the read fails. A read is served from this replica's memo when it can be,
+// and fills it unless a write for sub landed here meanwhile (fill); a
+// failed one is logged at V(0) under site, naming neither the key nor the
 // sub, and backs reads off to the sub for bindingKeyMemoTTL.
 func (e *Exchanger) recordedBindingKey(sub, site string) string {
 	if !e.bindingKeyRecordable() || sub == "" {
@@ -159,6 +170,7 @@ func (e *Exchanger) recordedBindingKey(sub, site string) string {
 	if backedOff {
 		return sub
 	}
+	epoch := e.bindingKeyMemo.writeEpoch(sub)
 	ctx, cancel := context.WithTimeout(context.Background(), bindingKeyLookupTimeout)
 	defer cancel()
 	key, found, _, err := e.bindingKeyCache.Get(ctx, sub)
@@ -171,7 +183,7 @@ func (e *Exchanger) recordedBindingKey(sub, site string) string {
 	if !found || key == "" {
 		key = sub
 	}
-	e.bindingKeyMemo.put(sub, key)
+	e.bindingKeyMemo.fill(sub, key, epoch)
 	return key
 }
 
@@ -196,14 +208,23 @@ func (e *Exchanger) RecordedBindingSubject(sub string, kind kdexv1alpha1.Subject
 
 // bindingKeyMemo is one replica's memo of the record: per sub, the binding
 // key it last read or wrote (the sub when none), until bindingKeyMemoTTL
-// after; and, after a failed read, until when it backs off the store. All
-// its methods are nil-safe.
+// after; and, after a failed read, until when it backs off the store. A
+// write (put) bumps its sub's write epoch, and a read fills only if
+// the epoch it took before reading the store is unchanged (fill), so a read
+// that raced a write never replaces the write's entry. Epochs are striped
+// by a hash of the sub, so the memo stays bounded; a write to another sub
+// of the same stripe merely skips a fill. All its methods are nil-safe.
 type bindingKeyMemo struct {
 	mu           sync.Mutex
 	now          func() time.Time
 	entries      map[string]bindingKeyMemoEntry
 	backoffUntil time.Time
+	seed         maphash.Seed
+	epochs       [bindingKeyMemoStripes]uint64
 }
+
+// bindingKeyMemoStripes is how many write epochs the memo keeps.
+const bindingKeyMemoStripes = 256
 
 type bindingKeyMemoEntry struct {
 	key   string
@@ -211,7 +232,36 @@ type bindingKeyMemoEntry struct {
 }
 
 func newBindingKeyMemo() *bindingKeyMemo {
-	return &bindingKeyMemo{now: time.Now, entries: map[string]bindingKeyMemoEntry{}}
+	return &bindingKeyMemo{now: time.Now, entries: map[string]bindingKeyMemoEntry{}, seed: maphash.MakeSeed()}
+}
+
+// stripe is sub's write-epoch slot.
+func (m *bindingKeyMemo) stripe(sub string) *uint64 {
+	return &m.epochs[maphash.String(m.seed, sub)%bindingKeyMemoStripes]
+}
+
+// writeEpoch is sub's write epoch, taken before a read of the store.
+func (m *bindingKeyMemo) writeEpoch(sub string) uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return *m.stripe(sub)
+}
+
+// fill memoizes key, read from the store, for sub, unless a write for sub
+// landed since the read took epoch: the write's entry stands.
+func (m *bindingKeyMemo) fill(sub, key string, epoch uint64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if *m.stripe(sub) != epoch {
+		return
+	}
+	m.store(sub, key)
 }
 
 // get is sub's memoized key, if one is live, and whether reads are backed
@@ -229,13 +279,19 @@ func (m *bindingKeyMemo) get(sub string) (key string, hit, backedOff bool) {
 	return "", false, now.Before(m.backoffUntil)
 }
 
-// put memoizes key for sub.
+// put memoizes key, written by this replica, for sub.
 func (m *bindingKeyMemo) put(sub, key string) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	*m.stripe(sub)++
+	m.store(sub, key)
+}
+
+// store memoizes key for sub; m.mu is held.
+func (m *bindingKeyMemo) store(sub, key string) {
 	now := m.now()
 	if _, ok := m.entries[sub]; !ok && len(m.entries) >= maxBindingKeyMemoEntries {
 		for s, e := range m.entries {
@@ -248,16 +304,6 @@ func (m *bindingKeyMemo) put(sub, key string) {
 		}
 	}
 	m.entries[sub] = bindingKeyMemoEntry{key: key, until: now.Add(bindingKeyMemoTTL)}
-}
-
-// forget drops sub's memoized key, so the next read goes to the store.
-func (m *bindingKeyMemo) forget(sub string) {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.entries, sub)
 }
 
 // backOff stops reads of the store for bindingKeyMemoTTL.

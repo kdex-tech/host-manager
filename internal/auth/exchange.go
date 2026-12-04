@@ -1898,7 +1898,7 @@ func (e *Exchanger) RedeemRefreshToken(ctx context.Context, tokenID, clientID st
 	// infrastructure failures, exactly as mintTokensFromCode does, so the
 	// classification is a property of the function that knows what failed
 	// rather than of this one caller. %w keeps the mark in the chain.
-	ts, refreshSigningContext, err := e.mintTokensFromSubject(ctx, claims.Subject, claims.ClientID, claims.Scope, claims.AuthMethod, idpClaims)
+	ts, refreshSigningContext, bs, err := e.mintTokensFromSubject(claims.Subject, claims.ClientID, claims.Scope, claims.AuthMethod, idpClaims)
 	if err != nil {
 		return failed("failed to mint tokens from refresh: %w", err)
 	}
@@ -1920,6 +1920,10 @@ func (e *Exchanger) RedeemRefreshToken(ctx context.Context, tokenID, clientID st
 	if err != nil {
 		return failed("%w: failed to rotate refresh token: %v", ErrServerError, err)
 	}
+
+	// Minted and rotated: record the key the refresh resolved (#312). A
+	// refresh that fails above leaves the record as it was.
+	e.recordBindingKey(ctx, claims.Subject, bs)
 
 	// Publish the winner's result so any concurrent loser presenting the
 	// SAME (now-consumed) tokenID within the grace window replays it
@@ -2371,11 +2375,15 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 // payload (loginPayload) out of the SAME re-resolved grant that was actually
 // minted, rather than the stale RefreshTokenClaims snapshot -- see the
 // design spec's "rich for login/session-refresh".
-func (e *Exchanger) mintTokensFromSubject(ctx context.Context, subject, clientID, scope string, authMethod AuthMethod, idpClaims jwt.MapClaims) (TokenSet, jwt.MapClaims, error) {
+//
+// The third is the binding subject the mint resolved. It records nothing:
+// the caller records it once its refresh token has rotated, so a refresh
+// that fails after the mint leaves the record as it was (#312).
+func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authMethod AuthMethod, idpClaims jwt.MapClaims) (TokenSet, jwt.MapClaims, BindingSubject, error) {
 	// As in mintTokensFromCode: subject is an input, so every failure below
 	// can be attributed. See kdex-tech/host-manager#158.
-	failed := func(format string, args ...any) (TokenSet, jwt.MapClaims, error) {
-		return TokenSet{Subject: subject}, nil, fmt.Errorf(format, args...)
+	failed := func(format string, args ...any) (TokenSet, jwt.MapClaims, BindingSubject, error) {
+		return TokenSet{Subject: subject}, nil, BindingSubject{}, fmt.Errorf(format, args...)
 	}
 
 	// Role/entitlement resolution keys on the configured binding key, computed
@@ -2440,15 +2448,12 @@ func (e *Exchanger) mintTokensFromSubject(ctx context.Context, subject, clientID
 		}
 	}
 
-	// Minted: record the key the refresh resolved (#312). ctx is the
-	// request's.
-	e.recordBindingKey(ctx, subject, bs)
 	return TokenSet{
 		AccessToken: accessToken,
 		IDToken:     idToken,
 		Scope:       grantedScope,
 		Subject:     subject,
-	}, signingContext, nil
+	}, signingContext, bs, nil
 }
 
 // restoreConsumedRefreshToken puts a consumed refresh record back after the

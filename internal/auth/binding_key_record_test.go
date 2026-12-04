@@ -331,6 +331,9 @@ func TestBindingKeyRecord_StoreErrorBindsOnSub(t *testing.T) {
 
 	f.login(t, true)
 	assert.Contains(t, logs.String(), "failed to record a role-binding key")
+	// The failed write still memoized what the login resolved on this
+	// replica (V-2); drop it to reach the read path.
+	f.ex.bindingKeyMemo.forget(rbcOpaqueSub)
 
 	for _, site := range patSites {
 		assert.NotContains(t, patRoles(t, f.ex, f.userPAT(t, rbcOpaqueSub), site), "acme-admin", site)
