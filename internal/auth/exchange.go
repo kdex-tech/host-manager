@@ -73,6 +73,12 @@ type Exchanger struct {
 	// JTI signals replay (or expiry) and the redemption is rejected. See
 	// kdex-tech/host-manager#65 (RFC 6749 §10.5 single-use requirement).
 	authCodeCache cache.Cache
+	// bindingKeyCache is the binding-key record: per sub, the role-binding
+	// key a login or refresh resolved from IdP claims, for the PAT paths and
+	// whoami, which hold none. nil when the host binds on `sub`. Shared
+	// (Valkey) so a key recorded on one replica binds on every other. See
+	// binding_key_record.go and kdex-tech/host-manager#312.
+	bindingKeyCache cache.Cache
 	// subjectResolveCache briefly memoizes the password-less backend claim
 	// resolve backend claim the token bridge does per request, so a burst of
 	// PAT/OAuth calls from one subject doesn't hit the backend every time. Short
@@ -275,6 +281,8 @@ func NewExchanger(
 		ex.refreshTokenCache = newUncycledCache(cacheManager, "refresh-tokens", ex.refreshTokenTTL)
 		// Single-use tracking for authorization codes. See #65.
 		ex.authCodeCache = newUncycledCache(cacheManager, "auth-codes", authCodeTTL)
+		// The binding-key record. See #312.
+		ex.bindingKeyCache = newBindingKeyCache(cacheManager, cfg)
 		// Short-lived memoization of the token-bridge backend claim resolve. See #138.
 		ex.subjectResolveCache = newUncycledCache(cacheManager, "subject-resolve", subjectResolveCacheTTL)
 		// Browser-session grant cache + its generation key. See #203.

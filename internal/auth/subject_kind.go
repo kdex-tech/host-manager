@@ -100,7 +100,10 @@ func (e *Exchanger) patSubjectKind(data *apitoken.TokenData) kdexv1alpha1.Subjec
 // claimMappings enrichment, the bridge's PATBridgeClaim.
 //
 // The kind is the one the PAT records (patSubjectKind), computed once and
-// used for both the veto and the resolution.
+// used for both the veto and the resolution. A User PAT's roles bind on the
+// key the user's last login or refresh recorded, else on its sub; a recorded
+// key that names a client is refused with ErrSubjectNamesClient
+// (RecordedBindingSubject, #312). Identity stays the sub.
 //
 // A PAT the veto refuses (VetoCredential) is refused before anything is
 // resolved, with ErrCredentialKindRefused; the refusal is logged by the
@@ -114,7 +117,12 @@ func (e *Exchanger) PATAuthContext(data *apitoken.TokenData, site string) (AuthC
 	if err := e.VetoCredential(data.Subject, kind, data.IssuedAt, site); err != nil {
 		return nil, err
 	}
-	roles, ents, err := e.ResolveInternalRolesAndEntitlements(BindingSubject{Key: data.Subject, Kind: kind, Site: site})
+	// A User binds on the key its last login or refresh recorded (#312).
+	bs, err := e.RecordedBindingSubject(data.Subject, kind, site)
+	if err != nil {
+		return nil, err
+	}
+	roles, ents, err := e.ResolveInternalRolesAndEntitlements(bs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve the roles of an api token's subject: %w", err)
 	}
@@ -281,13 +289,19 @@ func (e *Exchanger) IsConfiguredClient(id string) bool {
 	return ok
 }
 
-// userBindingSubject resolves the binding subject of a user identity: the
-// role-binding key (the RoleBindingClaim, e.g. email, else sub; #189), the
-// kind User (#255) and site. It logs the key's resolution under site, at the
-// site's role-binding level, and refuses an identity named like a client
-// (#243). Every site that issues or re-resolves a user identity goes through
-// it, so none can resolve bindings without the guard, or with a kind other
-// than User.
+// userBindingSubject resolves the binding subject of a user identity from
+// its claims: the role-binding key (the RoleBindingClaim, e.g. email, else
+// sub; #189), the kind User (#255) and site. It logs the key's resolution
+// under site, at the site's role-binding level, and refuses an identity
+// named like a client (#243). Every site that issues or re-resolves a user
+// identity from its claims goes through it, so none can resolve bindings
+// without the guard, or with a kind other than User. At a recording site
+// (the OIDC login, an auth-code redemption, a refresh) it then records the
+// key it resolved for sub (recordBindingKey).
+//
+// A site that holds no claims (a PAT path, whoami) cannot resolve the key
+// and does not come here: it reads the recorded key back through
+// RecordedBindingSubject, which keeps the same guard. See #312.
 func (e *Exchanger) userBindingSubject(claims jwt.MapClaims, sub, site string) (BindingSubject, error) {
 	bindingKey := resolveBindingKey(claims, sub, e.config.OIDC.RoleBindingClaim, e.config.OIDC.RequireEmailVerified)
 	if log := bindingKeyLog.V(bindingLogLevel(site)); log.Enabled() {
@@ -295,7 +309,11 @@ func (e *Exchanger) userBindingSubject(claims jwt.MapClaims, sub, site string) (
 			bindingKeyLogKV(claims, sub, bindingKey, e.config.OIDC.RoleBindingClaim, e.config.OIDC.RequireEmailVerified)...)...)
 	}
 	bs := BindingSubject{Key: bindingKey, Kind: kdexv1alpha1.SubjectKindUser, Site: site}
-	return bs, e.refuseClientNamedIdentity(sub, bindingKey)
+	if err := e.refuseClientNamedIdentity(sub, bindingKey); err != nil {
+		return bs, err
+	}
+	e.recordBindingKey(sub, bs)
+	return bs, nil
 }
 
 // refuseClientNamedIdentity refuses a user identity whose sub or role-binding
