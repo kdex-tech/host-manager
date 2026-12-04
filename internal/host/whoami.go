@@ -198,15 +198,19 @@ func (hh *HostHandler) writeWhoamiRPC(w http.ResponseWriter, r *http.Request, id
 	ac, _ := auth.GetAuthContext(r.Context())
 	res, err := whoamiFromAuthContext(ac)
 	if err == nil && exchanger != nil {
-		// In-memory only: role bindings and the roles->entitlements table are
-		// preloaded, so this is a map lookup plus a regex scan, not a backend
-		// call. It is the same resolution the PAT bridge already performs per
-		// request, with the kind the credential carries, the one enforcement
-		// used (#255).
+		// Role bindings and the roles->entitlements table are preloaded, so
+		// the resolution is a map lookup plus a regex scan. It is the same
+		// resolution the PAT bridge performs per request: the kind the
+		// credential carries, the one enforcement used (#255), and for a
+		// User the binding key its last login or refresh recorded, one read
+		// of the shared store, else the sub (#312). A recorded key that names
+		// a client resolves nothing, as the PAT bridge refuses it.
 		sub, _ := ac["sub"].(string)
-		_, effective, rerr := exchanger.ResolveInternalRolesAndEntitlements(auth.BindingSubject{
-			Key: sub, Kind: exchanger.ContextSubjectKind(ac), Site: auth.SiteWhoami,
-		})
+		bs, rerr := exchanger.RecordedBindingSubject(sub, exchanger.ContextSubjectKind(ac), auth.SiteWhoami)
+		var effective []string
+		if rerr == nil {
+			_, effective, rerr = exchanger.ResolveInternalRolesAndEntitlements(bs)
+		}
 		if rerr == nil {
 			res = applyEffectiveEntitlements(res, effective)
 		}
