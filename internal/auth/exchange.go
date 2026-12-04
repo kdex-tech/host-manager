@@ -2072,6 +2072,22 @@ var reservedMintClaims = func() map[string]struct{} {
 	return reserved
 }()
 
+// grantClaims are the claims the mint resolves for a subject at every mint
+// (KDexRoleBindings, backend lookups): never an identity a session carries.
+var grantClaims = []string{"roles", "entitlements"}
+
+// isMintOwnedClaim reports whether claim is the mint's (reservedMintClaims)
+// or a grant (grantClaims). Such a claim is no role-binding key: applyOIDC
+// refuses it as RoleBindingClaim (bar the default "sub", which the binding
+// resolves from the subject itself), and authCodeIdentityClaims never
+// carries it. Binding on `roles` would replay a session's login-time roles
+// into every token of its auth-code refresh lineage. See
+// kdex-tech/host-manager#311.
+func isMintOwnedClaim(claim string) bool {
+	_, reserved := reservedMintClaims[claim]
+	return reserved || slices.Contains(grantClaims, claim)
+}
+
 // mergeBackendClaims folds a subject's data-driven backend claims into the
 // signing context, skipping reservedMintClaims and never overwriting a claim
 // already set. The subsequent Project runs the host ClaimMappings over the
@@ -2493,9 +2509,10 @@ func foldIDPClaims(signingContext, idpClaims jwt.MapClaims, roles, entitlements 
 // mapper runs after the signer copies them, so the session token's value may
 // be the host's, and binding roles on it would differ from the OIDC login,
 // which binds on the raw id_token. With the binding claim dropped the
-// session binds on `sub` (an under-grant; mintTokensFromCode logs why). nil
-// when nothing is left, so a code from a non-OIDC grant stores no
-// IDPClaims. See kdex-tech/host-manager#311.
+// session binds on `sub` (an under-grant; mintTokensFromCode logs why). A
+// mint-owned or grant claim (isMintOwnedClaim) is never carried, whatever
+// RoleBindingClaim names. nil when nothing is left, so a code from a
+// non-OIDC grant stores no IDPClaims. See kdex-tech/host-manager#311.
 func (e *Exchanger) authCodeIdentityClaims(snapshot jwt.MapClaims) jwt.MapClaims {
 	carried := sign.IdentityClaims()
 	if claim := e.config.OIDC.RoleBindingClaim; claim != "" {
@@ -2508,7 +2525,7 @@ func (e *Exchanger) authCodeIdentityClaims(snapshot jwt.MapClaims) jwt.MapClaims
 		if !ok {
 			continue
 		}
-		if _, reserved := reservedMintClaims[claim]; reserved {
+		if isMintOwnedClaim(claim) {
 			continue
 		}
 		if _, target := mapped[claim]; target {

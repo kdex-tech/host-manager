@@ -560,6 +560,14 @@ func (cb *ConfigBuilder) applyOIDC(cfg *Config, auth *kdexv1alpha1.Auth) error {
 	if cfg.OIDC.RoleBindingClaim == "" {
 		cfg.OIDC.RoleBindingClaim = "sub"
 	}
+	// A grant or mint-owned claim is the host's own output, never an identity
+	// the IdP asserted, so no KDexRoleBinding can be keyed on it. See
+	// kdex-tech/host-manager#311.
+	if claim := cfg.OIDC.RoleBindingClaim; claim != "sub" && isMintOwnedClaim(claim) {
+		return fmt.Errorf(
+			"oidcProvider.roleBindingClaim %q names a claim the host mints (roles, entitlements, or a reserved claim); "+
+				"bind on an identity claim the IdP asserts, such as sub or email", claim)
+	}
 	// Unset (nil) resolves to the SECURE default: require email_verified.
 	cfg.OIDC.RequireEmailVerified = auth.OIDCProvider.RequireEmailVerified == nil ||
 		*auth.OIDCProvider.RequireEmailVerified
