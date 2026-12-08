@@ -102,6 +102,12 @@ type Exchanger struct {
 	// reproduce a still-cached generation value. See BumpGrantGeneration (#203).
 	grantGenNonce string
 	grantGenSeq   atomic.Uint64
+	// grantGenSeen records that this replica has read or written a bumped
+	// generation; once set, a missing generation key is a lost one and the
+	// grant cache is skipped, never reset by that miss (#313 R-6b).
+	grantGenSeen atomic.Bool
+	// grantGenLossLog rate-limits the lost-generation log line.
+	grantGenLossLog logWindow
 	// grantGroup coalesces concurrent miss-path resolves for the same
 	// grantCache key so a burst of parallel requests from one
 	// subject (e.g. a page's fan-out right after a generation bump) fires a

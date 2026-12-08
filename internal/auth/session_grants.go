@@ -27,19 +27,34 @@ import (
 // grantResolveTimeout) reports false, and the caller then neither reads nor
 // writes the grant cache: it cannot tell a current entry from one a bump it
 // missed made stale (#313 SEC-1).
+//
+// A missing key is the "" sentinel only until this replica has seen a
+// bumped generation. After that, a missing key means the generation was lost
+// (a Valkey failover to a replica that missed the bump, a flush), and ""
+// would serve entries cached before the first bump past a revocation, so it
+// too reports false until a generation is readable again (#313 R-6b).
 func (e *Exchanger) grantGeneration(ctx context.Context) (string, bool) {
 	if e == nil || e.grantGenCache == nil {
 		return "", true
 	}
-	ctx, cancel := context.WithTimeout(ctx, grantResolveTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, grantResolveTimeout)
 	defer cancel()
-	raw, found, _, err := e.grantGenCache.Get(ctx, grantGenKey)
+	raw, found, _, err := e.grantGenCache.Get(readCtx, grantGenKey)
 	if err != nil {
 		return "", false
 	}
-	if !found {
+	if !found || raw == "" {
+		if e.grantGenSeen.Load() {
+			log := logf.FromContext(ctx).V(1)
+			if e.grantGenLossLog.allow(time.Now()) {
+				log = logf.FromContext(ctx)
+			}
+			log.Info("the grant generation is missing after a bump was seen; resolving grants live")
+			return "", false
+		}
 		return "", true
 	}
+	e.grantGenSeen.Store(true)
 	return raw, true
 }
 
@@ -63,6 +78,9 @@ func (e *Exchanger) BumpGrantGeneration(ctx context.Context) {
 		// non-empty and advances on every call.
 		gen = strconv.FormatInt(time.Now().UnixNano(), 10) + "-" + strconv.FormatUint(e.grantGenSeq.Add(1), 10)
 	}
+	// This replica now knows a bumped generation exists, so from here a
+	// missing key is a lost generation, even if this write failed.
+	e.grantGenSeen.Store(true)
 	_ = e.grantGenCache.Set(ctx, grantGenKey, gen)
 }
 
@@ -366,8 +384,7 @@ func (e *Exchanger) resolveLiveGrants(
 	return cloneClaims(grants.Backend), true
 }
 
-// cloneClaims copies claims, and the slices among its values
-// (cloneClaimValue); nil stays nil.
+// cloneClaims deep-copies claims (cloneClaimValue); nil stays nil.
 func cloneClaims(claims jwt.MapClaims) jwt.MapClaims {
 	if claims == nil {
 		return nil
@@ -520,9 +537,9 @@ const maxGrantFailures = 10_000
 // cache key, and of when it last logged one at V(0). The zero value is ready
 // to use.
 type grantFailures struct {
-	mu         sync.Mutex
-	until      map[string]time.Time
-	lastLogged time.Time
+	mu    sync.Mutex
+	until map[string]time.Time
+	log   logWindow
 }
 
 // recent reports whether a resolve for key failed within grantFailureTTL.
@@ -557,12 +574,24 @@ func (f *grantFailures) remember(key string, now time.Time) {
 // grantFailureTTL per replica, so an outage is one line per window, not one
 // per request (#181).
 func (f *grantFailures) shouldLog(now time.Time) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if now.Before(f.lastLogged.Add(grantFailureTTL)) {
+	return f.log.allow(now)
+}
+
+// logWindow rate-limits one condition's V(0) log line to once per
+// grantFailureTTL per replica. The zero value is ready to use.
+type logWindow struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// allow reports whether the condition may be logged at V(0) now.
+func (w *logWindow) allow(now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if now.Before(w.last.Add(grantFailureTTL)) {
 		return false
 	}
-	f.lastLogged = now
+	w.last = now
 	return true
 }
 
@@ -600,15 +629,35 @@ func overlayScopedClaims(ac AuthContext, projected jwt.MapClaims, scope grantSco
 	}
 }
 
-// cloneClaimValue returns a shallow copy of a slice claim value so callers that
-// share one projected map (singleflight coalescing) each own their slice header
-// (#203 quad DI-F4/SEC-S6).
+// cloneClaimValue returns a deep copy of a JSON-shaped claim value (maps,
+// slices and scalars) so callers that share one resolve's claims
+// (singleflight coalescing) each own every map and slice they can reach
+// (#203 quad DI-F4/SEC-S6, #313 R-3). Scalars and other types are returned
+// as-is.
 func cloneClaimValue(v any) any {
 	switch s := v.(type) {
 	case []string:
 		return slices.Clone(s)
 	case []any:
-		return slices.Clone(s)
+		if s == nil {
+			return s
+		}
+		out := make([]any, len(s))
+		for i, e := range s {
+			out[i] = cloneClaimValue(e)
+		}
+		return out
+	case map[string]any:
+		if s == nil {
+			return s
+		}
+		out := make(map[string]any, len(s))
+		for k, e := range s {
+			out[k] = cloneClaimValue(e)
+		}
+		return out
+	case jwt.MapClaims:
+		return cloneClaims(s)
 	default:
 		return v
 	}

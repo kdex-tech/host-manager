@@ -224,3 +224,66 @@ func TestPATAuthContext_OneBackendLookup(t *testing.T) {
 	assert.Equal(t, int64(1), p.lookups.Load())
 	assert.Contains(t, ac, "vs_entitlements")
 }
+
+// R-6b: once this replica has seen a bumped generation, losing the
+// generation key (a Valkey failover to a replica that missed the bump, a
+// flush) is not the never-bumped "" generation. The request resolves live,
+// so an entry cached under "" before the first bump never outlives a
+// revocation.
+func TestLiveGrantsCache_LostGenerationDoesNotReviveSentinelEntries(t *testing.T) {
+	p := &lookupCountingProvider{}
+	p.roles = []string{"old"}
+	cfg, ex := newLookupExchanger(t, p)
+	token := aliceToken(t, cfg, nil)
+	require.Contains(t, liveRoles(t, ex, token), "old", "precondition: cached under the \"\" generation")
+
+	p.roles = []string{"revoked"}
+	ex.BumpGrantGeneration(context.Background())
+	require.Contains(t, liveRoles(t, ex, token), "revoked", "precondition: the bump took effect")
+
+	require.NoError(t, ex.grantGenCache.Delete(context.Background(), grantGenKey))
+	assert.Contains(t, liveRoles(t, ex, token), "revoked", "a lost generation must not revive pre-bump entries")
+
+	// Until a generation is readable again, nothing is served from, or
+	// written to, the grant cache.
+	before := p.lookups.Load()
+	liveRoles(t, ex, token)
+	liveRoles(t, ex, token)
+	assert.Equal(t, before+2, p.lookups.Load(), "every request resolves live while the generation is in doubt")
+}
+
+// R-6b: a bump after the loss re-seeds the generation, and caching resumes.
+func TestLiveGrantsCache_BumpAfterLostGenerationRestoresCaching(t *testing.T) {
+	p := &lookupCountingProvider{}
+	p.roles = []string{"member"}
+	cfg, ex := newLookupExchanger(t, p)
+	token := aliceToken(t, cfg, nil)
+	ex.BumpGrantGeneration(context.Background())
+	liveRoles(t, ex, token)
+	require.NoError(t, ex.grantGenCache.Delete(context.Background(), grantGenKey))
+	liveRoles(t, ex, token)
+
+	ex.BumpGrantGeneration(context.Background())
+	before := p.lookups.Load()
+	for range 3 {
+		assert.Contains(t, liveRoles(t, ex, token), "member")
+	}
+	assert.Equal(t, before+1, p.lookups.Load(), "one Lookup; the rest are cache hits")
+}
+
+// R-6b: a replica that has never seen a generation keeps the first-bump
+// semantics: a missing key is the "" generation, and it caches.
+func TestLiveGrantsCache_NeverBumpedGenerationStillCaches(t *testing.T) {
+	p := &lookupCountingProvider{}
+	p.roles = []string{"member"}
+	cfg, ex := newLookupExchanger(t, p)
+	token := aliceToken(t, cfg, nil)
+
+	for range 3 {
+		assert.Contains(t, liveRoles(t, ex, token), "member")
+	}
+	assert.Equal(t, int64(1), p.lookups.Load(), "one Lookup; the rest are cache hits")
+	gen, ok := ex.grantGeneration(context.Background())
+	assert.True(t, ok)
+	assert.Empty(t, gen)
+}

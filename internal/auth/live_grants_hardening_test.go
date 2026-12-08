@@ -114,3 +114,66 @@ func TestResolveLiveGrants_CoalescedCallersGetTheirOwnBackendClaims(t *testing.T
 		assert.NotContains(t, backend, "added")
 	}
 }
+
+// nestedLookupProvider answers its Lookup with nested claim values, as a
+// backend returning structured claims does.
+type nestedLookupProvider struct{ lookupCountingProvider }
+
+func (p *nestedLookupProvider) ResolveClaimsWithError(subject string) (jwt.MapClaims, error) {
+	claims, err := p.lookupCountingProvider.ResolveClaimsWithError(subject)
+	claims["profile"] = map[string]any{"team": "blue", "tags": []any{"a", map[string]any{"k": "v"}}}
+	claims["groups"] = []any{map[string]any{"name": "g1"}}
+	return claims, err
+}
+
+func (p *nestedLookupProvider) ResolveClaims(subject string) jwt.MapClaims {
+	claims, _ := p.ResolveClaimsWithError(subject)
+	return claims
+}
+
+// R-3: the copy each coalesced caller gets is deep, so writing into a nested
+// map or list of one caller's backend claims never shows in another's.
+func TestResolveLiveGrants_CoalescedCallersGetDeepCopies(t *testing.T) {
+	p := &nestedLookupProvider{lookupCountingProvider{delay: 200 * time.Millisecond}}
+	_, ex := newLookupExchanger(t, p)
+	ex.grantCache = nil // coalescing only, no shared cache
+
+	const callers = 4
+	got := make([]jwt.MapClaims, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() {
+			ac := AuthContext{"sub": "alice", ClaimSubjectKind: "User"}
+			bs := BindingSubject{Key: "alice", Kind: v1alpha1.SubjectKindUser, Site: SiteHostPAT}
+			backend, ok := ex.resolveLiveGrants(context.Background(), ac, bs, allGrants, ex.config.Signer.Project)
+			assert.True(t, ok)
+			got[i] = backend
+		})
+	}
+	wg.Wait()
+	require.Equal(t, int64(1), p.lookups.Load(), "precondition: the callers shared one resolve")
+
+	profile := got[0]["profile"].(map[string]any)
+	profile["team"] = "red"
+	profile["tags"].([]any)[1].(map[string]any)["k"] = "mutated"
+	got[0]["groups"].([]any)[0].(map[string]any)["name"] = "mutated"
+	for _, backend := range got[1:] {
+		assert.Equal(t, map[string]any{"team": "blue", "tags": []any{"a", map[string]any{"k": "v"}}}, backend["profile"])
+		assert.Equal(t, []any{map[string]any{"name": "g1"}}, backend["groups"])
+	}
+}
+
+func TestCloneClaims_DeepCopiesJSONShapedValues(t *testing.T) {
+	in := jwt.MapClaims{
+		"s":      "x",
+		"n":      float64(1),
+		"list":   []string{"a"},
+		"nested": jwt.MapClaims{"inner": map[string]any{"l": []any{"v"}}},
+	}
+	out := cloneClaims(in)
+	out["list"].([]string)[0] = "b"
+	out["nested"].(jwt.MapClaims)["inner"].(map[string]any)["l"].([]any)[0] = "w"
+	assert.Equal(t, []string{"a"}, in["list"])
+	assert.Equal(t, []any{"v"}, in["nested"].(jwt.MapClaims)["inner"].(map[string]any)["l"])
+	assert.Nil(t, cloneClaims(nil))
+}
