@@ -128,7 +128,7 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 	}
 	bs, err := e.jwtBindingSubject(ac, subject)
 	if err != nil {
-		logf.FromContext(reqCtx).V(1).Info("withholding the grants of a host token", "reason", err.Error())
+		logf.FromContext(reqCtx).V(1).Info("withholding the grants of a host token", "reason", grantRefusalReason(err))
 		clearGrants(ac)
 		return
 	}
@@ -137,6 +137,42 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 
 // errNoGrantsForKind refuses the grants of a credential whose kind gets none.
 var errNoGrantsForKind = errors.New("a credential of this kind gets no grants")
+
+// grantRefusalReason is the fixed reason a binding refusal is logged by: a
+// refusal's error text names the binding key, which may be an email (#215).
+func grantRefusalReason(err error) string {
+	switch {
+	case errors.Is(err, ErrSubjectNamesClient):
+		return ErrSubjectNamesClient.Error()
+	case errors.Is(err, errNoGrantsForKind):
+		return errNoGrantsForKind.Error()
+	default:
+		return "binding refused"
+	}
+}
+
+// grantStageError is a live resolve's failure at one stage: membership,
+// the backend Lookup or the projection. Only the stage is logged; the
+// failure's text may carry a backend's URL or answer.
+type grantStageError struct {
+	stage string
+	err   error
+}
+
+func (e *grantStageError) Error() string { return e.stage + ": " + e.err.Error() }
+func (e *grantStageError) Unwrap() error { return e.err }
+
+// grantStageProjection is the projection stage, and the stage of a failure
+// that names none.
+const grantStageProjection = "projection"
+
+// grantStage is the stage err failed at.
+func grantStage(err error) string {
+	if se, ok := errors.AsType[*grantStageError](err); ok {
+		return se.stage
+	}
+	return grantStageProjection
+}
 
 // jwtBindingSubject is the binding subject a host JWT's grants resolve on
 // live. See refreshSessionGrants.
@@ -249,8 +285,9 @@ func (s grantScope) allows(claim string) bool {
 // apply. It replaces #203's fail-open to the frozen token (SEC-S3). The
 // failure is remembered for grantFailureTTL on this replica, so an outage
 // costs one Lookup per credential per window, and logged at V(0) at most once
-// per window per replica (V(1) otherwise). The line names the stage, never
-// the sub or the binding key.
+// per window per replica (V(1) otherwise). The line names the stage, the
+// site and the kind only: never the sub, the binding key or the failure's
+// text, which may carry a backend's URL or answer.
 func (e *Exchanger) resolveLiveGrants(
 	reqCtx context.Context, ac AuthContext, bs BindingSubject, scope grantScope,
 	project func(jwt.MapClaims) (jwt.MapClaims, error),
@@ -301,9 +338,6 @@ func (e *Exchanger) resolveLiveGrants(
 	})
 	grants, ok := result.(*resolvedGrants)
 	if rerr != nil || !ok {
-		if rerr == nil {
-			rerr = errors.New("projection: no claims")
-		}
 		now := time.Now()
 		e.grantFailures.remember(key, now)
 		log := logf.FromContext(reqCtx).V(1)
@@ -311,7 +345,7 @@ func (e *Exchanger) resolveLiveGrants(
 			log = logf.FromContext(reqCtx)
 		}
 		log.Info("could not resolve the grants of a credential; it acts with none",
-			"reason", rerr.Error(), "site", bs.Site, "kind", string(bs.Kind))
+			"stage", grantStage(rerr), "site", bs.Site, "kind", string(bs.Kind))
 		clearGrants(ac)
 		return nil, false
 	}
@@ -334,11 +368,11 @@ func (e *Exchanger) resolveGrants(
 ) (*resolvedGrants, error) {
 	roles, ents, err := e.ResolveInternalRolesAndEntitlements(bs)
 	if err != nil {
-		return nil, fmt.Errorf("membership resolve: %w", err)
+		return nil, &grantStageError{stage: "membership resolve", err: err}
 	}
 	backend, err := e.ResolveSubjectClaimsLive(subject)
 	if err != nil {
-		return nil, fmt.Errorf("backend lookup: %w", err)
+		return nil, &grantStageError{stage: "backend lookup", err: err}
 	}
 
 	if roles == nil {
@@ -366,10 +400,10 @@ func (e *Exchanger) resolveGrants(
 
 	projected, err := project(signingContext)
 	if err != nil {
-		return nil, fmt.Errorf("projection: %w", err)
+		return nil, &grantStageError{stage: grantStageProjection, err: err}
 	}
 	if projected == nil {
-		return nil, errors.New("projection: no claims")
+		return nil, &grantStageError{stage: grantStageProjection, err: errors.New("no claims")}
 	}
 	return &resolvedGrants{Projected: projected, Backend: backend}, nil
 }

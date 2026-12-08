@@ -110,7 +110,7 @@ func (hh *HostHandler) LoginPost(w http.ResponseWriter, r *http.Request) {
 	// a server error, never a redirect the browser would loop on with no
 	// cookie (#313); SetSessionCookies logs it.
 	if err := auth.SetSessionCookies(r.Context(), w, hh.authConfig.CookieName, ts.AccessToken, ts.RefreshToken, hh.isSecure()); err != nil {
-		http.Error(w, "Login failed: the session is too large for a browser cookie", http.StatusInternalServerError)
+		auth.WriteSessionCookieError(w)
 		return
 	}
 

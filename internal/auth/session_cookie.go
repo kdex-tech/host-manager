@@ -61,5 +61,21 @@ func SetSessionCookies(ctx context.Context, w http.ResponseWriter, cookieName, a
 // ClearSessionCookies deletes the session and refresh cookies.
 func ClearSessionCookies(w http.ResponseWriter, cookieName string, secure bool) {
 	http.SetCookie(w, hostSessionCookie(cookieName, "", secure, -1))
+	ClearRefreshCookie(w, cookieName, secure)
+}
+
+// ClearRefreshCookie deletes the refresh cookie only.
+func ClearRefreshCookie(w http.ResponseWriter, cookieName string, secure bool) {
 	http.SetCookie(w, hostSessionCookie(cookieName+"_refresh", "", secure, -1))
+}
+
+// sessionCookieTooLargeMessage is the body of a login refused because its
+// session is too large for a browser cookie.
+const sessionCookieTooLargeMessage = "Login failed: the session is too large for a browser cookie"
+
+// WriteSessionCookieError answers a login whose session SetSessionCookies
+// refused: a server error, never a redirect the browser would loop on
+// without the cookie (#313). SetSessionCookies has logged it.
+func WriteSessionCookieError(w http.ResponseWriter) {
+	http.Error(w, sessionCookieTooLargeMessage, http.StatusInternalServerError)
 }

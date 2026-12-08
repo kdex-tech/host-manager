@@ -437,7 +437,7 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 						// A token too large for the cookie is not written,
 						// and the current, still-valid token stays the
 						// cookie and the identity; SetSessionCookies logs
-						// it (#313).
+						// it, once (#313).
 						if err == nil {
 							err = SetSessionCookies(r.Context(), w, c.CookieName, ts.AccessToken, ts.RefreshToken, kdexhttp.IsSecure(r))
 						}
@@ -460,7 +460,14 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 								authContext = refreshed
 								log.Info("Token refreshed")
 							}
-						} else if !errors.Is(err, ErrSessionCookieTooLarge) {
+						} else if errors.Is(err, ErrSessionCookieTooLarge) {
+							// The redeem rotated the refresh token, so the
+							// browser's is consumed: clear it, so no later
+							// request re-redeems it and logs a failure
+							// per request. The session ends at the current
+							// token's expiry (#313).
+							ClearRefreshCookie(w, c.CookieName, kdexhttp.IsSecure(r))
+						} else {
 							log.Error(err, "Failed to refresh token")
 						}
 					}

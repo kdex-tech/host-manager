@@ -441,7 +441,7 @@ func (o *OAuth2) OAuthGet(w http.ResponseWriter, r *http.Request) {
 	// the browser would loop on with no cookie (#313); SetSessionCookies
 	// logs it.
 	if err := SetSessionCookies(r.Context(), w, o.AuthConfig.CookieName, ts.AccessToken, ts.RefreshToken, kdexhttp.IsSecure(r)); err != nil {
-		http.Error(w, "Login failed: the session is too large for a browser cookie", http.StatusInternalServerError)
+		WriteSessionCookieError(w)
 		return
 	}
 

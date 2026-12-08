@@ -93,7 +93,10 @@ func TestWithAuthentication_AutoExtend_OversizedTokenKeepsTheCurrentOne(t *testi
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 
-	assert.Empty(t, w.Result().Cookies(), "an oversized token must not be written")
+	for _, c := range w.Result().Cookies() {
+		assert.Equal(t, cfg.CookieName+"_refresh", c.Name, "only the consumed refresh cookie is touched")
+		assert.Empty(t, c.Value, "an oversized token must not be written")
+	}
 	require.NotNil(t, seen, "the current token stays the identity")
 	assert.Equal(t, "alice", seen["sub"])
 	assert.NotContains(t, seen, "name", "the request does not switch to the token it could not store")
@@ -138,6 +141,7 @@ func TestOAuthGet_OversizedSessionIsALoginError(t *testing.T) {
 	}.Encode(), cookie)
 
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Equal(t, sessionCookieTooLargeMessage+"\n", w.Body.String())
 	assert.Empty(t, w.Header().Get("Location"))
 	assert.Nil(t, sessionCookie(o, w), "no session cookie the browser would drop")
 }

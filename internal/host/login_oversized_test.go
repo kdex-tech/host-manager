@@ -51,6 +51,7 @@ func TestLoginPost_OversizedSessionIsALoginError(t *testing.T) {
 	hh.LoginPost(rr, req)
 
 	assert.Equal(t, http.StatusInternalServerError, rr.Code)
+	assert.Equal(t, "Login failed: the session is too large for a browser cookie\n", rr.Body.String())
 	assert.Empty(t, rr.Result().Cookies(), "no cookie the browser would drop")
 	assert.Empty(t, rr.Header().Get("Location"))
 }
