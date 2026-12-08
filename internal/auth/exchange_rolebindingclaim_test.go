@@ -115,8 +115,9 @@ func newRBCClient(t *testing.T, objs ...client.Object) client.Client {
 	).WithObjects(objs...).Build()
 }
 
-// accessTokenRoles decodes the (unverified) `roles` claim of a minted access
-// token, mirroring tokenEntitlements's decode of `entitlements` above.
+// accessTokenRoles decodes the (unverified) `roles` claim of a minted token.
+// A host token carries none since #313 (use liveRoles); a resource-audience
+// token, such as a token exchange's, still does.
 func accessTokenRoles(t *testing.T, token string) []string {
 	t.Helper()
 	claims := jwt.MapClaims{}
@@ -214,7 +215,7 @@ func TestExchangeTokenEmailRoleBinding(t *testing.T) {
 	require.NoError(t, err)
 
 	// Role from the email-keyed binding is present.
-	assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+	assert.Contains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin",
 		"the email-keyed KDexRoleBinding must resolve a role for this login")
 	// Identity is still the opaque sub, NOT the email.
 	assert.Equal(t, opaqueSub, accessTokenSubject(t, ts.AccessToken),
@@ -273,7 +274,7 @@ func TestExchangeTokenEmailRoleBinding_UnverifiedEmailFallsBackToSub(t *testing.
 	ts, err := ex.ExchangeToken(ctx, oidcTokens)
 	require.NoError(t, err)
 
-	assert.NotContains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+	assert.NotContains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin",
 		"an unverified email must not bind roles; resolution falls back to sub, "+
 			"which the fixture's KDexRoleBinding does not name")
 	assert.Equal(t, opaqueSub, accessTokenSubject(t, ts.AccessToken))
@@ -304,7 +305,7 @@ func TestAuthCodeEmailRoleBinding(t *testing.T) {
 	}), rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
 
-	assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+	assert.Contains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin",
 		"the email-keyed KDexRoleBinding must resolve a role for this auth-code redemption")
 	assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken),
 		"identity must remain the opaque IdP sub -- only role resolution keys on email")
@@ -418,7 +419,7 @@ func TestAuthCodeEmailRoleBinding_SurvivesRefreshRotations(t *testing.T) {
 
 	steps := []string{"redemption", "first refresh", "second refresh"}
 	rotateAndAssert(t, ex, ts, steps, func(t *testing.T, step string, ts TokenSet) {
-		assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+		assert.Contains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin",
 			"the email-keyed KDexRoleBinding must resolve a role on the %s", step)
 		assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken),
 			"identity must remain the opaque IdP sub on the %s", step)
@@ -449,11 +450,11 @@ func TestAuthCodeRefresh_DoesNotReplaySessionGrants(t *testing.T) {
 
 	steps := []string{"redemption", "first refresh", "second refresh"}
 	rotateAndAssert(t, ex, ts, steps, func(t *testing.T, step string, ts TokenSet) {
-		roles := accessTokenRoles(t, ts.AccessToken)
+		roles := liveRoles(t, ex, ts.AccessToken)
 		assert.Contains(t, roles, "acme-admin", step)
 		assert.NotContains(t, roles, "stale-role",
 			"a role from the session snapshot must not be replayed on the %s", step)
-		assert.NotContains(t, tokenEntitlements(t, ts.AccessToken), "pages:stale:read",
+		assert.NotContains(t, liveEntitlements(t, ex, ts.AccessToken), "pages:stale:read",
 			"an entitlement from the session snapshot must not be replayed on the %s", step)
 	})
 }
@@ -523,7 +524,7 @@ func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testin
 	require.NoError(t, err)
 
 	rotateAndAssert(t, f.ex, ts, []string{"redemption", "refresh"}, func(t *testing.T, step string, ts TokenSet) {
-		assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+		assert.Contains(t, liveRoles(t, f.ex, ts.AccessToken), "acme-admin",
 			"the email-keyed KDexRoleBinding must resolve a role on the auth-code %s under "+
 				"the DEFAULT secure config (RequireEmailVerified unset => true); this requires "+
 				"email_verified to survive the session token's projection so the auth code's "+
@@ -575,7 +576,7 @@ func TestMintPaths_ClaimMappingsSeeIdPClaims(t *testing.T) {
 		assert.Equal(t, rbcEmail, claims["mapped_email"],
 			"a ClaimMappings rule reading `email` must see it on the %s", tc.name)
 		assert.Equal(t, rbcOpaqueSub, claims["sub"], tc.name)
-		assert.Contains(t, accessTokenRoles(t, tc.token), "acme-admin", tc.name)
+		assert.Contains(t, liveRoles(t, f.ex, tc.token), "acme-admin", tc.name)
 		if tc.name == "oidc login" {
 			continue
 		}
@@ -650,8 +651,8 @@ func (f oidcRBCFixture) login(t *testing.T) TokenSet {
 }
 
 // authorize drives the REAL /-/authorize handler for rbcClientID with the
-// session token decoded into the request's AuthContext, as the auth
-// middleware would, and returns the authorization code it issued.
+// auth context the host gate builds from the session token (its claims and
+// its live grants, #313), and returns the authorization code it issued.
 func (f oidcRBCFixture) authorize(t *testing.T, sessionToken, scope string) string {
 	t.Helper()
 	o := &OAuth2{AuthConfig: f.cfg, AuthExchanger: f.ex}
@@ -665,7 +666,7 @@ func (f oidcRBCFixture) authorize(t *testing.T, sessionToken, scope string) stri
 	u.RawQuery = q.Encode()
 
 	req := httptest.NewRequest("GET", u.String(), nil)
-	req = req.WithContext(SetAuthContext(req.Context(), AuthContext(unverifiedClaims(t, sessionToken))))
+	req = req.WithContext(SetAuthContext(req.Context(), liveGrants(t, f.ex, sessionToken)))
 
 	w := httptest.NewRecorder()
 	o.AuthorizeHandler(w, req)

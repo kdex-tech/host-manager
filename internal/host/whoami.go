@@ -95,10 +95,10 @@ func whoamiFromAuthContext(ac auth.AuthContext) (WhoamiResult, error) {
 // "what can I do", about the USER — not "what can this token do". Those come
 // apart constantly and by design:
 //
-//   - A PASETO PAT bakes in no entitlements at all; it carries a single narrow
-//     `scp` and the proxy bridge resolves the wide set at request time.
-//   - A JWT whose client never requested scope=entitlements carries none,
-//     because confineByScope deletes the claim at signing time.
+//   - A host token (a session JWT, an OAuth client's token, a PAT) carries
+//     no grants at all; the gate resolves them live, narrowed by the token's
+//     scope, so a JWT whose client never requested scope=entitlements acts
+//     with none (#313).
 //   - A minted capability token deliberately carries a subset.
 //
 // The attenuated case is NOT an exception. An attenuated token cannot EXERCISE
@@ -148,8 +148,8 @@ func applyEffectiveEntitlements(res WhoamiResult, resolved []string) WhoamiResul
 	res.Entitlements = effective
 	if res.EntitlementsWithheld {
 		res.Hint = "These are the entitlements YOUR ACCOUNT holds. The credential you are " +
-			"currently presenting carries fewer of them, so calls beyond what it carries will " +
-			"be denied. For an OAuth2 client, request `scope=entitlements` when authorizing; " +
+			"currently presenting acts with fewer of them, so calls beyond those will be " +
+			"denied. For an OAuth2 client, request `scope=entitlements` when authorizing; " +
 			"for a minted capability token, this is expected — it was attenuated on purpose."
 	}
 	return res
@@ -177,8 +177,8 @@ func isWhoamiCall(req jsonRPCRequest) (json.RawMessage, bool) {
 // authorizing it — routing around the consent mechanism instead of honouring
 // it.
 //
-// This costs PAT callers nothing: the proxy PAT bridge already merges
-// ResolveSubjectClaims into the context it builds (proxy.go), so their profile
+// This costs PAT callers nothing: PATAuthContext merges ResolveSubjectClaims
+// into the context it builds once the PAT's grants resolve, so their profile
 // arrives populated by the time this runs. Only a scope-limited OAuth2
 // delegation is narrowed, which is the point.
 //

@@ -69,6 +69,9 @@ func provisioningHost(t *testing.T, lookup auth.InternalIdentityProvider) *HostH
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The host's own config, so its gate verifies what its exchanger mints.
+	cfg.TokenManager = hh.authConfig.TokenManager
+	hh.authConfig = cfg
 	ex, err := auth.NewExchanger(t.Context(), *cfg, cm, lookup, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -87,19 +90,26 @@ func clientCaller() map[string]any {
 }
 
 // realClientCaller is the auth context the host middleware builds from a real
-// client_credentials token: the claims the signer actually emits, not a
-// hand-built map that could carry claims no real token has.
+// client_credentials token: the claims the signer actually emits plus the
+// grants the gate resolves live for them (#313), not a hand-built map that
+// could carry claims no real token has.
 func realClientCaller(t *testing.T, hh *HostHandler) map[string]any {
 	t.Helper()
 	ts, err := hh.authExchanger.LoginClient(t.Context(), orchestrator, "s", "entitlements")
 	if err != nil {
 		t.Fatal(err)
 	}
-	claims := jwt.MapClaims{}
-	if _, _, err := jwt.NewParser().ParseUnverified(ts.AccessToken, claims); err != nil {
-		t.Fatal(err)
+	var caller auth.AuthContext
+	gate := hh.authConfig.WithAuthentication(hh.authExchanger)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		caller, _ = auth.GetAuthContext(r.Context())
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/-/state", nil)
+	req.Header.Set("Authorization", "Bearer "+ts.AccessToken)
+	gate.ServeHTTP(httptest.NewRecorder(), req)
+	if caller == nil {
+		t.Fatal("the host gate refused a real client_credentials token")
 	}
-	return claims
+	return caller
 }
 
 func mintFor(t *testing.T, hh *HostHandler, caller map[string]any, sub string) *httptest.ResponseRecorder {

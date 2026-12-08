@@ -83,7 +83,7 @@ func TestResourcePAT_NamesTheOriginatingClient(t *testing.T) {
 		t.Helper()
 		data, err := tm.ValidateToken(context.Background(), pat, resource)
 		require.NoError(t, err)
-		ac, err := ex.PATAuthContext(data, SiteProxyPAT)
+		ac, err := ex.PATAuthContext(context.Background(), data, SiteProxyPAT)
 		require.NoError(t, err)
 		fat, err := fatSigner.Project(jwt.MapClaims(ac))
 		require.NoError(t, err)

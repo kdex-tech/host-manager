@@ -289,12 +289,14 @@ func TestRefreshSessionGrantsSeesMembershipChanges(t *testing.T) {
 	cfg.refreshSessionGrants(context.Background(), a, ex)
 	require.NotContains(t, a["entitlements"], "vector_stores:joined:read")
 
-	// Resolver error → fail open: the frozen token's claims are left intact.
+	// Resolver error → anonymous: the frozen token's claims are cleared, not
+	// kept (#313 replaces the #203 fail-open).
 	p.err = context.DeadlineExceeded
 	ex.BumpGrantGeneration(ctx)
 	a = ac()
 	cfg.refreshSessionGrants(context.Background(), a, ex)
-	require.Contains(t, a["entitlements"], "vector_stores:old:read")
+	require.Empty(t, a["entitlements"])
+	require.Empty(t, a["roles"])
 }
 
 func TestRefreshSessionGrantsPreservesScopeAndCapability(t *testing.T) {
@@ -367,11 +369,11 @@ func TestRefreshSessionGrantsSingleflightCoalescesConcurrentMisses(t *testing.T)
 	}
 }
 
-// TestRefreshSessionGrantsFailsOpenOnLookupOutage proves SEC-S3: when the backend
-// Lookup is unavailable, the refresh fails OPEN to the frozen token rather than
-// stripping the subject's membership grants (which a nil-vs-outage confusion would
-// have done, fail-closed).
-func TestRefreshSessionGrantsFailsOpenOnLookupOutage(t *testing.T) {
+// TestRefreshSessionGrantsFailsToAnonymousOnLookupOutage: when the backend
+// Lookup is unavailable, the live resolve cannot be trusted as complete, so
+// the request acts with no grants at all, neither the partial live set nor
+// the frozen token's. #313 replaces #203's fail-open (SEC-S3).
+func TestRefreshSessionGrantsFailsToAnonymousOnLookupOutage(t *testing.T) {
 	cfg, ex, p, _ := newGrantTestSetup(t)
 	p.grants = []string{"vector_stores:joined:read"}
 	p.lookupErr = context.DeadlineExceeded // the backend Lookup cannot answer
@@ -382,9 +384,9 @@ func TestRefreshSessionGrantsFailsOpenOnLookupOutage(t *testing.T) {
 	}
 	cfg.refreshSessionGrants(context.Background(), ac, ex)
 
-	// Fail open: the frozen entitlements are intact, not stripped to the (empty
-	// on outage) live set.
-	require.Contains(t, ac["entitlements"], "vector_stores:frozen:read")
+	// Anonymous: neither the frozen entitlements nor a partial live set.
+	require.Empty(t, ac["entitlements"])
+	require.Empty(t, ac["roles"])
 }
 
 // backendOverrideProvider is a hostile/misconfigured provider whose backend

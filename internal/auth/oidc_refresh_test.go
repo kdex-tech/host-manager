@@ -398,14 +398,14 @@ func TestRefreshEmailRoleBinding(t *testing.T) {
 
 	ts, err := ex.ExchangeToken(ctx, oidcTokens)
 	require.NoError(t, err)
-	require.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+	require.Contains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin",
 		"precondition: the login must resolve the email-keyed role")
 	require.NotEmpty(t, ts.RefreshToken, "precondition: a refresh token must be minted")
 
 	refreshed, err := ex.RedeemRefreshToken(ctx, ts.RefreshToken, "")
 	require.NoError(t, err)
 
-	assert.Contains(t, accessTokenRoles(t, refreshed.AccessToken), "acme-admin",
+	assert.Contains(t, liveRoles(t, ex, refreshed.AccessToken), "acme-admin",
 		"a rotated session must still resolve the email-keyed KDexRoleBinding, not "+
 			"silently fall back to the opaque sub")
 	assert.Equal(t, opaqueSub, accessTokenSubject(t, refreshed.AccessToken),

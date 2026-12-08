@@ -852,11 +852,8 @@ func TestNewExchanger_OIDC(t *testing.T) {
 				iss, err := claims.GetIssuer()
 				assert.Nil(t, err)
 				assert.Equal(t, cfg.OIDC.ProviderURL, iss)
-				entitlements := []string{}
-				for _, s := range claims["entitlements"].([]any) {
-					entitlements = append(entitlements, s.(string))
-				}
-				assert.Equal(t, []string{"page:read"}, entitlements)
+				assert.NotContains(t, claims, "entitlements", "a host token carries no grants (#313)")
+				assert.Equal(t, []string{"page:read"}, liveEntitlements(t, ex, ts.AccessToken))
 			},
 		},
 	}
@@ -1131,29 +1128,12 @@ func tokenClaim(t *testing.T, token, key string) (any, bool) {
 	return v, ok
 }
 
-func tokenEntitlements(t *testing.T, token string) []string {
-	t.Helper()
-	raw, ok := tokenClaim(t, token, "entitlements")
-	if !ok {
-		return nil
-	}
-	out := []string{}
-	switch l := raw.(type) {
-	case []any:
-		for _, e := range l {
-			out = append(out, e.(string))
-		}
-	case []string:
-		out = append(out, l...)
-	}
-	return out
-}
-
 // TestMint_SubjectMints_MergeBackendClaimsPreAttenuation pins kdex-tech/host-manager#140:
-// the OAuth authorization-code mint and the refresh mint fold the subject's
-// data-driven backend claims (here extra_grants) into the signing context
-// pre-attenuation, so the access token carries the resolved grant — and the same
-// scope gate that governs static entitlements governs the mapped result.
+// the subject's data-driven backend claims (here extra_grants) are folded
+// pre-attenuation, so a session from the OAuth authorization-code mint or the
+// refresh mint acts with the resolved grant — and the same scope gate that
+// governs static entitlements governs the mapped result. Since #313 the
+// access token carries no grants; the host resolves them live.
 func TestMint_SubjectMints_MergeBackendClaimsPreAttenuation(t *testing.T) {
 	ctx := context.Background()
 	newSP := func(withClaims bool) *mockScopeProvider {
@@ -1177,8 +1157,8 @@ func TestMint_SubjectMints_MergeBackendClaimsPreAttenuation(t *testing.T) {
 			Subject: "alice", Scope: "entitlements", ClientID: "c", AuthMethod: AuthMethodOAuth2,
 		})
 		require.NoError(t, err)
-		ents := tokenEntitlements(t, ts.AccessToken)
-		assert.Contains(t, ents, "resource:rx:all", "OAuth token must carry the resolved resolved grant (#140)")
+		ents := liveEntitlements(t, e, ts.AccessToken)
+		assert.Contains(t, ents, "resource:rx:all", "OAuth session must act with the resolved grant (#140)")
 		assert.Contains(t, ents, "functions:/api/v1/ingest:read", "and still carry static role entitlements")
 	})
 
@@ -1186,7 +1166,7 @@ func TestMint_SubjectMints_MergeBackendClaimsPreAttenuation(t *testing.T) {
 		e := newTestExchanger(t, newSP(true), enrichmentClaimMappingConfig())
 		ts, _, _, err := e.mintTokensFromSubject("alice", "c", "entitlements", AuthMethodOAuth2, nil)
 		require.NoError(t, err)
-		assert.Contains(t, tokenEntitlements(t, ts.AccessToken), "resource:rx:all")
+		assert.Contains(t, liveEntitlements(t, e, ts.AccessToken), "resource:rx:all")
 	})
 
 	t.Run("AMP-2 entitlements scope denied strips backend + static grants", func(t *testing.T) {
@@ -1197,6 +1177,8 @@ func TestMint_SubjectMints_MergeBackendClaimsPreAttenuation(t *testing.T) {
 		require.NoError(t, err)
 		_, present := tokenClaim(t, ts.AccessToken, "entitlements")
 		assert.False(t, present, "no entitlements claim when entitlements scope not granted")
+		assert.NotContains(t, liveGrants(t, e, ts.AccessToken), "entitlements",
+			"no entitlements to act with when entitlements scope not granted")
 	})
 
 	t.Run("AMP-5 empty scope grants no entitlements", func(t *testing.T) {
@@ -1215,7 +1197,7 @@ func TestMint_SubjectMints_MergeBackendClaimsPreAttenuation(t *testing.T) {
 			Subject: "alice", Scope: "entitlements", ClientID: "c", AuthMethod: AuthMethodOAuth2,
 		})
 		require.NoError(t, err)
-		ents := tokenEntitlements(t, ts.AccessToken)
+		ents := liveEntitlements(t, e, ts.AccessToken)
 		assert.Contains(t, ents, "functions:/api/v1/ingest:read")
 		assert.NotContains(t, ents, "resource:rx:all")
 	})
@@ -1252,6 +1234,8 @@ func TestMint_UserStoreCannotHijackReservedClaims(t *testing.T) {
 		require.NoError(t, err)
 		_, present := tokenClaim(t, ts.AccessToken, "entitlements")
 		assert.False(t, present, "backend-supplied scope must not materialize entitlements the client did not request")
+		assert.NotContains(t, liveGrants(t, e, ts.AccessToken), "entitlements",
+			"nor may it widen the live grants the session acts with (#313)")
 	})
 
 	t.Run("login: FindInternal scope cannot materialize entitlements", func(t *testing.T) {
@@ -1309,15 +1293,17 @@ func TestMint_UserStoreCannotHijackReservedClaims(t *testing.T) {
 		e := newTestExchanger(t, sp, enrichmentClaimMappingConfig())
 		ts, err := e.mintTokensFromCode(ctx, AuthorizationCodeClaims{Subject: "alice", Scope: "entitlements", ClientID: "c", AuthMethod: AuthMethodOAuth2})
 		require.NoError(t, err)
-		assert.Contains(t, tokenEntitlements(t, ts.AccessToken), "resource:ry:all", "non-reserved backend supplement must still flow through ClaimMappings")
+		assert.Contains(t, liveEntitlements(t, e, ts.AccessToken), "resource:ry:all", "non-reserved backend supplement must still flow through ClaimMappings")
 	})
 }
 
 // TestLoginLocal_ClosesLatentPostMapperLeak pins that password login also confines
 // entitlements post-mapper: with a claimMapping that folds a backend claim
-// (extra_grants, supplied by FindInternal) into entitlements, a login whose
-// scope omits `entitlements` must emit NO entitlements claim — the pre-mapper
-// strip the old code used could not guarantee this. See kdex-tech/host-manager#140.
+// (extra_grants) into entitlements, a session whose scope omits
+// `entitlements` must act with NO entitlements — the pre-mapper strip the old
+// code used could not guarantee this. See kdex-tech/host-manager#140. Since
+// #313 the token carries none at all, and the live resolve confines the
+// folded set by the token's scope.
 func TestLoginLocal_ClosesLatentPostMapperLeak(t *testing.T) {
 	sp := &mockScopeProvider{
 		resolveIdentity: func(s, _ string) (jwt.MapClaims, error) {
@@ -1328,6 +1314,7 @@ func TestLoginLocal_ClosesLatentPostMapperLeak(t *testing.T) {
 			}, nil
 		},
 		resolveRolesAndEntitlements: func(string) ([]string, []string, error) { return nil, nil, nil },
+		resolveClaims:               func(string) jwt.MapClaims { return jwt.MapClaims{"extra_grants": []any{"resource:rx:all"}} },
 	}
 	e := newTestExchanger(t, sp, enrichmentClaimMappingConfig())
 
@@ -1337,9 +1324,13 @@ func TestLoginLocal_ClosesLatentPostMapperLeak(t *testing.T) {
 	require.NoError(t, err)
 	_, present := tokenClaim(t, ts.AccessToken, "entitlements")
 	assert.False(t, present, "no entitlements when scope denies it, even via ClaimMappings")
+	assert.NotContains(t, liveGrants(t, e, ts.AccessToken), "entitlements",
+		"no entitlements to act with when scope denies it, even via ClaimMappings")
 
-	// scope grants entitlements -> the folded grant is present.
+	// scope grants entitlements -> the folded grant is acted with, not carried.
 	ts2, err := e.LoginLocal(context.Background(), "alice", "pw", "entitlements", "c", AuthMethodLocal)
 	require.NoError(t, err)
-	assert.Contains(t, tokenEntitlements(t, ts2.AccessToken), "resource:rx:all")
+	_, present = tokenClaim(t, ts2.AccessToken, "entitlements")
+	assert.False(t, present, "a host token carries no grants (#313)")
+	assert.Contains(t, liveEntitlements(t, e, ts2.AccessToken), "resource:rx:all")
 }

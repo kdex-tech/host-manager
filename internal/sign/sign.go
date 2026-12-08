@@ -321,7 +321,7 @@ func (s *Signer) Project(signingContext jwt.MapClaims) (jwt.MapClaims, error) {
 	// structured entitlements. See kdex-tech/host-manager#103.
 	//
 	// "email_verified" rides alongside "email" (standard OIDC): without it, a
-	// SESSION token minted via SignScoped never carries email_verified, so
+	// SESSION token minted via SignIdentity never carries email_verified, so
 	// anything built FROM that session token later -- notably the
 	// authorization-code mint's IDPClaims snapshot (oauth2.go
 	// AuthorizeHandler) -- can never see it either. Under the RoleBindingClaim
@@ -518,16 +518,52 @@ func (s *Signer) Sign(signingContext jwt.MapClaims) (string, error) {
 // claim families absent from grantedScopes, then signs. Confinement runs AFTER
 // the mapper, so a ClaimMappings rule that injects into a scope-controlled family
 // cannot smuggle it into a token whose scope did not grant it — regardless of
-// which source claim the rule reads. Used by the primary subject mints
-// (LoginLocal, mintTokensFromCode, mintTokensFromSubject); FAT projection,
-// mint_token, OIDC exchange, and client_credentials keep raw Sign/Project.
-// See kdex-tech/host-manager#140.
+// which source claim the rule reads. The host's own subject mints use
+// SignIdentity, which confines the same way. See kdex-tech/host-manager#140.
 func (s *Signer) SignScoped(signingContext jwt.MapClaims, grantedScopes []string) (string, error) {
 	projected, err := s.Project(signingContext)
 	if err != nil {
 		return "", err
 	}
 	confineByScope(projected, grantedScopes)
+	return s.SignProjected(projected)
+}
+
+// grantClaims are the claims a host identity token never carries: the
+// host resolves them per request instead (#313).
+var grantClaims = []string{"roles", "entitlements"}
+
+// SignIdentity signs a token the host itself accepts (its own audience) or
+// an id_token: SignScoped without the grant claims. A grant claim's size
+// grows with the subject's grants, and a session cookie has a 4 KB ceiling,
+// so the host resolves roles and entitlements live on every request
+// instead. The signing context still holds them, so the mapper derives its
+// other outputs as before. See kdex-tech/host-manager#313.
+func (s *Signer) SignIdentity(signingContext jwt.MapClaims, grantedScopes []string) (string, error) {
+	projected, err := s.Project(signingContext)
+	if err != nil {
+		return "", err
+	}
+	confineByScope(projected, grantedScopes)
+	return s.signWithoutGrants(projected)
+}
+
+// SignIdentityUnscoped is SignIdentity for a mint that confines nothing by
+// scope: the host-audience client_credentials token, whose scope only
+// chooses the grants it acts with.
+func (s *Signer) SignIdentityUnscoped(signingContext jwt.MapClaims) (string, error) {
+	projected, err := s.Project(signingContext)
+	if err != nil {
+		return "", err
+	}
+	return s.signWithoutGrants(projected)
+}
+
+// signWithoutGrants drops the grant claims from a projection and signs it.
+func (s *Signer) signWithoutGrants(projected jwt.MapClaims) (string, error) {
+	for _, claim := range grantClaims {
+		delete(projected, claim)
+	}
 	return s.SignProjected(projected)
 }
 

@@ -459,7 +459,7 @@ func TestClientCredentials_UserOnlyWildcardGrantsNothing(t *testing.T) {
 
 			ts, err := ex.LoginClient(context.Background(), "sim-launcher", "s3cret", "")
 			require.NoError(t, err)
-			roles := accessTokenRoles(t, ts.AccessToken)
+			roles := liveRoles(t, ex, ts.AccessToken)
 			assert.Contains(t, roles, "client-role", "the client keeps the binding written for it")
 			assert.Equal(t, tc.wantUserRole, slices.Contains(roles, "user-role"))
 		})
@@ -478,7 +478,7 @@ func TestClientCredentials_ClientKindBindingMatches(t *testing.T) {
 
 	ts, err := ex.LoginClient(context.Background(), "sim-launcher", "s3cret", "")
 	require.NoError(t, err)
-	assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "machine-role")
+	assert.Contains(t, liveRoles(t, ex, ts.AccessToken), "machine-role")
 
 	identity, err := sp.FindInternal("alice", "pw")
 	require.NoError(t, err)
@@ -502,7 +502,7 @@ func TestOIDCLogin_EmailKeyedUserKindStillMatches(t *testing.T) {
 	ts, err := ex.ExchangeToken(ctx, oidcTokens)
 	require.NoError(t, err)
 
-	assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin")
+	assert.Contains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin")
 	assert.Contains(t, out.String(), `"contributed"=["alice-by-email"]`)
 	assert.NotContains(t, out.String(), email, "the role-binding output never carries the email key")
 }

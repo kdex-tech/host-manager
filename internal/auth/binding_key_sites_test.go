@@ -23,8 +23,8 @@ func TestBindingKeySites(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, []string{SiteLocalLogin, SiteOIDCLogin, SiteAuthCode, SiteRefresh}, records)
-	assert.ElementsMatch(t, []string{SiteTokenExchange, SiteHostPAT, SiteProxyPAT, SiteWhoami}, reads)
-	assert.Equal(t, bindingKeyNone, bindingKeySites[SiteSessionGrantRefresh], "its claims are mapper-shaped")
+	assert.ElementsMatch(t, []string{SiteTokenExchange, SiteHostPAT, SiteProxyPAT, SiteWhoami, SiteSessionGrantRefresh}, reads,
+		"the live grant resolve of a host token reads the record when the token lacks the claim (#313)")
 	assert.Equal(t, bindingKeyNone, bindingKeySites["no such site"])
 }
 

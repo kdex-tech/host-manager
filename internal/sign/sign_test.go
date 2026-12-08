@@ -562,3 +562,40 @@ func TestSigner_Project_ClaimMappingCannotSetAuthMethod(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, p, "auth_method", "the mapper cannot add a method the mint did not set")
 }
+
+// TestSigner_SignIdentity_DropsOnlyTheGrantClaims pins #313: a host
+// identity token carries neither roles nor entitlements, whatever scope was
+// granted, while the mapper still sees them and its other outputs, and the
+// scope's confinement of the identity families, are unchanged.
+func TestSigner_SignIdentity_DropsOnlyTheGrantClaims(t *testing.T) {
+	s := testSignerWithMapper(t, []dmapper.MappingRule{{
+		SourceExpression: `size(self.roles)`,
+		TargetPropPath:   "role_count",
+	}})
+	base := jwt.MapClaims{
+		"sub": "alice", "email": "alice@example.com", "name": "Alice",
+		"roles": []string{"admin"}, "entitlements": []any{"functions::read"},
+	}
+	parse := func(t *testing.T, tok string) jwt.MapClaims {
+		t.Helper()
+		parsed, _, err := jwt.NewParser(jwt.WithoutClaimsValidation()).ParseUnverified(tok, jwt.MapClaims{})
+		require.NoError(t, err)
+		return parsed.Claims.(jwt.MapClaims)
+	}
+
+	tok, err := s.SignIdentity(maps.Clone(base), []string{"openid", "email", "roles", "entitlements"})
+	require.NoError(t, err)
+	claims := parse(t, tok)
+	assert.NotContains(t, claims, "roles")
+	assert.NotContains(t, claims, "entitlements")
+	assert.Equal(t, "alice@example.com", claims["email"])
+	assert.NotContains(t, claims, "name", "profile was not granted")
+	assert.EqualValues(t, 1, claims["role_count"], "a mapper output other than a grant claim stays")
+
+	tok, err = s.SignIdentityUnscoped(maps.Clone(base))
+	require.NoError(t, err)
+	claims = parse(t, tok)
+	assert.NotContains(t, claims, "roles")
+	assert.NotContains(t, claims, "entitlements")
+	assert.Equal(t, "Alice", claims["name"], "nothing is confined without a scope")
+}

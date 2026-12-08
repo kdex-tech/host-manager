@@ -681,7 +681,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 						// The same context the host PAT middleware builds, resolved
 						// with the kind the PAT records, so PASETO and JWT callers
 						// get identical structured entitlements.
-						ac, rerr := authExchanger.PATAuthContext(data, auth.SiteProxyPAT)
+						ac, rerr := authExchanger.PATAuthContext(r.Context(), data, auth.SiteProxyPAT)
 						if rerr != nil {
 							// A vetoed PAT (#255) is an invalid one, already
 							// logged by the veto without its sub.
@@ -701,10 +701,10 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 							//
 							// The backend claims PATAuthContext merged are resolved
 							// only on this !alreadyLoggedIn bridge path, so a
-							// JWT/cookie caller — including a downscoped capability
-							// token whose attenuated entitlements WithAuthentication
-							// already placed in the authContext — is never
-							// re-resolved or re-inflated here. See #138.
+							// JWT/cookie caller, whose grants the gate already
+							// resolved live (#313), and a downscoped capability
+							// token, whose attenuated entitlements the gate kept,
+							// are never re-resolved or re-inflated here. See #138.
 							ac[auth.PATBridgeClaim] = true
 							r = r.WithContext(auth.SetAuthContext(r.Context(), ac))
 						}

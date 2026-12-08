@@ -121,7 +121,7 @@ func TestVeto_LogNamesRuleAndSite(t *testing.T) {
 
 	t.Run("the PAT helper", func(t *testing.T) {
 		c := captureVetoLog(t)
-		_, err := ex.PATAuthContext(
+		_, err := ex.PATAuthContext(context.Background(),
 			&apitoken.TokenData{Subject: email, SubjectKind: v1alpha1.SubjectKindClient}, SiteProxyPAT)
 		require.ErrorIs(t, err, ErrCredentialKindRefused)
 		expectOneLine(t, c, SiteProxyPAT)

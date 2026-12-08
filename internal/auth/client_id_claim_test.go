@@ -213,13 +213,13 @@ func TestClientIDClaim_NotInjectable(t *testing.T) {
 func TestPATAuthContext_ClientID(t *testing.T) {
 	ex := newPATKindsExchanger(t)
 
-	ac, err := ex.PATAuthContext(&apitoken.TokenData{
+	ac, err := ex.PATAuthContext(context.Background(), &apitoken.TokenData{
 		Subject: "alice", SubjectKind: v1alpha1.SubjectKindUser, JTI: "abc123",
 	}, SiteHostPAT)
 	require.NoError(t, err)
 	assert.Equal(t, "pat:abc123", ac[ClaimClientID])
 
-	ac, err = ex.PATAuthContext(&apitoken.TokenData{Subject: "alice", SubjectKind: v1alpha1.SubjectKindUser}, SiteHostPAT)
+	ac, err = ex.PATAuthContext(context.Background(), &apitoken.TokenData{Subject: "alice", SubjectKind: v1alpha1.SubjectKindUser}, SiteHostPAT)
 	require.NoError(t, err)
 	assert.NotContains(t, ac, ClaimClientID)
 }

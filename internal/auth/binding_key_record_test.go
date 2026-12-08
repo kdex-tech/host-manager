@@ -123,7 +123,7 @@ func (f recordFixture) resourcePAT(t *testing.T, sub string) *apitoken.TokenData
 // patRoles is the roles ex's PAT context for data holds at site.
 func patRoles(t *testing.T, ex *Exchanger, data *apitoken.TokenData, site string) []string {
 	t.Helper()
-	ac, err := ex.PATAuthContext(data, site)
+	ac, err := ex.PATAuthContext(context.Background(), data, site)
 	require.NoError(t, err)
 	assert.Equal(t, data.Subject, ac["sub"], "identity stays the PAT's sub")
 	roles, err := ac.GetRoles()
@@ -354,7 +354,7 @@ func TestBindingKeyRecord_ClientPATUnaffected(t *testing.T) {
 	// not be read.
 	require.NoError(t, f.ex.bindingKeyCache.Set(context.Background(), rbcClientID, rbcEmail))
 
-	ac, err := f.ex.PATAuthContext(&apitoken.TokenData{Subject: rbcClientID, SubjectKind: v1alpha1.SubjectKindClient}, SiteHostPAT)
+	ac, err := f.ex.PATAuthContext(context.Background(), &apitoken.TokenData{Subject: rbcClientID, SubjectKind: v1alpha1.SubjectKindClient}, SiteHostPAT)
 	require.NoError(t, err)
 	roles, err := ac.GetRoles()
 	require.NoError(t, err)
@@ -370,7 +370,7 @@ func TestBindingKeyRecord_ClientNamedKeyRefused(t *testing.T) {
 	f := newRecordFixture(t, cm, nil)
 	require.NoError(t, f.ex.bindingKeyCache.Set(context.Background(), rbcOpaqueSub, rbcClientID))
 
-	_, err = f.ex.PATAuthContext(f.userPAT(t, rbcOpaqueSub), SiteHostPAT)
+	_, err = f.ex.PATAuthContext(context.Background(), f.userPAT(t, rbcOpaqueSub), SiteHostPAT)
 	require.ErrorIs(t, err, ErrSubjectNamesClient)
 }
 
@@ -385,6 +385,6 @@ func TestBindingKeyRecord_RevocationStillApplies(t *testing.T) {
 	require.Contains(t, patRoles(t, f.ex, data, SiteHostPAT), "acme-admin", "precondition")
 
 	data.SubjectKind = v1alpha1.SubjectKindClient // the veto refuses a Client that is not configured
-	_, err = f.ex.PATAuthContext(data, SiteHostPAT)
+	_, err = f.ex.PATAuthContext(context.Background(), data, SiteHostPAT)
 	require.ErrorIs(t, err, ErrCredentialKindRefused)
 }

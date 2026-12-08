@@ -83,9 +83,10 @@ func (c *Config) WithAPITokenIdentity(exchanger *Exchanger) func(http.Handler) h
 // would be a confused-deputy escalation (aa73843). Widening this to accept
 // other audiences is a deliberate policy change, not a bug fix.
 //
-// The subject's roles/entitlements are resolved through the same resolver the
-// JWT mint path uses, so a PASETO caller and a JWT caller present identical
-// structured entitlements to the authorization checker.
+// The subject's roles/entitlements are resolved through the one live grant
+// path every host JWT takes too (PATAuthContext, #313), so a PASETO caller
+// and a JWT caller present identical structured entitlements to the
+// authorization checker.
 func (c *Config) hostPATIdentity(ctx context.Context, token string, exchanger *Exchanger) (AuthContext, bool) {
 	if c == nil || c.TokenManager == nil || exchanger == nil || c.Audience == "" {
 		return nil, false
@@ -103,7 +104,7 @@ func (c *Config) hostPATIdentity(ctx context.Context, token string, exchanger *E
 
 	// The same context the proxy PAT bridge builds (PATAuthContext), resolved
 	// with the kind the PAT records.
-	ac, err := exchanger.PATAuthContext(data, SiteHostPAT)
+	ac, err := exchanger.PATAuthContext(ctx, data, SiteHostPAT)
 	if err != nil {
 		// A vetoed PAT (#255) is an invalid one, already logged by the veto
 		// without its sub.
@@ -507,10 +508,12 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 				}
 			}
 
-			// Refresh browser-session grants against live membership so a grant
-			// or revocation takes effect on the next request without a re-login
-			// (#203). Fails open to the frozen token; capability tokens skipped.
-			if authSource == COOKIE && exchanger != nil {
+			// Resolve the grants of every host token, a cookie's or a bearer's,
+			// live: the token carries none (#313), and a grant or revocation
+			// takes effect on the next request without a re-login (#203). A
+			// failed resolve leaves the request with none; capability tokens
+			// are skipped.
+			if exchanger != nil {
 				c.refreshSessionGrants(r.Context(), authContext, exchanger)
 			}
 

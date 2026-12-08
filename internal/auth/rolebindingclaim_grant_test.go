@@ -68,8 +68,8 @@ func TestAuthCode_GrantBindingClaim_NotCarried(t *testing.T) {
 			}), rbcClientID, rbcRedirectURI, "")
 			require.NoError(t, err)
 			rotateAndAssert(t, ex, ts, []string{"redemption", "refresh"}, func(t *testing.T, step string, ts TokenSet) {
-				assert.NotContains(t, accessTokenRoles(t, ts.AccessToken), "stale-role", step)
-				assert.NotContains(t, tokenEntitlements(t, ts.AccessToken), "pages:stale:read", step)
+				assert.NotContains(t, liveRoles(t, ex, ts.AccessToken), "stale-role", step)
+				assert.NotContains(t, liveEntitlements(t, ex, ts.AccessToken), "pages:stale:read", step)
 			})
 		})
 	}

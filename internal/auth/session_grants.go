@@ -2,7 +2,11 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -51,12 +55,12 @@ func (e *Exchanger) BumpGrantGeneration(ctx context.Context) {
 // ResolveSubjectClaimsLive resolves a subject's backend Lookup claims live
 // through the provider, with no cache. It is the core of the cached
 // ResolveSubjectClaims, and is called directly for a decision that must not
-// lag a change: the cookie session-grant refresh (whose grant cache is its
-// coalescing layer) and the provisioned-subject mint (#237). A non-nil error
-// means a configured Lookup was unavailable, so the result cannot be trusted
-// as complete; each caller chooses its outage behaviour (the grant refresh
-// fails open to the frozen token, #203; the mint answers 503). Providers that
-// only implement the no-error ResolveClaims (test stubs) never error here.
+// lag a change: the live grant resolve (whose grant cache is its coalescing
+// layer) and the provisioned-subject mint (#237). A non-nil error means a
+// configured Lookup was unavailable, so the result cannot be trusted as
+// complete; each caller chooses its outage behaviour (the live grant resolve
+// withholds every grant, #313; the mint answers 503). Providers that only
+// implement the no-error ResolveClaims (test stubs) never error here.
 func (e *Exchanger) ResolveSubjectClaimsLive(subject string) (jwt.MapClaims, error) {
 	if e == nil || e.sp == nil || subject == "" {
 		return nil, nil
@@ -74,16 +78,30 @@ func (e *Exchanger) ResolveSubjectClaimsLive(subject string) (jwt.MapClaims, err
 	return nil, nil
 }
 
-// refreshSessionGrants re-resolves a browser session's roles/entitlements against
-// live membership and overlays them onto ac, so a grant or revocation takes
-// effect on the next request without a re-login (#203). Capability tokens are
-// skipped; resolve failures fail open to the frozen token; only claims the token
-// was scoped for are overlaid. Results are coalesced in the shared grant cache,
-// keyed by generation so a membership mutation (which bumps the generation)
-// forces a fresh resolve. On a cache miss the resolve itself is additionally
-// coalesced in-process via a singleflight.Group keyed the same way, so a
-// parallel fan-out of requests for one subject (e.g. a page load right after a
-// generation bump) fires exactly one live resolve instead of one per request.
+// refreshSessionGrants resolves the roles/entitlements of a host JWT, a
+// cookie's or a bearer's, live, and puts them on ac: a host token carries
+// none (#313), and a grant or revocation takes effect on the next request
+// (#203). A capability token is skipped: its attenuated entitlements are its
+// whole authority. The resolve itself is resolveLiveGrants, the one live
+// grant path, which a PAT takes too (PATAuthContext).
+//
+// The binding subject follows the token's kind (ContextSubjectKind, #255):
+//   - A User binds on the configured binding key (e.g. email), recomputed
+//     from the token's own claims, as the logins resolve it from their IdP
+//     claims (#215), so an email-keyed KDexRoleBinding holds per request. A
+//     token that does not carry the claim, or one issued to an OAuth client
+//     whose claim a claimMappings rule writes (#311), binds on the key its
+//     user's last login recorded instead, as a PAT does (#312).
+//   - A Client binds on its client, as a Client, as the client_credentials
+//     mint does, so a binding narrowed to [User] grants it nothing.
+//   - LEGACY(#268): a kind-less token classified as a Client is one named
+//     like a client: a user session from before the client existed, or a
+//     client's token in a cookie. It gets no grants (#243).
+//   - A kind this release does not know gets no grants: it fails closed.
+//
+// A session refused a binding (named like a client) is not an outage, so
+// it is logged at V(1) and gets no grants either. Neither line names the
+// sub or the binding key, which may be an email (#215).
 func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e *Exchanger) {
 	if ac == nil || e == nil {
 		return
@@ -95,96 +113,156 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 	if err != nil || subject == "" {
 		return
 	}
+	bs, err := e.jwtBindingSubject(ac, subject)
+	if err != nil {
+		logf.FromContext(reqCtx).V(1).Info("withholding the grants of a host token", "reason", err.Error())
+		clearGrants(ac)
+		return
+	}
+	e.resolveLiveGrants(reqCtx, ac, bs, jwtGrantScope(ac), c.Signer.Project)
+}
+
+// errNoGrantsForKind refuses the grants of a credential whose kind gets none.
+var errNoGrantsForKind = errors.New("a credential of this kind gets no grants")
+
+// jwtBindingSubject is the binding subject a host JWT's grants resolve on
+// live. See refreshSessionGrants.
+func (e *Exchanger) jwtBindingSubject(ac AuthContext, subject string) (BindingSubject, error) {
+	recorded, _ := ac[ClaimSubjectKind].(string)
+	switch kind := e.ContextSubjectKind(ac); {
+	case kind == kdexv1alpha1.SubjectKindClient && recorded != "":
+		bs := clientBindingSubject(subject)
+		bs.Site = SiteSessionGrantRefresh
+		return bs, nil
+	case kind == kdexv1alpha1.SubjectKindClient: // LEGACY(#268)
+		return BindingSubject{}, ErrSubjectNamesClient
+	case kind != kdexv1alpha1.SubjectKindUser:
+		return BindingSubject{}, fmt.Errorf("%w: %q", errNoGrantsForKind, kind)
+	}
+	claims := jwt.MapClaims(ac)
+	clientID, _ := ac[ClaimClientID].(string)
+	if e.carriesBindingClaim(claims) && (clientID == "" || len(e.mappedBindingClaims()) == 0) {
+		return e.userBindingSubject(claims, subject, SiteSessionGrantRefresh)
+	}
+	if err := e.refuseClientNamedIdentity(subject); err != nil {
+		return BindingSubject{}, err
+	}
+	return e.RecordedBindingSubject(subject, kdexv1alpha1.SubjectKindUser, SiteSessionGrantRefresh)
+}
+
+// carriesBindingClaim reports whether claims hold the configured binding
+// claim, or the host binds on `sub`, so the claims alone decide the key.
+func (e *Exchanger) carriesBindingClaim(claims jwt.MapClaims) bool {
+	claim := e.config.OIDC.RoleBindingClaim
+	if len(bindingKeyInputs(claim, e.config.OIDC.RequireEmailVerified)) == 0 {
+		return true
+	}
+	_, ok := claims[claim]
+	return ok
+}
+
+// grantScope is which grant claims a credential may act with: all of them,
+// or those its OAuth scope names.
+type grantScope struct {
+	all    bool
+	scopes []string
+}
+
+// allGrants is the grant scope of a credential with no OAuth scope: a PAT,
+// whose static scp authorizes nothing here.
+var allGrants = grantScope{all: true}
+
+// jwtGrantScope is a host JWT's grant scope: its `scope` claim. A
+// client_credentials token minted with no scope acts with both families, as
+// its mint defaulted to; any other token without one acts with neither.
+func jwtGrantScope(ac AuthContext) grantScope {
+	if _, scoped := ac["scope"]; !scoped {
+		if _, ok := ac.ClientCredentialsSubject(); ok {
+			return allGrants
+		}
+	}
 	scopes, _ := ac.GetScopes()
+	return grantScope{scopes: scopes}
+}
+
+// allows reports whether the scope lets a credential act with claim.
+func (s grantScope) allows(claim string) bool {
+	return s.all || slices.Contains(s.scopes, claim)
+}
+
+// resolveLiveGrants resolves bs's roles/entitlements against live membership
+// and puts them on ac, narrowed by scope, replacing whatever ac carried: a
+// token minted before #313 still carries grants, and they are never
+// trusted. It is the one live grant path: every credential the host gate
+// accepts takes it (#313). It reports whether the grants resolved.
+//
+// The membership resolve, the backend Lookup and the projection through the
+// host claimMappings (project) run as at mint, so mapper-folded grants (for
+// example `vs_entitlements`) are unchanged. Results are coalesced in the
+// shared grant cache, keyed by generation so a membership mutation (which
+// bumps the generation) forces a fresh resolve. On a cache miss the resolve
+// itself is additionally coalesced in-process via a singleflight.Group keyed
+// the same way, so a parallel fan-out of requests for one subject fires
+// exactly one live resolve instead of one per request.
+//
+// A failed resolve (membership, backend Lookup or projection) is ANONYMOUS:
+// ac gets empty roles and entitlements, and only the anonymous entitlements
+// apply. It replaces #203's fail-open to the frozen token (SEC-S3). The
+// line names the stage, never the sub or the binding key.
+func (e *Exchanger) resolveLiveGrants(
+	reqCtx context.Context, ac AuthContext, bs BindingSubject, scope grantScope,
+	project func(jwt.MapClaims) (jwt.MapClaims, error),
+) bool {
+	subject, _ := ac.GetSubject()
+	if bs.Kind != kdexv1alpha1.SubjectKindUser && bs.Kind != kdexv1alpha1.SubjectKindClient {
+		logf.FromContext(reqCtx).V(1).Info("withholding the grants of a credential",
+			"reason", errNoGrantsForKind.Error(), "kind", string(bs.Kind))
+		clearGrants(ac)
+		return false
+	}
 
 	// Bound every shared-cache (Valkey) call so a slow shared cache can't hang
-	// the whole cookie surface (PERF-F2). A Get/Set error under the timed-out ctx
-	// falls through to the existing fail-open paths (a gen/Get error → resolve; a
-	// resolve under the timed-out ctx → fail open to the frozen token). The
-	// backend HTTP Lookup keeps its own (2s) timeout; bounding that is out of
-	// scope here.
+	// the whole surface (PERF-F2). A Get/Set error under the timed-out ctx
+	// falls through to a fresh resolve. The backend HTTP Lookup keeps its own
+	// (2s) timeout; bounding that is out of scope here.
 	ctx, cancel := context.WithTimeout(reqCtx, grantResolveTimeout)
 	defer cancel()
 
-	// Role/entitlement resolution keys on the configured binding key (e.g. email),
-	// recomputed from the frozen session token's OWN claims -- exactly as the OIDC
-	// login/refresh/auth-code mints resolve it from their IdP-claims snapshot -- so a
-	// membership grant on an email-keyed KDexRoleBinding survives this per-request
-	// refresh instead of being reverted to the sub-matched set. `ac` carries the
-	// email/email_verified/idp the mint copied through (sign.Signer.Project), and a
-	// non-OIDC cookie session (no such claim) degrades to sub, resolveBindingKey's
-	// historical behavior. Identity (the cache key, the backend Lookup below, and the
-	// signed sub) stays on `subject` unconditionally. See kdex-tech/host-manager#215.
-	//
-	// It runs before the grant cache: a session named like a client keeps none
-	// of that client's grants, cached or not (#243). Unlike a resolve failure
-	// this is not an outage, so it fails closed. The line names neither the
-	// sub nor the binding key, which may be an email (#215).
-	//
-	// This re-resolution is a User's: the session's kind (ContextSubjectKind)
-	// decides whether it runs (#255, quad 2026-10-28).
-	//   - A User session is re-resolved, as a User.
-	//   - A session that records another kind keeps the claims its token was
-	//     minted with: re-resolving it as a User would hand it every
-	//     [User]-narrowed binding, the wrong answer for a Client and for a
-	//     kind this release does not know, such as a future ServiceAccount,
-	//     which may match only bindings without subjectKinds.
-	//   - LEGACY(#268): a kind-less session classified as a Client is one
-	//     named like a client: a user session from before the client existed,
-	//     or a client's token in a cookie. Its frozen claims may be the
-	//     client's, so it keeps none (#243), as before credentials carried
-	//     their kind.
-	dropGrants := func() {
-		logf.FromContext(reqCtx).V(1).Info("dropping the grants of a session whose subject names a client",
-			"reason", ErrSubjectNamesClient.Error())
-		overlayScopedClaims(ac, jwt.MapClaims{"roles": []string{}, "entitlements": []string{}}, scopes)
-	}
-	if e.ContextSubjectKind(ac) != kdexv1alpha1.SubjectKindUser {
-		if recorded, _ := ac[ClaimSubjectKind].(string); recorded == "" { // LEGACY(#268)
-			dropGrants()
-		}
-		return
-	}
-	bs, err := e.userBindingSubject(jwt.MapClaims(ac), subject, SiteSessionGrantRefresh)
-	if err != nil {
-		dropGrants()
-		return
-	}
-
 	// The client is part of the key: the cached projection ran the host
-	// claimMappings over the session's whole context, client_id included, so
-	// a rule deriving a grant from it must not hand one client's grants to
+	// claimMappings over the credential's whole context, client_id included,
+	// so a rule deriving a grant from it must not hand one client's grants to
 	// another client's session, or to a browser session, which has none
-	// (#295). Both parts are quoted so no subject or client id can forge
-	// another pair's key.
+	// (#295). So are the kind and the binding key (hashed, as it may be an
+	// email), which decide what the resolve matches. Every part is quoted so
+	// no subject or client id can forge another tuple's key.
 	clientID, _ := ac[ClaimClientID].(string)
-	key := e.grantGeneration(ctx) + "|" + strconv.Quote(subject) + "|" + strconv.Quote(clientID)
+	bindingKey := sha256.Sum256([]byte(bs.Key))
+	key := e.grantGeneration(ctx) + "|" + strconv.Quote(subject) + "|" + strconv.Quote(clientID) +
+		"|" + strconv.Quote(string(bs.Kind)) + "|" + hex.EncodeToString(bindingKey[:8])
 
 	// Fast path: current-generation cache hit.
 	if e.grantCache != nil {
 		if raw, found, _, gerr := e.grantCache.Get(ctx, key); gerr == nil && found && raw != "" {
 			var projected jwt.MapClaims
 			if json.Unmarshal([]byte(raw), &projected) == nil {
-				overlayScopedClaims(ac, projected, scopes)
-				return
+				overlayScopedClaims(ac, projected, scope)
+				return true
 			}
 		}
 	}
 
 	// Miss / stale generation: resolve fresh against live membership. Coalesced
-	// per key (generation, subject, client) so a parallel fan-out of requests
-	// from one session (e.g. right after a generation bump) collapses to a
-	// single live resolve; each caller still overlays onto its own ac/scope
-	// below.
-
+	// per key so a parallel fan-out of requests from one credential (e.g.
+	// right after a generation bump) collapses to a single live resolve; each
+	// caller still overlays onto its own ac/scope below.
 	result, rerr, _ := e.grantGroup.Do(key, func() (any, error) {
 		roles, ents, rerr := e.ResolveInternalRolesAndEntitlements(bs)
 		if rerr != nil {
-			return nil, rerr // fail open — leave ac as the frozen token carried it
+			return nil, fmt.Errorf("membership resolve: %w", rerr)
 		}
 		backend, berr := e.ResolveSubjectClaimsLive(subject)
 		if berr != nil {
-			return nil, berr // fail open on a backend Lookup outage (SEC-S3)
+			return nil, fmt.Errorf("backend lookup: %w", berr)
 		}
 
 		if roles == nil {
@@ -193,15 +271,16 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 		if ents == nil {
 			ents = []string{}
 		}
-		// Seed the signing context from the frozen token's own claims so the
-		// claim-mapping sees the same input shape it saw at mint (email, idp, and
-		// any other minted claim). Then override the freshly-resolved authoritative
-		// claims and merge backend Lookup claims through the same guarded helper the
-		// mint path uses: mergeBackendClaims skips reservedMintClaims (incl. sub) and
-		// never overwrites an existing key, so a backend Lookup response can neither
-		// rebind identity (#140) nor bypass the internal role resolver, and
-		// re-projection stays faithful to mint for non-membership-only mappers
-		// (#203 quad DI-F1 / SEC-S1).
+		// Seed the signing context from the credential's own claims so the
+		// claim-mapping sees the same input shape it saw at mint (email, idp,
+		// and any other minted claim). Then override the freshly-resolved
+		// authoritative claims and merge backend Lookup claims through the
+		// same guarded helper the mint path uses: mergeBackendClaims skips
+		// reservedMintClaims (incl. sub) and never overwrites an existing
+		// key, so a backend Lookup response can neither rebind identity
+		// (#140) nor bypass the internal role resolver, and re-projection
+		// stays faithful to mint for non-membership-only mappers (#203 quad
+		// DI-F1 / SEC-S1).
 		signingContext := jwt.MapClaims{}
 		for k, v := range ac {
 			signingContext[k] = v
@@ -211,9 +290,9 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 		signingContext["entitlements"] = ents
 		mergeBackendClaims(signingContext, backend)
 
-		projected, perr := c.Signer.Project(signingContext)
+		projected, perr := project(signingContext)
 		if perr != nil {
-			return nil, perr // fail open
+			return nil, fmt.Errorf("projection: %w", perr)
 		}
 		if e.grantCache != nil {
 			if payload, merr := json.Marshal(projected); merr == nil {
@@ -222,31 +301,41 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 		}
 		return projected, nil
 	})
-	if rerr != nil {
-		return // fail open — leave ac as the frozen token carried it
-	}
 	projected, ok := result.(jwt.MapClaims)
-	if !ok {
-		return // fail open
+	if rerr != nil || !ok {
+		if rerr == nil {
+			rerr = errors.New("projection: no claims")
+		}
+		logf.FromContext(reqCtx).Info("could not resolve the grants of a credential; it acts with none",
+			"reason", rerr.Error(), "site", bs.Site, "kind", string(bs.Kind))
+		clearGrants(ac)
+		return false
 	}
-	overlayScopedClaims(ac, projected, scopes)
+	overlayScopedClaims(ac, projected, scope)
+	return true
+}
+
+// clearGrants leaves ac with no roles and no entitlements: anonymous, as
+// far as its grants go (#313).
+func clearGrants(ac AuthContext) {
+	ac["roles"] = []string{}
+	ac["entitlements"] = []string{}
 }
 
 // overlayScopedClaims replaces roles/entitlements on ac with the freshly
-// projected values, but only for a claim the token's scope already carried, so
-// the refresh can only narrow to what the token was scoped for, never widen it.
+// projected values, but only for a claim scope allows, so the live resolve
+// can only narrow to what the credential was scoped for, never widen it.
 //
-// It intentionally overlays ONLY roles/entitlements — the only claims the refresh
-// re-derives. The other scope-controlled families (email, profile) stay exactly
-// as the frozen token carried them; those were already scope-confined at mint by
-// sign.confineByScope (sign.go:345), so re-confining them here would be redundant
-// and re-deriving them is out of scope for this feature. If a future scope-
-// controlled family is added to confineByScope, it must be considered here too
-// (#203 DRY-1).
-func overlayScopedClaims(ac AuthContext, projected jwt.MapClaims, scopes []string) {
+// It intentionally overlays ONLY roles/entitlements — the only claims the
+// live resolve derives. The other scope-controlled families (email, profile)
+// stay exactly as the token carried them; those were already scope-confined
+// at mint by sign.confineByScope, so re-confining them here would be
+// redundant. If a future scope-controlled family is added to confineByScope,
+// it must be considered here too (#203 DRY-1).
+func overlayScopedClaims(ac AuthContext, projected jwt.MapClaims, scope grantScope) {
 	for _, claim := range []string{"roles", "entitlements"} {
 		delete(ac, claim)
-		if slices.Contains(scopes, claim) {
+		if scope.allows(claim) {
 			if v, ok := projected[claim]; ok {
 				ac[claim] = cloneClaimValue(v)
 			}

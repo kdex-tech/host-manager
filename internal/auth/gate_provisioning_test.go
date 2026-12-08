@@ -213,7 +213,8 @@ func TestEnrichAfterGate_MergesOnlyWhenEnforcingLogin(t *testing.T) {
 
 // TestLoginLocal_EnforcingGateProvisioningReflectedInFirstToken is the #206
 // behaviour: a subject provisioned by the enforcing login gate is reflected in
-// the FIRST minted token, not only after a later refresh.
+// the FIRST minted session, not only after a later refresh. Since #313 the
+// token carries no grants; the session's first request acts with it.
 func TestLoginLocal_EnforcingGateProvisioningReflectedInFirstToken(t *testing.T) {
 	g := NewWithT(t)
 	p := &provisioningProvider{}
@@ -221,8 +222,9 @@ func TestLoginLocal_EnforcingGateProvisioningReflectedInFirstToken(t *testing.T)
 
 	ts, err := ex.LoginLocal(context.Background(), "alice", "pw", "", "client", AuthMethodLocal)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(entitlementsOf(t, ts.AccessToken)).To(ContainElement(jitGrant),
-		"the gate provisioned the grant; the first token must carry it (#206)")
+	g.Expect(entitlementsOf(t, ts.AccessToken)).To(BeEmpty(), "a host token carries no grants (#313)")
+	g.Expect(liveEntitlements(t, ex, ts.AccessToken)).To(ContainElement(jitGrant),
+		"the gate provisioned the grant; the first session must act with it (#206)")
 }
 
 // TestLoginLocal_NoEnforcingHook_NoEnrichment pins the hot path: with no
@@ -298,7 +300,7 @@ func newOIDCGateEnrichExchanger(t *testing.T, d *EventDispatcher, p InternalIden
 // TestExchangeToken_EnforcingGateProvisioningReflectedInFirstToken is #206 on the
 // OIDC callback path: ExchangeToken never called ResolveSubjectClaims, so a
 // gate-time provisioned grant could not appear until a refresh. After the fix the
-// first token carries it.
+// first session acts with it; since #313 it is resolved live, not carried.
 func TestExchangeToken_EnforcingGateProvisioningReflectedInFirstToken(t *testing.T) {
 	g := NewWithT(t)
 	p := &provisioningProvider{}
@@ -309,8 +311,9 @@ func TestExchangeToken_EnforcingGateProvisioningReflectedInFirstToken(t *testing
 
 	ts, err := ex.ExchangeToken(context.Background(), oidcTokens)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(entitlementsOf(t, ts.AccessToken)).To(ContainElement(jitGrant),
-		"the OIDC callback's first token must reflect gate-time provisioning (#206)")
+	g.Expect(entitlementsOf(t, ts.AccessToken)).To(BeEmpty(), "a host token carries no grants (#313)")
+	g.Expect(liveEntitlements(t, ex, ts.AccessToken)).To(ContainElement(jitGrant),
+		"the OIDC callback's first session must reflect gate-time provisioning (#206)")
 }
 
 // secretSourcedProvisioningProvider is a provisioningProvider whose subjects

@@ -112,7 +112,7 @@ func TestMintTokensFromCode_StripsClaimsOutsideGrantedScope(t *testing.T) {
 			"entitlements claim must NOT be present when scope=openid email (#80)")
 	})
 
-	t.Run("scope=openid roles entitlements: both claims present", func(t *testing.T) {
+	t.Run("scope=openid roles entitlements: both claims acted with, neither carried", func(t *testing.T) {
 		ts, err := ex.mintTokensFromCode(context.Background(), AuthorizationCodeClaims{
 			Subject:    "alice",
 			ClientID:   "app",
@@ -122,10 +122,11 @@ func TestMintTokensFromCode_StripsClaimsOutsideGrantedScope(t *testing.T) {
 		require.NoError(t, err)
 
 		claims := decodeUnverified(t, ts.AccessToken)
+		assert.NotContains(t, claims, "roles", "a host token carries no grants (#313)")
+		assert.NotContains(t, claims, "entitlements", "a host token carries no grants (#313)")
 
-		_, hasRoles := claims["roles"]
-		_, hasEnt := claims["entitlements"]
-		assert.True(t, hasRoles, "roles must be present when requested")
-		assert.True(t, hasEnt, "entitlements must be present when requested")
+		ac := liveGrants(t, ex, ts.AccessToken)
+		assert.Contains(t, ac["roles"], "admin", "roles must be acted with when requested")
+		assert.Contains(t, ac["entitlements"], "pages:write", "entitlements must be acted with when requested")
 	})
 }

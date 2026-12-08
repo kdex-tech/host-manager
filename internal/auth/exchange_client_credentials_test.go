@@ -119,6 +119,14 @@ func audOf(t *testing.T, token string) []string {
 	}
 }
 
+// mustJSON marshals v for a JSON comparison.
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(b)
+}
+
 // claimJSON returns a claim re-marshaled to JSON so two claims (e.g. `roles`,
 // `entitlements`) can be compared for deep equality regardless of the exact
 // dynamic type ParseUnverified produced for each.
@@ -131,10 +139,10 @@ func claimJSON(t *testing.T, token, claim string) string {
 }
 
 // TestLoginClient_IncludesResolvedEntitlements pins the fix for
-// kdex-tech/host-manager#105. Pre-fix LoginClient signed an access token with
-// only {sub, azp, auth_method, grant_type, scope} — it never resolved the
-// client's roles/entitlements, so every client_credentials token reached the
-// proxy identity gate with empty entitlements and 404'd on secured paths.
+// kdex-tech/host-manager#105: a client_credentials caller acts with its
+// client's resolved roles/entitlements, or it 404s on every secured path.
+// Since #313 the host-audience token carries neither; the host resolves them
+// live for every request it presents, narrowed by the token's scope.
 func TestLoginClient_IncludesResolvedEntitlements(t *testing.T) {
 	idp := clientCredsStubIdentityProvider{
 		roles: []string{"sim-runner"},
@@ -149,14 +157,13 @@ func TestLoginClient_IncludesResolvedEntitlements(t *testing.T) {
 
 		claims := decodeUnverified(t, ts.AccessToken)
 		assert.Equal(t, "sim-launcher", claims["sub"])
+		assert.NotContains(t, claims, "entitlements", "a host token carries no grants (#313)")
+		assert.NotContains(t, claims, "roles", "a host token carries no grants (#313)")
 
-		ents, hasEnt := claims["entitlements"].([]any)
-		require.True(t, hasEnt, "entitlements claim must be present on a client_credentials token (#105)")
-		assert.Contains(t, ents, "functions:vector_stores:write")
-
-		roles, hasRoles := claims["roles"].([]any)
-		require.True(t, hasRoles, "roles claim must be present on a client_credentials token (#105)")
-		assert.Contains(t, roles, "sim-runner")
+		ac := liveGrants(t, ex, ts.AccessToken)
+		assert.Contains(t, ac["entitlements"], "functions:vector_stores:write",
+			"a client_credentials caller acts with its entitlements (#105)")
+		assert.Contains(t, ac["roles"], "sim-runner", "a client_credentials caller acts with its roles (#105)")
 	})
 
 	t.Run("scope=entitlements: entitlements present, roles absent", func(t *testing.T) {
@@ -164,23 +171,25 @@ func TestLoginClient_IncludesResolvedEntitlements(t *testing.T) {
 		ts, err := ex.LoginClient(context.Background(), "sim-launcher", "s3cret", "entitlements")
 		require.NoError(t, err)
 
-		claims := decodeUnverified(t, ts.AccessToken)
-		_, hasEnt := claims["entitlements"]
-		_, hasRoles := claims["roles"]
+		ac := liveGrants(t, ex, ts.AccessToken)
+		_, hasEnt := ac["entitlements"]
+		_, hasRoles := ac["roles"]
 		assert.True(t, hasEnt, "entitlements must be present when its scope is requested")
 		assert.False(t, hasRoles, "roles must be absent when only entitlements scope is requested")
 	})
 }
 
-// TestAllGrantTypes_CarryEntitlements is the cross-grant guard for #105: every
-// grant type the token endpoint dispatches must mint an access token carrying
-// the subject's resolved entitlements, so no path can regress to the
-// client_credentials gap. The token endpoint (oauth2.go) routes:
+// TestAllGrantTypes_ActWithResolvedEntitlements is the cross-grant guard for
+// #105: every grant type the token endpoint dispatches must mint an access
+// token its caller acts with the subject's resolved entitlements under, so no
+// path can regress to the client_credentials gap. Since #313 the token
+// carries none, and the host resolves them per request. The token endpoint
+// (oauth2.go) routes:
 //   - password           -> LoginLocal
 //   - client_credentials -> LoginClient
 //   - authorization_code -> RedeemAuthorizationCode -> mintTokensFromCode
 //   - refresh_token      -> RedeemRefreshToken -> mintTokensFromSubject
-func TestAllGrantTypes_CarryEntitlements(t *testing.T) {
+func TestAllGrantTypes_ActWithResolvedEntitlements(t *testing.T) {
 	idp := clientCredsStubIdentityProvider{
 		roles: []string{"sim-runner"},
 		ents:  []string{"functions:vector_stores:write"},
@@ -190,11 +199,9 @@ func TestAllGrantTypes_CarryEntitlements(t *testing.T) {
 	assertEntitlements := func(t *testing.T, grantType, token string) {
 		t.Helper()
 		require.NotEmpty(t, token, "%s: empty access token", grantType)
-		claims := decodeUnverified(t, token)
-		ents, ok := claims["entitlements"].([]any)
-		require.Truef(t, ok, "%s: entitlements claim must be present (#105)", grantType)
-		assert.Containsf(t, ents, "functions:vector_stores:write",
-			"%s: token must carry the subject's resolved entitlements", grantType)
+		assert.NotContainsf(t, decodeUnverified(t, token), "entitlements", "%s: a host token carries none (#313)", grantType)
+		assert.Containsf(t, liveEntitlements(t, ex, token), "functions:vector_stores:write",
+			"%s: the caller must act with the subject's resolved entitlements", grantType)
 	}
 
 	t.Run("password", func(t *testing.T) {
@@ -231,7 +238,9 @@ func TestAllGrantTypes_CarryEntitlements(t *testing.T) {
 // client_credentials resource-audience mint: a confidential client that
 // already authenticates for a host-audience token via LoginClient can obtain
 // the SAME subject/authority signed for a peer resource's audience instead,
-// with no RFC 8693 exchange round trip.
+// with no RFC 8693 exchange round trip. The resource token carries the
+// grants (the resource verifies it, not the host gate); the host token
+// carries none and acts with the same set, resolved live (#313).
 func TestLoginClientResource_MintsTargetAudienceWithSameAuthority(t *testing.T) {
 	g := NewWithT(t)
 	idp := clientCredsStubIdentityProvider{
@@ -250,8 +259,14 @@ func TestLoginClientResource_MintsTargetAudienceWithSameAuthority(t *testing.T) 
 	g.Expect(claimString(t, res.AccessToken, "sub")).To(Equal("eum-blobsqlite"))
 	g.Expect(audOf(t, res.AccessToken)).To(ConsistOf(target))
 	g.Expect(audOf(t, host.AccessToken)).ToNot(ConsistOf(target)) // host token is host-aud
-	g.Expect(claimJSON(t, res.AccessToken, "entitlements")).To(Equal(claimJSON(t, host.AccessToken, "entitlements")))
-	g.Expect(claimJSON(t, res.AccessToken, "roles")).To(Equal(claimJSON(t, host.AccessToken, "roles")))
+	live := liveGrants(t, e, host.AccessToken)
+	liveEnts, err := live.GetEntitlements()
+	g.Expect(err).ToNot(HaveOccurred())
+	liveRoleSet, err := live.GetRoles()
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(claimJSON(t, res.AccessToken, "entitlements")).To(MatchJSON(mustJSON(t, liveEnts)))
+	g.Expect(claimJSON(t, res.AccessToken, "roles")).To(MatchJSON(mustJSON(t, liveRoleSet)))
+	g.Expect(claimJSON(t, host.AccessToken, "entitlements")).To(Equal("null"), "the host token carries none (#313)")
 
 	// Bad secret still rejected on the resource path.
 	_, err = e.LoginClientResource(context.Background(), "eum-blobsqlite", "wrong", "", target)

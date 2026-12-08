@@ -47,7 +47,7 @@ func TestAuthCodeRefresh_RenarrowsAgainstCurrentMappings(t *testing.T) {
 		"email": rbcEmail, "email_verified": true,
 	}), rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
-	require.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+	require.Contains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin",
 		"precondition: with no mapping the redemption binds on email")
 	stored, ok := ex.lookupRefreshClaims(ctx, ts.RefreshToken)
 	require.True(t, ok)
@@ -59,7 +59,7 @@ func TestAuthCodeRefresh_RenarrowsAgainstCurrentMappings(t *testing.T) {
 
 	refreshed, err := ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
 	require.NoError(t, err)
-	assert.NotContains(t, accessTokenRoles(t, refreshed.AccessToken), "acme-admin",
+	assert.NotContains(t, liveRoles(t, ex, refreshed.AccessToken), "acme-admin",
 		"a refresh after the rule was added must bind on sub")
 	assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, refreshed.AccessToken))
 	assert.Contains(t, logs.String(), "the role-binding claim is a claimMappings target")
@@ -90,7 +90,7 @@ func TestOIDCLoginRefresh_NotRenarrowed(t *testing.T) {
 
 	refreshed, err := f.ex.RedeemRefreshToken(ctx, login.RefreshToken, "")
 	require.NoError(t, err)
-	assert.Contains(t, accessTokenRoles(t, refreshed.AccessToken), "acme-admin",
+	assert.Contains(t, liveRoles(t, f.ex, refreshed.AccessToken), "acme-admin",
 		"the OIDC-login refresh still binds on the id_token's email")
 	assert.NotContains(t, logs.String(), "claimMappings target")
 
@@ -135,7 +135,7 @@ func TestAuthCode_MappedBindingClaim_FallsBackToSub(t *testing.T) {
 				rbcClientID, rbcRedirectURI, "")
 			require.NoError(t, err)
 			rotateAndAssert(t, ex, ts, []string{"redemption", "refresh"}, func(t *testing.T, step string, ts TokenSet) {
-				assert.NotContains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+				assert.NotContains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin",
 					"a binding claim a ClaimMappings rule writes must not bind roles on the auth-code %s", step)
 				assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken), step)
 			})
@@ -156,7 +156,7 @@ func TestAuthCode_UnrelatedMapping_KeepsBinding(t *testing.T) {
 		"email": rbcEmail, "email_verified": true,
 	}), rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
-	assert.Contains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin")
+	assert.Contains(t, liveRoles(t, ex, ts.AccessToken), "acme-admin")
 	assert.NotContains(t, logs.String(), "claimMappings target")
 }
 
@@ -171,13 +171,13 @@ func TestAuthorizeAndRedeem_MappedEmail_DoesNotBind(t *testing.T) {
 	}})
 
 	login := f.login(t)
-	assert.Contains(t, accessTokenRoles(t, login.AccessToken), "acme-admin",
+	assert.Contains(t, liveRoles(t, f.ex, login.AccessToken), "acme-admin",
 		"the OIDC login binds on the IdP's own email")
 
 	code := f.authorize(t, login.AccessToken, "openid roles email")
 	ts, err := f.ex.RedeemAuthorizationCode(context.Background(), code, rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
-	assert.NotContains(t, accessTokenRoles(t, ts.AccessToken), "acme-admin",
+	assert.NotContains(t, liveRoles(t, f.ex, ts.AccessToken), "acme-admin",
 		"the auth-code session must not bind on a mapper-written email")
 	assert.Equal(t, rbcOpaqueSub, accessTokenSubject(t, ts.AccessToken))
 }

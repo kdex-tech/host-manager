@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -92,8 +93,9 @@ func (e *Exchanger) patSubjectKind(data *apitoken.TokenData) kdexv1alpha1.Subjec
 }
 
 // PATAuthContext builds the auth context of a validated API token: its
-// subject, the roles and entitlements its KDexRoleBindings grant it under
-// site, its static scope (scp), its issue time and its kind, plus the
+// subject, its static scope (scp), its issue time and its kind, with the
+// roles and entitlements its KDexRoleBindings grant it under site, resolved
+// through the one live grant path (resolveLiveGrants, #313), plus the
 // subject's data-driven backend claims, which never overwrite those nor set a
 // reservedMintClaim. The host PAT middleware and the proxy PAT bridge both
 // build their identity here and add only what differs: the middleware's
@@ -108,11 +110,13 @@ func (e *Exchanger) patSubjectKind(data *apitoken.TokenData) kdexv1alpha1.Subjec
 // A PAT the veto refuses (VetoCredential) is refused before anything is
 // resolved, with ErrCredentialKindRefused; the refusal is logged by the
 // veto, so a caller answers it as an invalid PAT and logs nothing more. This
-// is the veto for both PAT paths.
+// is the veto for both PAT paths. A PAT whose grants fail to resolve is not
+// refused: it acts with none, and carries no backend claims either, so no
+// later claimMappings run folds a grant back in (#313).
 //
 // The resolution's role-binding line, and a refusal's line, are written
 // under site.
-func (e *Exchanger) PATAuthContext(data *apitoken.TokenData, site string) (AuthContext, error) {
+func (e *Exchanger) PATAuthContext(ctx context.Context, data *apitoken.TokenData, site string) (AuthContext, error) {
 	kind := e.patSubjectKind(data)
 	if err := e.VetoCredential(data.Subject, kind, data.IssuedAt, site); err != nil {
 		return nil, err
@@ -122,16 +126,10 @@ func (e *Exchanger) PATAuthContext(data *apitoken.TokenData, site string) (AuthC
 	if err != nil {
 		return nil, err
 	}
-	roles, ents, err := e.ResolveInternalRolesAndEntitlements(bs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve the roles of an api token's subject: %w", err)
-	}
 	ac := AuthContext{
-		"sub":          data.Subject,
-		"roles":        roles,
-		"entitlements": ents,
+		"sub": data.Subject,
 		// The token's static scope rides along under its own key; the
-		// structured entitlements above are the authoritative authz model.
+		// structured entitlements are the authoritative authz model.
 		"scp":            data.Scope,
 		ClaimIssuedAt:    float64(data.IssuedAt),
 		ClaimSubjectKind: string(kind),
@@ -147,9 +145,11 @@ func (e *Exchanger) PATAuthContext(data *apitoken.TokenData, site string) (AuthC
 	case data.JTI != "":
 		setClientID(jwt.MapClaims(ac), "pat:"+data.JTI)
 	}
-	// Resolved fresh, so a backend grant made since the PAT was minted
-	// applies (#138).
-	mergeBackendClaims(jwt.MapClaims(ac), e.ResolveSubjectClaims(data.Subject))
+	if e.resolveLiveGrants(ctx, ac, bs, allGrants, e.config.Signer.Project) {
+		// Resolved fresh, so a backend grant made since the PAT was minted
+		// applies (#138).
+		mergeBackendClaims(jwt.MapClaims(ac), e.ResolveSubjectClaims(data.Subject))
+	}
 	return ac, nil
 }
 

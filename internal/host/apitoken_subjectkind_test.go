@@ -272,7 +272,7 @@ func TestMint_ProvisionedUserRecordsUser(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, kdexv1alpha1.SubjectKindUser, data.SubjectKind)
 
-	ac, err := hh.authExchanger.PATAuthContext(data, auth.SiteHostPAT)
+	ac, err := hh.authExchanger.PATAuthContext(context.Background(), data, auth.SiteHostPAT)
 	require.NoError(t, err)
 	assert.Equal(t, []string{kindsUserRole}, stringSliceFromClaim(ac["roles"]))
 }
@@ -318,7 +318,7 @@ func TestWhoami_UsesContextKind(t *testing.T) {
 	idp := kindsRoleProvider(t)
 	ex, err := auth.NewExchanger(t.Context(), kindsClientConfig(), nil, idp, nil)
 	require.NoError(t, err)
-	patAC, err := ex.PATAuthContext(
+	patAC, err := ex.PATAuthContext(context.Background(),
 		&apitoken.TokenData{Subject: kindsHostClientID, SubjectKind: kdexv1alpha1.SubjectKindClient}, auth.SiteProxyPAT)
 	require.NoError(t, err)
 

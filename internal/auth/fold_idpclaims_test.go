@@ -67,8 +67,10 @@ func TestAuthorize_NarrowsIDPClaimsAtIssue(t *testing.T) {
 		TargetPropPath:   "nickname",
 	}})
 	login := f.login(t)
-	session := unverifiedClaims(t, login.AccessToken)
-	require.Contains(t, session, "roles", "precondition: the session token carries host grants")
+	// The session as /-/authorize sees it: the token's claims plus the grants
+	// the host resolves live (#313).
+	session := liveGrants(t, f.ex, login.AccessToken)
+	require.Contains(t, session, "roles", "precondition: the session carries host grants")
 	require.Contains(t, session, "nickname", "precondition: the session token carries mapper output")
 
 	code := f.authorize(t, login.AccessToken, "openid roles email profile")

@@ -122,11 +122,11 @@ const (
 	sessionGrantTTL = 60 * time.Second
 	grantGenTTL     = 24 * time.Hour
 	grantGenKey     = "current"
-	// grantResolveTimeout bounds every shared-cache (Valkey) call refreshSessionGrants
-	// makes, so a slow shared cache cannot hang the whole cookie-authenticated
-	// surface. A timeout surfaces as a Get/Set error the existing fail-open paths
-	// already absorb (a gen/Get error → resolve; a resolve under the timed-out ctx
-	// → fail open to the frozen token). See kdex-tech/host-manager#203 (PERF-F2).
+	// grantResolveTimeout bounds every shared-cache (Valkey) call the live grant
+	// resolve (resolveLiveGrants) makes, so a slow shared cache cannot hang the
+	// whole authenticated surface. A timed-out Get falls through to a fresh
+	// resolve, and a timed-out Set only skips caching. See
+	// kdex-tech/host-manager#203 (PERF-F2) and #313.
 	grantResolveTimeout = 50 * time.Millisecond
 )
 
@@ -500,9 +500,9 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken, targetAudience string) (T
 	//   - A bounded-use capability (kdx_cap, minted by mint_token / the REST
 	//     /-/capabilities/mint surface) is attenuated + single-use by design;
 	//     exchanging it would strip both bounds.
-	//   - A host-audience token (a browser session, or a token deliberately
-	//     minted WITHOUT the entitlements scope) is not a FAT; its `aud` is the
-	//     host, not a function. The docstring above has always assumed a FAT's
+	//   - A host-audience token (a browser session or an OAuth client's) is
+	//     not a FAT; its `aud` is the host, not a function, and it carries no
+	//     grants (#313). The docstring above has always assumed a FAT's
 	//     `aud` is a function -- this enforces it.
 	// See kdex-tech/host-manager#206 quad (DI-1 / SEC-1).
 	if marker, _ := claims[CapUsesClaim].(bool); marker {
@@ -840,9 +840,9 @@ func (e *Exchanger) ExchangeToken(ctx context.Context, oidcTokens OIDCExchange) 
 	mergeGrants(signingContext, roles, entitlements)
 
 	// 3. Mint the session access token the same way LoginLocal does -- scope
-	// filter with the browser-session default, then SignScoped. This path used
+	// filter with the browser-session default, then SignIdentity. This path used
 	// a bare Sign, which left the token with no `scope` claim at all while a
-	// rotation of the SAME session (mintTokensFromSubject -> SignScoped) minted
+	// rotation of the SAME session (mintTokensFromSubject -> SignIdentity) minted
 	// one, so a session's claim set changed at its first rotation. (Filing the
 	// `scope` claim into a scheme bucket by auth_method is off, see
 	// AuthorizationChecker.scopeBuckets, so the scope does not authorize
@@ -882,7 +882,7 @@ func (e *Exchanger) ExchangeToken(ctx context.Context, oidcTokens OIDCExchange) 
 		"email_present", emailAfterEnrich != "",
 		"email_verified_truthy", emailVerifiedTruthy(signingContext))
 
-	accessToken, err := e.config.Signer.SignScoped(signingContext, grantedScopes)
+	accessToken, err := e.config.Signer.SignIdentity(signingContext, grantedScopes)
 	if err != nil {
 		return TokenSet{}, err
 	}
@@ -1172,13 +1172,13 @@ func (e *Exchanger) buildClientSigningContext(ctx context.Context, clientID, cli
 	// Resolve the client's roles/entitlements via the same resolver every other
 	// grant type already uses (password -> FindInternal; OIDC login,
 	// authorization_code, refresh_token and token exchange ->
-	// ResolveInternalRolesAndEntitlements), so a client_credentials token
-	// carries an authorization context the proxy identity gate can evaluate.
-	// Without this the token verifies cleanly but 404s on every secured
-	// function path. The client resolves as a Client, so a binding narrowed to
-	// [User] grants it nothing (#255). Gated on requested scope; when no scope
-	// is requested, default to including both (mirrors LoginLocal's
-	// default-scope set). See kdex-tech/host-manager#105.
+	// ResolveInternalRolesAndEntitlements), so a resource-audience token
+	// carries an authorization context the function can evaluate (#105). The
+	// host-audience token carries none: the host resolves its client live, as
+	// this does (#313). The client resolves as a Client, so a binding narrowed
+	// to [User] grants it nothing (#255). Gated on requested scope; when no
+	// scope is requested, default to including both (mirrors LoginLocal's
+	// default-scope set).
 	wantRoles := len(grantedScopes) == 0 || slices.Contains(grantedScopes, "roles")
 	wantEntitlements := len(grantedScopes) == 0 || slices.Contains(grantedScopes, "entitlements")
 	if wantRoles || wantEntitlements {
@@ -1221,7 +1221,7 @@ func (e *Exchanger) LoginClient(ctx context.Context, clientID, clientSecret, sco
 		return clientTokenSetForContextFailure(clientID, err)
 	}
 
-	accessToken, err := e.config.Signer.Sign(signingContext)
+	accessToken, err := e.config.Signer.SignIdentityUnscoped(signingContext)
 	if err != nil {
 		return TokenSet{Subject: clientID}, fmt.Errorf("%w: failed to sign access token: %v", ErrServerError, err)
 	}
@@ -1382,7 +1382,7 @@ func (e *Exchanger) LoginLocal(ctx context.Context, username, password, scope, c
 
 	// Determine granted scopes; claim confinement of the scope-controlled
 	// families (email/profile/entitlements/roles) happens post-mapper in
-	// SignScoped, so it holds regardless of what ClaimMappings injected — this
+	// SignIdentity, so it holds regardless of what ClaimMappings injected — this
 	// also closes the latent leak the old pre-mapper strip had. Default to the
 	// full identity set when the client requested no scope (local-login default).
 	grantedScopes := applyScopeFilter(signingContext, scope, defaultSessionScopes)
@@ -1435,7 +1435,7 @@ func (e *Exchanger) LoginLocal(ctx context.Context, username, password, scope, c
 		e.enrichAfterGate(signingContext, sub)
 	}
 
-	accessToken, err := e.config.Signer.SignScoped(signingContext, grantedScopes)
+	accessToken, err := e.config.Signer.SignIdentity(signingContext, grantedScopes)
 	if err != nil {
 		return failed("%w: failed to sign access token: %v", ErrServerError, err)
 	}
@@ -1446,7 +1446,7 @@ func (e *Exchanger) LoginLocal(ctx context.Context, username, password, scope, c
 		maps.Copy(idTokenContext, signingContext)
 		idTokenContext["aud"] = clientID
 		delete(idTokenContext, "scope")
-		idToken, err = e.config.Signer.SignScoped(idTokenContext, grantedScopes)
+		idToken, err = e.config.Signer.SignIdentity(idTokenContext, grantedScopes)
 		if err != nil {
 			return failed("%w: failed to sign id token: %v", ErrServerError, err)
 		}
@@ -2206,7 +2206,7 @@ func (e *Exchanger) enrichAfterGate(signingContext jwt.MapClaims, subject string
 // CLIENT-requested scopes (or defaultScopes when none was requested) and records
 // it authoritatively in signingContext["scope"]; it does NOT strip claims.
 // Confinement of the scope-controlled claim families (email/profile/entitlements/
-// roles) happens post-mapper in Signer.SignScoped, so it holds regardless of what
+// roles) happens post-mapper in Signer.SignIdentity, so it holds regardless of what
 // ClaimMappings injected. `scope` is a reserved, mint-controlled claim: this
 // OVERWRITES (or clears) any value a backend or identity store placed on the
 // context, so a user-store-supplied scope can never widen the granted set or the
@@ -2309,7 +2309,7 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 	grantedScopes := applyScopeFilter(signingContext, claims.Scope, nil)
 	grantedScopeStr := strings.Join(grantedScopes, " ")
 
-	accessToken, err := e.config.Signer.SignScoped(signingContext, grantedScopes)
+	accessToken, err := e.config.Signer.SignIdentity(signingContext, grantedScopes)
 	if err != nil {
 		return failed("%w: failed to sign access token: %v", ErrServerError, err)
 	}
@@ -2320,7 +2320,7 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 		maps.Copy(idTokenContext, signingContext)
 		idTokenContext["aud"] = claims.ClientID
 		delete(idTokenContext, "scope")
-		idToken, err = e.config.Signer.SignScoped(idTokenContext, grantedScopes)
+		idToken, err = e.config.Signer.SignIdentity(idTokenContext, grantedScopes)
 		if err != nil {
 			return failed("%w: failed to sign id token: %v", ErrServerError, err)
 		}
@@ -2431,7 +2431,7 @@ func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authM
 	grantedScopes := applyScopeFilter(signingContext, scope, nil)
 	grantedScope := strings.Join(grantedScopes, " ")
 
-	accessToken, err := e.config.Signer.SignScoped(signingContext, grantedScopes)
+	accessToken, err := e.config.Signer.SignIdentity(signingContext, grantedScopes)
 	if err != nil {
 		return failed("%w: failed to sign access token: %v", ErrServerError, err)
 	}
@@ -2442,7 +2442,7 @@ func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authM
 		maps.Copy(idCtx, signingContext)
 		idCtx["aud"] = clientID
 		delete(idCtx, "scope")
-		idToken, err = e.config.Signer.SignScoped(idCtx, grantedScopes)
+		idToken, err = e.config.Signer.SignIdentity(idCtx, grantedScopes)
 		if err != nil {
 			return failed("%w: failed to sign id token: %v", ErrServerError, err)
 		}

@@ -176,12 +176,14 @@ func gateGrantingProvider() *mockScopeProvider {
 	}
 }
 
-// gateDecision verifies a host-signed token as the middleware does and runs
-// it through the gate. base is the decision for the same claims without
-// auth_method.
-func gateDecision(t *testing.T, cfg *Config, token, resource, name string, reqs []kdexv1alpha1.SecurityRequirement) (now, base bool) {
+// gateDecision verifies a host-signed token as the middleware does, resolves
+// its grants live as the middleware does (#313), and runs it through the
+// gate. base is the decision for the same claims without auth_method.
+func gateDecision(t *testing.T, ex *Exchanger, token, resource, name string, reqs []kdexv1alpha1.SecurityRequirement) (now, base bool) {
 	t.Helper()
+	cfg := &ex.config
 	sctx, ac := verifiedCookieSession(t, cfg, token)
+	cfg.refreshSessionGrants(sctx, ac, ex)
 	checker := NewAuthorizationChecker(nil, logr.Discard())
 	decide := func(ac AuthContext) bool {
 		parsed := checker.GetParsedEntitlements(SetAuthContext(sctx, ac))
@@ -206,10 +208,10 @@ func TestGate_ClientCredentialsScopeDoesNotSatisfyAnOAuth2Requirement(t *testing
 	require.NoError(t, err)
 	require.Contains(t, claimsOf(t, ts.AccessToken)["scope"], "vector_stores:vs_victim:write", "precondition: the scope was granted")
 
-	now, _ := gateDecision(t, &f.ex.config, ts.AccessToken, "functions", gateFunction, nil)
+	now, _ := gateDecision(t, f.ex, ts.AccessToken, "functions", gateFunction, nil)
 	require.True(t, now, "precondition: the identity check passes")
 
-	now, base := gateDecision(t, &f.ex.config, ts.AccessToken, "functions", gateFunction,
+	now, base := gateDecision(t, f.ex, ts.AccessToken, "functions", gateFunction,
 		[]kdexv1alpha1.SecurityRequirement{{"oauth2": []string{"vector_stores:vs_victim:write"}}})
 	assert.False(t, now)
 	assert.Equal(t, base, now, "same decision as before auth_method was signed")
@@ -243,10 +245,10 @@ func TestGate_OAuthClientTokensDecideAsBefore(t *testing.T) {
 		} {
 			t.Run(name+"/"+reqName, func(t *testing.T) {
 				require.Equal(t, string(AuthMethodOAuth2), claimsOf(t, token)["auth_method"], "precondition")
-				now, base := gateDecision(t, &f.ex.config, token, "functions", gateFunction, nil)
+				now, base := gateDecision(t, f.ex, token, "functions", gateFunction, nil)
 				require.True(t, now && base, "precondition: the identity check passes")
 
-				now, base = gateDecision(t, &f.ex.config, token, "functions", gateFunction, reqs)
+				now, base = gateDecision(t, f.ex, token, "functions", gateFunction, reqs)
 				assert.False(t, now)
 				assert.Equal(t, base, now, "same decision as before auth_method was signed")
 			})
@@ -274,10 +276,10 @@ func TestGate_OIDCSessionsDecideAsBefore(t *testing.T) {
 		} {
 			t.Run(name+"/"+reqName, func(t *testing.T) {
 				require.Equal(t, string(AuthMethodOIDC), claimsOf(t, token)["auth_method"], "precondition")
-				now, base := gateDecision(t, &o.ex.config, token, "pages", gatePage, nil)
+				now, base := gateDecision(t, o.ex, token, "pages", gatePage, nil)
 				require.True(t, now && base, "precondition: the identity check passes")
 
-				now, base = gateDecision(t, &o.ex.config, token, "pages", gatePage, reqs)
+				now, base = gateDecision(t, o.ex, token, "pages", gatePage, reqs)
 				assert.False(t, now)
 				assert.Equal(t, base, now, "same decision as before auth_method was signed")
 			})

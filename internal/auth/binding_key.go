@@ -88,9 +88,10 @@ var allSites = []siteSpec{
 	{name: SiteOIDCLogin, resolvesRoles: true, bindingKey: bindingKeyRecords},
 	{name: SiteAuthCode, resolvesRoles: true, bindingKey: bindingKeyRecords},
 	{name: SiteRefresh, resolvesRoles: true, bindingKey: bindingKeyRecords},
-	// Not a recording site: it re-resolves from a session token the host's
-	// ClaimMappings shaped.
-	{name: SiteSessionGrantRefresh, resolvesRoles: true, perRequest: true},
+	// Not a recording site: it re-resolves from a host token the host's
+	// ClaimMappings shaped. It reads the record for a token that does not
+	// carry the binding claim (#313).
+	{name: SiteSessionGrantRefresh, resolvesRoles: true, perRequest: true, bindingKey: bindingKeyReads},
 	{name: SiteClientCredentials, resolvesRoles: true},
 	{name: SiteTokenExchange, resolvesRoles: true, bindingKey: bindingKeyReads},
 	{name: SiteHostPAT, resolvesRoles: true, perRequest: true, bindingKey: bindingKeyReads},
