@@ -196,9 +196,10 @@ func TestBindingKeyRecord_ALoginOnSubClearsTheRecord(t *testing.T) {
 	assert.NotContains(t, patRoles(t, f.ex, f.userPAT(t, rbcOpaqueSub), SiteHostPAT), "acme-admin")
 }
 
-// A host whose ClaimMappings writes the binding claim records nothing (#311):
-// the key such a claim yields is not one a PAT may inherit.
-func TestBindingKeyRecord_MappedBindingClaimRecordsNothing(t *testing.T) {
+// A host whose ClaimMappings writes the binding claim records the OIDC
+// login's raw key (the session reads it back live, #313 R2), but a PAT does
+// not read it (#311): the PAT binds on its sub.
+func TestBindingKeyRecord_MappedBindingClaimPATsBindOnSub(t *testing.T) {
 	cm, err := cache.NewCacheManager("", "binding-key-record-mapped", nil)
 	require.NoError(t, err)
 	f := newRecordFixture(t, cm, []dmapper.MappingRule{{
@@ -206,6 +207,9 @@ func TestBindingKeyRecord_MappedBindingClaimRecordsNothing(t *testing.T) {
 		TargetPropPath:   "email",
 	}})
 	f.login(t, true)
+	got, _, _, err := f.ex.bindingKeyCache.Get(context.Background(), rbcOpaqueSub)
+	require.NoError(t, err)
+	assert.Equal(t, rbcEmail, got, "the OIDC login records the raw id_token's key")
 
 	for _, site := range patSites {
 		assert.NotContains(t, patRoles(t, f.ex, f.userPAT(t, rbcOpaqueSub), site), "acme-admin", site)
@@ -271,23 +275,27 @@ func TestBindingKeyRecord_AuthCodeAndRefreshRecord(t *testing.T) {
 }
 
 // An auth-code session whose binding claim a ClaimMappings rule writes binds
-// on `sub` (#311), so it records nothing but a tombstone; and a record such
-// a host still holds is not read.
+// on `sub` (#311), and records nothing, not even a tombstone: the key its
+// login recorded from the raw id_token stands for the OIDC session (#313
+// R2). A PAT on such a host does not read the record.
 func TestBindingKeyRecord_AuthCodeMappedClaimRecordsNothing(t *testing.T) {
 	ctx := context.Background()
 	ex := newAuthCodeRBCExchanger(t, "binding-key-record-authcode-mapped", time.Hour, mappingWrites("email"))
 	pat := &apitoken.TokenData{Subject: rbcOpaqueSub, SubjectKind: v1alpha1.SubjectKindUser}
 
-	_, err := ex.RedeemAuthorizationCode(ctx, rbcAuthCode(t, ex, jwt.MapClaims{
+	// What the user's OIDC login recorded.
+	require.NoError(t, ex.bindingKeyCache.Set(ctx, rbcOpaqueSub, rbcEmail))
+	ts, err := ex.RedeemAuthorizationCode(ctx, rbcAuthCode(t, ex, jwt.MapClaims{
 		"email": rbcEmail, "email_verified": true,
 	}), rbcClientID, rbcRedirectURI, "")
 	require.NoError(t, err)
+	_, err = ex.RedeemRefreshToken(ctx, ts.RefreshToken, rbcClientID)
+	require.NoError(t, err)
 	got, _, _, err := ex.bindingKeyCache.Get(ctx, rbcOpaqueSub)
 	require.NoError(t, err)
-	assert.Empty(t, got, "nothing but a tombstone is recorded")
+	assert.Equal(t, rbcEmail, got, "neither the redemption nor its refresh overwrites the login's key")
 
-	require.NoError(t, ex.bindingKeyCache.Set(ctx, rbcOpaqueSub, rbcEmail))
-	assert.NotContains(t, patRoles(t, ex, pat, SiteProxyPAT), "acme-admin", "a planted record is not read")
+	assert.NotContains(t, patRoles(t, ex, pat, SiteProxyPAT), "acme-admin", "a PAT does not read the record")
 }
 
 // A host binding on `sub` has no record at all.

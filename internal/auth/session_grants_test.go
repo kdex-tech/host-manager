@@ -196,12 +196,14 @@ func TestRefreshSessionGrantsResolvesRoleBindingClaim(t *testing.T) {
 	require.NoError(t, err)
 
 	// A frozen OIDC session token's claims: identity is the opaque sub, but it
-	// carries the verified email exactly as SignScoped/Project minted it at login.
+	// carries the verified email exactly as SignIdentity/Project minted it at login,
+	// with the mint-decided auth_method and idp an OIDC login sets (#313 R2).
 	ac := AuthContext{
 		"sub":            opaqueSub,
 		"email":          email,
 		"email_verified": true,
 		"idp":            "oidc",
+		"auth_method":    string(AuthMethodOIDC),
 		"scope":          "openid email roles entitlements",
 		"roles":          []any{},
 		"entitlements":   []any{},

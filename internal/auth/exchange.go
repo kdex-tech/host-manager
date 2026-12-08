@@ -38,6 +38,10 @@ const (
 	AuthMethodOAuth2 AuthMethod = "oauth2"
 )
 
+// IDPOIDC is the `idp` claim an OIDC login and its refreshes derive: the
+// session's identity claims are what the upstream IdP asserted.
+const IDPOIDC = "oidc"
+
 type CompiledMappingRule struct {
 	dmapper.MappingRule
 	Program cel.Program
@@ -778,7 +782,7 @@ func (e *Exchanger) ExchangeToken(ctx context.Context, oidcTokens OIDCExchange) 
 		return TokenSet{}, fmt.Errorf("failed to parse claims: %w", err)
 	}
 
-	signingContext["idp"] = "oidc"
+	signingContext["idp"] = IDPOIDC
 	// Set, not inherited from the IdP's claims: it marks this token as a
 	// browser session, which the DCR consent gate admits (isBrowserSession).
 	// The refresh record below carries the same method, so rotation keeps it.
@@ -1922,8 +1926,9 @@ func (e *Exchanger) RedeemRefreshToken(ctx context.Context, tokenID, clientID st
 	}
 
 	// Minted and rotated: record the key the refresh resolved (#312). A
-	// refresh that fails above leaves the record as it was.
-	e.recordBindingKey(ctx, claims.Subject, bs)
+	// refresh that fails above leaves the record as it was. An auth-code
+	// lineage's claims were narrowed (lineageIDPClaims), as at redemption.
+	e.recordRefreshBindingKey(ctx, claims, bs)
 
 	// Publish the winner's result so any concurrent loser presenting the
 	// SAME (now-consumed) tokenID within the grace window replays it
@@ -2353,8 +2358,10 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 		}
 	}
 
-	// Minted: record the key the redemption resolved (#312).
-	e.recordBindingKey(ctx, claims.Subject, bs)
+	// Minted: record the key the redemption resolved (#312). Its claims
+	// were narrowed (authCodeIdentityClaims), so on a host whose
+	// claimMappings write the binding claim it records nothing (#313).
+	e.recordNarrowedBindingKey(ctx, claims.Subject, bs)
 	return ts, nil
 }
 
@@ -2425,7 +2432,7 @@ func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authM
 	if authMethod == AuthMethodOIDC {
 		// Derived, never carried: `idp` is in reservedMintClaims precisely so
 		// a stored value cannot rebind the identity provider.
-		signingContext["idp"] = "oidc"
+		signingContext["idp"] = IDPOIDC
 	}
 
 	mergeBackendClaims(signingContext, backend)

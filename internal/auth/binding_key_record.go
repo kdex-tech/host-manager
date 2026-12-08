@@ -33,11 +33,14 @@ import (
 //     the sub (an unverified email, say, or a password login, which has
 //     no IdP claims) un-grants what an earlier one recorded. Reads treat
 //     the tombstone as the sub. A collision fails as an under-grant.
-//   - Nothing is read, and only tombstones are written, when a
-//     ClaimMappings rule writes a claim the key depends on
-//     (mappedBindingClaims): such a key may be the host's own output, which
-//     #311 keeps from binding anywhere but the session that read the raw
-//     id_token. Nothing at all is stored when the host binds on `sub`.
+//   - When a ClaimMappings rule writes a claim the key depends on
+//     (mappedBindingClaims), such a claim may be the host's own output,
+//     which #311 keeps from binding anywhere but the session that read the
+//     raw id_token. The OIDC login and its refreshes still record the raw
+//     key; an authorization-code redemption and its lineage, whose claims
+//     were narrowed past that claim, record nothing; and only an OIDC
+//     session reads the record (bindingKeyReadable, #313). Nothing at all
+//     is stored when the host binds on `sub`.
 //   - A record lives for max(maxSessionAge, the host's API-token maxTTL)
 //     from its last write (bindingKeyRecordTTL), so a PAT minted at a login
 //     binds on its key for as long as it can live. Every login and refresh
@@ -111,13 +114,51 @@ func bindingKeyRecordTTL(maxSessionAge, maxAPITokenTTL time.Duration) time.Durat
 	return max(maxSessionAge, maxAPITokenTTL)
 }
 
-// bindingKeyRecordable reports whether keys are recorded and read at all.
+// bindingKeyRecordable reports whether keys are recorded at all: whenever
+// the host binds on a claim. On a host whose claimMappings write a claim
+// the key depends on, the sites that resolve from the raw IdP claims (the
+// OIDC login and its refreshes) still record, and only an OIDC session reads
+// the record back (bindingKeyReadable); a site whose claims were narrowed
+// past that claim records nothing (recordNarrowedBindingKey).
 func (e *Exchanger) bindingKeyRecordable() bool {
-	return e != nil && e.bindingKeyCache != nil && len(e.mappedBindingClaims()) == 0
+	return e != nil && e.bindingKeyCache != nil
+}
+
+// bindingKeyReadable reports whether a reading site may read the record:
+// always, unless a claimMappings rule writes a claim the key depends on.
+// Then only an OIDC session reads it, the raw id_token's key its login
+// recorded (#313 R2); every other credential binds on its sub, as #311
+// rules for an authorization-code session and its PATs.
+func (e *Exchanger) bindingKeyReadable(oidcSession bool) bool {
+	return e.bindingKeyRecordable() && (oidcSession || len(e.mappedBindingClaims()) == 0)
+}
+
+// recordNarrowedBindingKey is recordBindingKey for a site whose claims were
+// narrowed to the identity claims a claimMappings rule does not write (an
+// authorization-code redemption, a refresh of its lineage;
+// authCodeIdentityClaims). Where a rule writes a claim the key depends on,
+// the site resolved the sub because that claim was withheld, not because it
+// is the user's key, so it records nothing and the OIDC login's raw key
+// stands.
+func (e *Exchanger) recordNarrowedBindingKey(ctx context.Context, sub string, bs BindingSubject) {
+	if len(e.mappedBindingClaims()) > 0 {
+		return
+	}
+	e.recordBindingKey(ctx, sub, bs)
+}
+
+// recordRefreshBindingKey records the key a refresh resolved: narrowed for
+// an authorization-code lineage (lineageIDPClaims), as at its redemption.
+func (e *Exchanger) recordRefreshBindingKey(ctx context.Context, claims RefreshTokenClaims, bs BindingSubject) {
+	if claims.AuthCodeLineage {
+		e.recordNarrowedBindingKey(ctx, claims.Subject, bs)
+		return
+	}
+	e.recordBindingKey(ctx, claims.Subject, bs)
 }
 
 // recordBindingKey records bs.Key for sub at a recording site, or a
-// tombstone when the key is the sub or keys are not recorded. Its callers
+// tombstone when the key is the sub. Its callers
 // call it once the login is accepted and its mint has succeeded. Each write
 // attempt is bounded by bindingKeyWriteTimeout, under ctx's values but not
 // its cancellation, so a client that disconnects once its login is minted
@@ -131,7 +172,7 @@ func (e *Exchanger) recordBindingKey(ctx context.Context, sub string, bs Binding
 		return
 	}
 	value, key := bs.Key, bs.Key
-	if bs.Key == sub || !e.bindingKeyRecordable() {
+	if bs.Key == sub {
 		value, key = "", sub
 	}
 	ctx = context.WithoutCancel(ctx)
@@ -154,13 +195,14 @@ func (e *Exchanger) writeBindingKey(ctx context.Context, sub, value string) erro
 }
 
 // recordedBindingKey is the binding key recorded for sub, else sub: when
-// nothing is recorded, when a tombstone is, when recording is off, or when
-// the read fails. A read is served from this replica's memo when it can be,
+// nothing is recorded, when a tombstone is, when the record may not be read
+// (bindingKeyReadable), or when the read fails. A read is served from this
+// replica's memo when it can be,
 // and fills it unless a write for sub landed here meanwhile (fill); a
 // failed one is logged at V(0) under site, naming neither the key nor the
 // sub, and backs reads off to the sub for bindingKeyMemoTTL.
-func (e *Exchanger) recordedBindingKey(sub, site string) string {
-	if !e.bindingKeyRecordable() || sub == "" {
+func (e *Exchanger) recordedBindingKey(sub, site string, oidcSession bool) string {
+	if !e.bindingKeyReadable(oidcSession) || sub == "" {
 		return sub
 	}
 	key, hit, backedOff := e.bindingKeyMemo.get(sub)
@@ -195,11 +237,19 @@ func (e *Exchanger) recordedBindingKey(sub, site string) string {
 // (refuseClientNamedIdentity). It changes the key only: the caller has
 // already vetoed the credential.
 func (e *Exchanger) RecordedBindingSubject(sub string, kind kdexv1alpha1.SubjectKind, site string) (BindingSubject, error) {
+	return e.recordedBindingSubject(sub, kind, site, false)
+}
+
+// recordedBindingSubject is RecordedBindingSubject for a credential that
+// may be an OIDC session (the live resolve of a host JWT), which reads the
+// record even where a claimMappings rule writes a claim the key depends on
+// (bindingKeyReadable).
+func (e *Exchanger) recordedBindingSubject(sub string, kind kdexv1alpha1.SubjectKind, site string, oidcSession bool) (BindingSubject, error) {
 	bs := BindingSubject{Key: sub, Kind: kind, Site: site}
 	if kind != kdexv1alpha1.SubjectKindUser || bindingKeySites[site] != bindingKeyReads {
 		return bs, nil
 	}
-	bs.Key = e.recordedBindingKey(sub, site)
+	bs.Key = e.recordedBindingKey(sub, site, oidcSession)
 	if bs.Key == sub {
 		return bs, nil
 	}

@@ -141,24 +141,41 @@ func (e *Exchanger) jwtBindingSubject(ac AuthContext, subject string) (BindingSu
 		return BindingSubject{}, fmt.Errorf("%w: %q", errNoGrantsForKind, kind)
 	}
 	claims := jwt.MapClaims(ac)
-	clientID, _ := ac[ClaimClientID].(string)
-	if e.carriesBindingClaim(claims) && (clientID == "" || len(e.mappedBindingClaims()) == 0) {
+	oidcSession := isOIDCSession(ac)
+	if e.bindsOnSub() || (oidcSession && e.carriesBindingClaim(claims) && len(e.mappedBindingClaims()) == 0) {
 		return e.userBindingSubject(claims, subject, SiteSessionGrantRefresh)
 	}
 	if err := e.refuseClientNamedIdentity(subject); err != nil {
 		return BindingSubject{}, err
 	}
-	return e.RecordedBindingSubject(subject, kdexv1alpha1.SubjectKindUser, SiteSessionGrantRefresh)
+	// On a host whose claimMappings write a claim the key depends on, only
+	// an OIDC session reads its login's record: the raw id_token's key. An
+	// authorization-code session there binds on its sub (#311).
+	return e.recordedBindingSubject(subject, kdexv1alpha1.SubjectKindUser, SiteSessionGrantRefresh, oidcSession)
+}
+
+// isOIDCSession reports whether ac is a session an OIDC login minted, or a
+// refresh of one: its claims, the binding claim among them, are what the IdP
+// asserted. auth_method and idp are mint-decided and reserved, so neither a
+// token's issuer-side claims nor a claimMappings rule can forge them. Any
+// other token (a local or LDAP login, whose subject Secret may supply an
+// email; an OAuth client's token) binds on what its login recorded (#313).
+func isOIDCSession(ac AuthContext) bool {
+	method, _ := ac["auth_method"].(string)
+	idp, _ := ac["idp"].(string)
+	return method == string(AuthMethodOIDC) && idp == IDPOIDC
+}
+
+// bindsOnSub reports whether the host binds roles on `sub`, so a token's
+// claims alone decide the key.
+func (e *Exchanger) bindsOnSub() bool {
+	return len(bindingKeyInputs(e.config.OIDC.RoleBindingClaim, e.config.OIDC.RequireEmailVerified)) == 0
 }
 
 // carriesBindingClaim reports whether claims hold the configured binding
-// claim, or the host binds on `sub`, so the claims alone decide the key.
+// claim.
 func (e *Exchanger) carriesBindingClaim(claims jwt.MapClaims) bool {
-	claim := e.config.OIDC.RoleBindingClaim
-	if len(bindingKeyInputs(claim, e.config.OIDC.RequireEmailVerified)) == 0 {
-		return true
-	}
-	_, ok := claims[claim]
+	_, ok := claims[e.config.OIDC.RoleBindingClaim]
 	return ok
 }
 
