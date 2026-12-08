@@ -95,3 +95,21 @@ func TestDiscoveryOmitsRegistrationWhenDisabled(t *testing.T) {
 		t.Fatal("registration_endpoint must be omitted when DCR disabled")
 	}
 }
+
+// TestDiscovery_GrantClaimsAreScopesNotClaims pins #313: the host's tokens
+// and id_tokens no longer carry `roles` or `entitlements`, so
+// claims_supported does not advertise them, while scopes_supported keeps
+// both: the scopes still decide which grants a token acts with.
+func TestDiscovery_GrantClaimsAreScopesNotClaims(t *testing.T) {
+	rec := httptest.NewRecorder()
+	DiscoveryHandler("https://host.example", "")(rec,
+		httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+	var config OpenIDConfiguration
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &config))
+
+	for _, grant := range []string{"roles", "entitlements"} {
+		assert.Contains(t, config.ScopesSupported, grant)
+		assert.NotContains(t, config.ClaimsSupported, grant)
+	}
+	assert.Contains(t, config.ClaimsSupported, "sub", "control: identity claims stay advertised")
+}

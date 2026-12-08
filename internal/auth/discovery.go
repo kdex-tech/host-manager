@@ -39,11 +39,13 @@ var SupportedScopes = []string{"openid", "email", "profile", "entitlements", "ro
 func DiscoveryHandler(issuer string, registrationEndpoint string) http.HandlerFunc {
 	config := OpenIDConfiguration{
 		AuthorizationEndpoint: issuer + OAuthAuthorizePath,
+		// No roles or entitlements: they stay scopes (SupportedScopes), but
+		// the host's tokens and id_tokens no longer carry them as claims;
+		// /-/state, /-/check and whoami report them (#313).
 		ClaimsSupported: []string{
 			"aud",
 			"birthdate",
 			"email",
-			"entitlements",
 			"exp",
 			"family_name",
 			"gender",
@@ -58,7 +60,6 @@ func DiscoveryHandler(issuer string, registrationEndpoint string) http.HandlerFu
 			"picture",
 			"preferred_username",
 			"profile",
-			"roles",
 			"sub",
 			"updated_at",
 			"website",
