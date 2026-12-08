@@ -106,25 +106,12 @@ func (hh *HostHandler) LoginPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// SUCCESS: Set cookie and redirect
-	http.SetCookie(w, &http.Cookie{
-		Name:     hh.authConfig.CookieName,
-		Value:    ts.AccessToken,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   hh.isSecure(),
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	if ts.RefreshToken != "" {
-		http.SetCookie(w, &http.Cookie{
-			Name:     hh.authConfig.CookieName + "_refresh",
-			Value:    ts.RefreshToken,
-			Path:     "/",
-			HttpOnly: true,
-			Secure:   hh.isSecure(),
-			SameSite: http.SameSiteLaxMode,
-		})
+	// SUCCESS: Set cookie and redirect. A session too large for a cookie is
+	// a server error, never a redirect the browser would loop on with no
+	// cookie (#313); SetSessionCookies logs it.
+	if err := auth.SetSessionCookies(r.Context(), w, hh.authConfig.CookieName, ts.AccessToken, ts.RefreshToken, hh.isSecure()); err != nil {
+		http.Error(w, "Login failed: the session is too large for a browser cookie", http.StatusInternalServerError)
+		return
 	}
 
 	http.Redirect(w, r, returnURL, http.StatusSeeOther)
@@ -186,25 +173,7 @@ func (hh *HostHandler) LogoutPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Clear local cookies
-	http.SetCookie(w, &http.Cookie{
-		Name:     authConfig.CookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1, // Tells browser to delete immediately
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     authConfig.CookieName + "_refresh",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1, // Tells browser to delete immediately
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
+	auth.ClearSessionCookies(w, authConfig.CookieName, secure)
 
 	// Build the OIDC Logout URL
 	logoutURLString, err := authExchanger.EndSessionURL()

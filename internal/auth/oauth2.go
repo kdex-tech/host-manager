@@ -433,30 +433,16 @@ func (o *OAuth2) OAuthGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set Cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     o.AuthConfig.CookieName,
-		Value:    ts.AccessToken,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   kdexhttp.IsSecure(r),
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	// Both AutoExtendSession branches (internal/auth/middleware.go) find the
-	// session by THIS cookie, so without it an OIDC session hard-expires at
-	// jwt.tokenTTL however long refreshTokenTTL / maxSessionAge are -- the
-	// local-login path (internal/host/login.go) has always written it.
-	// See kdex-tech/host-manager#189.
-	if ts.RefreshToken != "" {
-		http.SetCookie(w, &http.Cookie{
-			Name:     o.AuthConfig.CookieName + "_refresh",
-			Value:    ts.RefreshToken,
-			Path:     "/",
-			HttpOnly: true,
-			Secure:   kdexhttp.IsSecure(r),
-			SameSite: http.SameSiteLaxMode,
-		})
+	// Set the session cookie and, when there is a refresh token, the refresh
+	// cookie: both AutoExtendSession branches (internal/auth/middleware.go)
+	// find the session by it, so without it an OIDC session hard-expires at
+	// jwt.tokenTTL however long refreshTokenTTL / maxSessionAge are (#189).
+	// A session too large for a cookie is a server error, never a redirect
+	// the browser would loop on with no cookie (#313); SetSessionCookies
+	// logs it.
+	if err := SetSessionCookies(r.Context(), w, o.AuthConfig.CookieName, ts.AccessToken, ts.RefreshToken, kdexhttp.IsSecure(r)); err != nil {
+		http.Error(w, "Login failed: the session is too large for a browser cookie", http.StatusInternalServerError)
+		return
 	}
 
 	// The return path was sanitized when the login started and has ridden in

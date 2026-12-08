@@ -316,27 +316,14 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 				refreshCookie, cerr := r.Cookie(c.CookieName + "_refresh")
 				if cerr == nil && refreshCookie.Value != "" {
 					ts, rerr := exchanger.RedeemRefreshToken(r.Context(), refreshCookie.Value, "")
+					// A token too large for the cookie is not used either:
+					// the browser could not keep it, so there is no valid
+					// token to continue with and the request goes on as
+					// one with an invalid cookie (#313).
 					if rerr == nil {
-						// Update cookies
-						http.SetCookie(w, &http.Cookie{
-							Name:     c.CookieName,
-							Value:    ts.AccessToken,
-							Path:     "/",
-							HttpOnly: true,
-							Secure:   kdexhttp.IsSecure(r),
-							SameSite: http.SameSiteLaxMode,
-						})
-						if ts.RefreshToken != "" {
-							http.SetCookie(w, &http.Cookie{
-								Name:     c.CookieName + "_refresh",
-								Value:    ts.RefreshToken,
-								Path:     "/",
-								HttpOnly: true,
-								Secure:   kdexhttp.IsSecure(r),
-								SameSite: http.SameSiteLaxMode,
-							})
-						}
-
+						rerr = SetSessionCookies(r.Context(), w, c.CookieName, ts.AccessToken, ts.RefreshToken, kdexhttp.IsSecure(r))
+					}
+					if rerr == nil {
 						// Update authContext for the current request — must
 						// parse the FRESHLY-MINTED access token (ts.AccessToken),
 						// NOT the inbound expired tokenString. The assignment
@@ -409,26 +396,8 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 				}
 
 				if authSource == COOKIE {
-					// Clear the cookie
-					http.SetCookie(w, &http.Cookie{
-						Name:     c.CookieName,
-						Value:    "",
-						Path:     "/",
-						MaxAge:   -1,
-						HttpOnly: true,
-						Secure:   kdexhttp.IsSecure(r),
-						SameSite: http.SameSiteLaxMode,
-					})
-					// Also clear refresh token if present
-					http.SetCookie(w, &http.Cookie{
-						Name:     c.CookieName + "_refresh",
-						Value:    "",
-						Path:     "/",
-						MaxAge:   -1,
-						HttpOnly: true,
-						Secure:   kdexhttp.IsSecure(r),
-						SameSite: http.SameSiteLaxMode,
-					})
+					// Clear the session and refresh cookies.
+					ClearSessionCookies(w, c.CookieName, kdexhttp.IsSecure(r))
 
 					// Treat an unparseable/expired cookie the same as NO cookie:
 					// the stale cookies are cleared above, then continue
@@ -462,27 +431,14 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 					refreshCookie, err := r.Cookie(c.CookieName + "_refresh")
 					if err == nil && refreshCookie.Value != "" {
 						ts, err := exchanger.RedeemRefreshToken(r.Context(), refreshCookie.Value, "")
+						// A token too large for the cookie is not written,
+						// and the current, still-valid token stays the
+						// cookie and the identity; SetSessionCookies logs
+						// it (#313).
 						if err == nil {
-							// Update cookies
-							http.SetCookie(w, &http.Cookie{
-								Name:     c.CookieName,
-								Value:    ts.AccessToken,
-								Path:     "/",
-								HttpOnly: true,
-								Secure:   kdexhttp.IsSecure(r),
-								SameSite: http.SameSiteLaxMode,
-							})
-							if ts.RefreshToken != "" {
-								http.SetCookie(w, &http.Cookie{
-									Name:     c.CookieName + "_refresh",
-									Value:    ts.RefreshToken,
-									Path:     "/",
-									HttpOnly: true,
-									Secure:   kdexhttp.IsSecure(r),
-									SameSite: http.SameSiteLaxMode,
-								})
-							}
-
+							err = SetSessionCookies(r.Context(), w, c.CookieName, ts.AccessToken, ts.RefreshToken, kdexhttp.IsSecure(r))
+						}
+						if err == nil {
 							// Update authContext for the current request — must
 							// parse ts.AccessToken (the freshly-minted token),
 							// NOT the inbound tokenString. The near-expiry path
@@ -501,7 +457,7 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 								authContext = refreshed
 								log.Info("Token refreshed")
 							}
-						} else {
+						} else if !errors.Is(err, ErrSessionCookieTooLarge) {
 							log.Error(err, "Failed to refresh token")
 						}
 					}
