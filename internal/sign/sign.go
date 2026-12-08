@@ -146,12 +146,43 @@ func ReservedClaims() []string {
 	return slices.Clone(reservedClaims)
 }
 
+// ClaimGrantsWithheld marks an auth context whose live grant resolve failed,
+// so it acts with no grants (#313). Nothing may then add a role or an
+// entitlement to it: no claimMappings run (EnrichAuthContext, Project for a
+// FAT) and no backend claim. Only the host's resolver sets it, on the
+// request's own context: the gate drops it from every token it parses,
+// DropReservedClaims drops it from every claimMappings result, and the
+// backend merge skips it, so neither a token, a rule nor a Lookup can set or
+// clear it. It is not one of kdex-crds' ReservedClaimTargets, as it is never
+// a claim a token carries: it is the host's own, per request.
+const ClaimGrantsWithheld = "kdx_grants_withheld"
+
+// GrantsWithheld reports whether claims carry ClaimGrantsWithheld.
+func GrantsWithheld(claims map[string]any) bool {
+	withheld, _ := claims[ClaimGrantsWithheld].(bool)
+	return withheld
+}
+
 // DropReservedClaims deletes every reserved claim from a claimMappings
 // result, so whatever the mapping's input held for it stands. A mapper's
 // result is keyed by each rule's top-level target, so a rule writing beneath
-// a reserved claim (act.sub) is dropped with it.
+// a reserved claim (act.sub) is dropped with it. ClaimGrantsWithheld goes
+// with them: no rule may set or clear it.
 func DropReservedClaims(mapped map[string]any) {
 	for _, claim := range reservedClaims {
+		delete(mapped, claim)
+	}
+	delete(mapped, ClaimGrantsWithheld)
+}
+
+// DropGrantsIfWithheld deletes the grant claims from a claimMappings result
+// when the mapping's input carries ClaimGrantsWithheld: a failed live
+// resolve is anonymous, whatever a rule derives from an identity claim.
+func DropGrantsIfWithheld(input, mapped map[string]any) {
+	if !GrantsWithheld(input) {
+		return
+	}
+	for _, claim := range grantClaims {
 		delete(mapped, claim)
 	}
 }
@@ -376,6 +407,9 @@ func (s *Signer) Project(signingContext jwt.MapClaims) (jwt.MapClaims, error) {
 		// from the signing context above, so it stands as the mint set it.
 		// See kdex-tech/host-manager#211.
 		DropReservedClaims(extra)
+		// A context whose grants were withheld (a failed live resolve,
+		// #313) gets none from a rule either, in a FAT above all.
+		DropGrantsIfWithheld(signingContext, extra)
 		maps.Copy(projected, extra)
 	}
 

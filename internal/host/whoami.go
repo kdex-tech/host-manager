@@ -197,7 +197,9 @@ func (hh *HostHandler) writeWhoamiRPC(w http.ResponseWriter, r *http.Request, id
 
 	ac, _ := auth.GetAuthContext(r.Context())
 	res, err := whoamiFromAuthContext(ac)
-	if err == nil && exchanger != nil {
+	// A context whose live resolve failed is anonymous (#313): whoami
+	// reports it so, and resolves nothing more for it.
+	if err == nil && exchanger != nil && !auth.GrantsWithheld(ac) {
 		// Role bindings and the roles->entitlements table are preloaded, so
 		// the resolution is a map lookup plus a regex scan. It is the same
 		// resolution the PAT bridge performs per request: the kind the

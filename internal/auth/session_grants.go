@@ -14,6 +14,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kdex-tech/host-manager/internal/cache"
+	"github.com/kdex-tech/host-manager/internal/sign"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -213,6 +214,8 @@ func (e *Exchanger) resolveLiveGrants(
 	reqCtx context.Context, ac AuthContext, bs BindingSubject, scope grantScope,
 	project func(jwt.MapClaims) (jwt.MapClaims, error),
 ) bool {
+	// The marker is the resolver's to set, never an input to it.
+	delete(ac, sign.ClaimGrantsWithheld)
 	subject, _ := ac.GetSubject()
 	if bs.Kind != kdexv1alpha1.SubjectKindUser && bs.Kind != kdexv1alpha1.SubjectKindClient {
 		logf.FromContext(reqCtx).V(1).Info("withholding the grants of a credential",
@@ -316,10 +319,19 @@ func (e *Exchanger) resolveLiveGrants(
 }
 
 // clearGrants leaves ac with no roles and no entitlements: anonymous, as
-// far as its grants go (#313).
+// far as its grants go (#313). It marks ac (sign.ClaimGrantsWithheld) so
+// nothing later adds one back: no claimMappings run (EnrichAuthContext, a
+// FAT's Project) and no backend claim.
 func clearGrants(ac AuthContext) {
 	ac["roles"] = []string{}
 	ac["entitlements"] = []string{}
+	ac[sign.ClaimGrantsWithheld] = true
+}
+
+// GrantsWithheld reports whether ac's grants were withheld (a failed live
+// resolve, #313): it is anonymous, and nothing may grant it more.
+func GrantsWithheld(ac AuthContext) bool {
+	return sign.GrantsWithheld(ac)
 }
 
 // overlayScopedClaims replaces roles/entitlements on ac with the freshly
@@ -333,6 +345,7 @@ func clearGrants(ac AuthContext) {
 // redundant. If a future scope-controlled family is added to confineByScope,
 // it must be considered here too (#203 DRY-1).
 func overlayScopedClaims(ac AuthContext, projected jwt.MapClaims, scope grantScope) {
+	delete(ac, sign.ClaimGrantsWithheld)
 	for _, claim := range []string{"roles", "entitlements"} {
 		delete(ac, claim)
 		if scope.allows(claim) {

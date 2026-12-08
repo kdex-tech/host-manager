@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -51,6 +52,30 @@ type liveRoutesFixture struct {
 
 func newLiveRoutesFixture(t *testing.T) *liveRoutesFixture {
 	t.Helper()
+	return newLiveRoutesFixtureWith(t, liveRoutesOptions{
+		idp: stubInternalIdentityProvider{
+			roles:    []string{liveRoleName},
+			ents:     []string{liveFnGrant},
+			resolved: jwt.MapClaims{"vs_entitlements": []any{liveVSGrant}},
+		},
+		fnScopes: []string{liveVSGrant},
+	})
+}
+
+// liveRoutesOptions varies a liveRoutesFixture: its identity provider, any
+// host claimMappings beyond the backend fold, the function's scopes and
+// claimMappings, and claims the bearer JWT carries beyond its identity.
+type liveRoutesOptions struct {
+	idp          auth.InternalIdentityProvider
+	hostMappings []dmapper.MappingRule
+	fnScopes     []string
+	fnMappings   []dmapper.MappingRule
+	jwtClaims    jwt.MapClaims
+	anonymous    []string
+}
+
+func newLiveRoutesFixtureWith(t *testing.T, o liveRoutesOptions) *liveRoutesFixture {
+	t.Helper()
 	logf.SetLogger(logr.Discard())
 	cm, err := cache.NewCacheManager("", "live-routes-test", nil)
 	require.NoError(t, err)
@@ -63,29 +88,26 @@ func newLiveRoutesFixture(t *testing.T) *liveRoutesFixture {
 		WithOIDCClientConfigLoader(func() (*auth.OIDCClientConfig, error) { return nil, nil }).
 		WithAPITokenManagerLoader(func() (*apitoken.TokenManager, error) { return tm, nil }).
 		WithAudience(liveHost).WithIssuer(liveHost).WithDevMode(true).WithCacheManager(cm).
-		Build(&kdexv1alpha1.Auth{ClaimMappings: []dmapper.MappingRule{{
+		Build(&kdexv1alpha1.Auth{ClaimMappings: append([]dmapper.MappingRule{{
 			SourceExpression: `(has(self.entitlements) ? self.entitlements : []) + ` +
 				`(has(self.vs_entitlements) ? self.vs_entitlements : [])`,
 			TargetPropPath: "entitlements",
-		}}})
+		}}, o.hostMappings...)})
 	require.NoError(t, err)
 	cfg.MintTokenEnabled = true
 	cfg.MintTokenTTLCap = time.Minute
 	cfg.MintTokenUsesCap = 8
 	cfg.MintCapCache = cm.GetCache("cap", cache.CacheOptions{Uncycled: true})
 
-	idp := stubInternalIdentityProvider{
-		roles:    []string{liveRoleName},
-		ents:     []string{liveFnGrant},
-		resolved: jwt.MapClaims{"vs_entitlements": []any{liveVSGrant}},
-	}
-	ex, err := auth.NewExchanger(t.Context(), *cfg, cm, idp, nil)
+	ex, err := auth.NewExchanger(t.Context(), *cfg, cm, o.idp, nil)
 	require.NoError(t, err)
 
-	token, err := cfg.Signer.SignIdentity(jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"sub": "alice", auth.ClaimSubjectKind: string(kdexv1alpha1.SubjectKindUser),
-		"scope": "openid roles entitlements",
-	}, []string{"openid", "roles", "entitlements"})
+		"scope": "openid email roles entitlements",
+	}
+	maps.Copy(claims, o.jwtClaims)
+	token, err := cfg.Signer.SignIdentity(claims, []string{"openid", "email", "roles", "entitlements"})
 	require.NoError(t, err)
 	require.NotContains(t, liveClaims(t, token), "entitlements", "precondition: the token is slim")
 	pat, err := tm.MintStatelessKey(liveHost, "alice", kdexv1alpha1.SubjectKindUser, "read", "", time.Hour)
@@ -97,14 +119,15 @@ func newLiveRoutesFixture(t *testing.T) *liveRoutesFixture {
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(upstream.Close)
-	fn := newReadyFunctionWithOAuth2AndAPIKey(t, liveFnPath, []string{liveVSGrant})
+	fn := newReadyFunctionWithOAuth2AndAPIKey(t, liveFnPath, o.fnScopes)
+	fn.Spec.ClaimMappings = o.fnMappings
 	fn.Status.URL = upstream.URL
 
 	hh := &HostHandler{
 		log:           logr.Discard(),
 		scheme:        "https",
 		cacheManager:  cm,
-		authChecker:   auth.NewAuthorizationChecker(nil, logr.Discard()),
+		authChecker:   auth.NewAuthorizationChecker(o.anonymous, logr.Discard()),
 		host:          &kdexv1alpha1.KDexHostSpec{Routing: kdexv1alpha1.Routing{Domains: []string{"live.example"}}},
 		functions:     []kdexv1alpha1.KDexFunction{fn},
 		authConfig:    cfg,

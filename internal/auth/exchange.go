@@ -2113,6 +2113,8 @@ var reservedMintClaims = func() map[string]struct{} {
 	for _, claim := range sign.ReservedClaims() {
 		reserved[claim] = struct{}{}
 	}
+	// The host's own per-request marker: no source may set it (#313).
+	reserved[sign.ClaimGrantsWithheld] = struct{}{}
 	return reserved
 }()
 

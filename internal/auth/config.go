@@ -251,6 +251,9 @@ func EnrichAuthContext(ac AuthContext, mapper *dmapper.Mapper) {
 	// function's rules here too, so without this a function author's rule
 	// could rename the caller or widen the FAT's audience (#211).
 	sign.DropReservedClaims(extra)
+	// A context whose live resolve failed is anonymous (#313): no rule
+	// derives a grant for it from an identity claim either.
+	sign.DropGrantsIfWithheld(ac, extra)
 	maps.Copy(ac, extra)
 }
 

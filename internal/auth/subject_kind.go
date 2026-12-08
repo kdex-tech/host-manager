@@ -111,8 +111,9 @@ func (e *Exchanger) patSubjectKind(data *apitoken.TokenData) kdexv1alpha1.Subjec
 // resolved, with ErrCredentialKindRefused; the refusal is logged by the
 // veto, so a caller answers it as an invalid PAT and logs nothing more. This
 // is the veto for both PAT paths. A PAT whose grants fail to resolve is not
-// refused: it acts with none, and carries no backend claims either, so no
-// later claimMappings run folds a grant back in (#313).
+// refused: it acts with none, and carries no backend claims either. It is
+// marked withheld (sign.ClaimGrantsWithheld), so no later claimMappings run
+// derives a grant for it from an identity claim either (#313).
 //
 // The resolution's role-binding line, and a refusal's line, are written
 // under site.

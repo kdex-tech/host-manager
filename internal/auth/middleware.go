@@ -306,6 +306,9 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 				if err != nil {
 					return AuthContext{}, err
 				}
+				// The withheld-grants marker is the host's, set per
+				// request; a token never supplies it (#313).
+				delete(claims, sign.ClaimGrantsWithheld)
 				return claims, nil
 			}
 
@@ -471,6 +474,10 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 			// are skipped.
 			if exchanger != nil {
 				c.refreshSessionGrants(r.Context(), authContext, exchanger)
+			} else if marker, _ := authContext[CapUsesClaim].(bool); !marker {
+				// No exchanger, no live resolve: a token minted before
+				// #313 still carries grants, and they are never honoured.
+				clearGrants(authContext)
 			}
 
 			// Bounded-use capability tokens carry the CapUsesClaim marker and a
