@@ -122,7 +122,9 @@ func (e *Exchanger) PATAuthContext(ctx context.Context, data *apitoken.TokenData
 	if err := e.VetoCredential(data.Subject, kind, data.IssuedAt, site); err != nil {
 		return nil, err
 	}
-	// A User binds on the key its last login or refresh recorded (#312).
+	// A User binds on the key its user's last sign-in or refresh recorded,
+	// else its sub (#312), and on its sub where a claimMappings rule writes
+	// a claim the key depends on (bindingKeyReadable).
 	bs, err := e.RecordedBindingSubject(data.Subject, kind, site)
 	if err != nil {
 		return nil, err

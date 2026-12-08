@@ -184,10 +184,12 @@ func (c *Config) setClaimMappings(rules []dmapper.MappingRule) {
 // that a host ClaimMappings rule writes, which authCodeIdentityClaims
 // therefore never carries: the RoleBindingClaim itself, and email_verified
 // when binding on a verified email. Empty when binding on `sub`. Computed
-// once by Build (cacheMappedBindingClaims), since every claim-less request
-// asks (bindingKeyRecordable); a Config assembled without it (a test
-// literal) computes it per call. The returned slice is shared: callers must
-// not modify it.
+// once by Build (cacheMappedBindingClaims), since every host JWT's live
+// resolve asks (jwtBindingSubject), as does every read of the binding key
+// record (bindingKeyReadable) and every narrowed site's write
+// (recordNarrowedBindingKey), all via Exchanger.mappedBindingClaims; a
+// Config assembled without it (a test literal) computes it per call. The
+// returned slice is shared: callers must not modify it.
 func (c *Config) bindingClaimsMapped() []string {
 	if c.mappedBindingClaimsCached {
 		return c.mappedBindingClaims
@@ -250,10 +252,9 @@ func EnrichAuthContext(ac AuthContext, mapper *dmapper.Mapper) {
 	// compares (CredentialPredatesRevocation, #257). The proxy runs the
 	// function's rules here too, so without this a function author's rule
 	// could rename the caller or widen the FAT's audience (#211).
-	sign.DropReservedClaims(extra)
 	// A context whose live resolve failed is anonymous (#313): no rule
 	// derives a grant for it from an identity claim either.
-	sign.DropGrantsIfWithheld(ac, extra)
+	sign.DropForbiddenMapped(ac, extra)
 	maps.Copy(ac, extra)
 }
 

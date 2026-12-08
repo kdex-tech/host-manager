@@ -800,11 +800,11 @@ func (e *Exchanger) ExchangeToken(ctx context.Context, oidcTokens OIDCExchange) 
 		return TokenSet{}, fmt.Errorf("failed to parse claims: %w", err)
 	}
 
-	signingContext["idp"] = IDPOIDC
+	signingContext[ClaimIDP] = IDPOIDC
 	// Set, not inherited from the IdP's claims: it marks this token as a
 	// browser session, which the DCR consent gate admits (isBrowserSession).
 	// The refresh record below carries the same method, so rotation keeps it.
-	signingContext["auth_method"] = string(AuthMethodOIDC)
+	signingContext[ClaimAuthMethod] = string(AuthMethodOIDC)
 	// The kind is this host's to record, never the IdP's: an id_token
 	// asserting `knd: Client` must not get a person a client's bindings. It
 	// is set below, from the binding subject (#255).
@@ -1168,7 +1168,7 @@ func (e *Exchanger) buildClientSigningContext(ctx context.Context, clientID, cli
 	signingContext := jwt.MapClaims{
 		"sub":            clientID,
 		"azp":            clientID,
-		"auth_method":    string(AuthMethodOAuth2),
+		ClaimAuthMethod:  string(AuthMethodOAuth2),
 		"grant_type":     GRANT_TYPE_CLIENT_CREDENTIALS,
 		ClaimSubjectKind: string(clientBindingSubject(clientID).Kind),
 		ClaimClientID:    clientID,
@@ -1389,9 +1389,9 @@ func (e *Exchanger) LoginLocal(ctx context.Context, username, password, scope, c
 
 	switch authMethod {
 	case AuthMethodLocal:
-		signingContext["auth_method"] = string(AuthMethodLocal)
+		signingContext[ClaimAuthMethod] = string(AuthMethodLocal)
 	case AuthMethodOAuth2:
-		signingContext["auth_method"] = string(AuthMethodOAuth2)
+		signingContext[ClaimAuthMethod] = string(AuthMethodOAuth2)
 	default:
 		return failed("unsupported local login auth method: %s", authMethod)
 	}
@@ -2316,7 +2316,7 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 
 	signingContext := jwt.MapClaims{
 		"sub":            claims.Subject,
-		"auth_method":    string(claims.AuthMethod),
+		ClaimAuthMethod:  string(claims.AuthMethod),
 		ClaimSubjectKind: string(bs.Kind),
 	}
 	setClientID(signingContext, claims.ClientID)
@@ -2430,7 +2430,7 @@ func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authM
 	}
 
 	signingContext := jwt.MapClaims{
-		"auth_method":    string(authMethod),
+		ClaimAuthMethod:  string(authMethod),
 		"sub":            subject,
 		ClaimSubjectKind: string(bs.Kind),
 	}
@@ -2450,7 +2450,7 @@ func (e *Exchanger) mintTokensFromSubject(subject, clientID, scope string, authM
 	if authMethod == AuthMethodOIDC {
 		// Derived, never carried: `idp` is in reservedMintClaims precisely so
 		// a stored value cannot rebind the identity provider.
-		signingContext["idp"] = IDPOIDC
+		signingContext[ClaimIDP] = IDPOIDC
 	}
 
 	mergeBackendClaims(signingContext, backend)

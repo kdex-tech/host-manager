@@ -62,6 +62,14 @@ const ClaimSubjectKind = sign.ClaimSubjectKind
 // kdex-tech/host-manager#295.
 const ClaimClientID = sign.ClaimClientID
 
+// ClaimAuthMethod is how the credential was obtained (sign.ClaimAuthMethod):
+// an AuthMethod, mint-decided and reserved.
+const ClaimAuthMethod = sign.ClaimAuthMethod
+
+// ClaimIDP is the identity provider a session's identity claims came from
+// (sign.ClaimIDP): IDPOIDC for an OIDC login and its refreshes.
+const ClaimIDP = sign.ClaimIDP
+
 // SetAuthContext sets the auth context in the context.
 func SetAuthContext(ctx context.Context, ac AuthContext) context.Context {
 	return context.WithValue(ctx, authContextKey, ac)
@@ -120,7 +128,7 @@ func (ac AuthContext) ClientCredentialsSubject() (string, bool) {
 }
 
 func (ac AuthContext) GetAuthMethod() (AuthMethod, error) {
-	authMethod, ok := ac["auth_method"].(string)
+	authMethod, ok := ac[ClaimAuthMethod].(string)
 	if !ok {
 		return "", fmt.Errorf("auth_method is not a string")
 	}

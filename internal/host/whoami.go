@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/kdex-tech/host-manager/internal/auth"
+	"github.com/kdex-tech/host-manager/internal/sign"
 )
 
 // toolNameWhoami is the MCP tool name the AS answers locally, kept in one
@@ -26,7 +27,7 @@ const toolNameWhoami = "whoami"
 // rather than being dropped so a client can iterate without a nil check.
 //
 // The profile fields ARE omitempty, and that is the privacy contract: they are
-// scope-controlled claim families (see Signer.confineByScope), so absent means
+// scope-controlled claim families (email, profile: see sign.confineByScope), so absent means
 // "this credential was not granted it" — which is information an empty string
 // would not convey.
 type WhoamiResult struct {
@@ -170,9 +171,9 @@ func isWhoamiCall(req jsonRPCRequest) (json.RawMessage, bool) {
 // 200, matching how writeMintTokenRPC surfaces domain errors.
 //
 // Profile fields are reported ONLY as the presented credential carries them.
-// name/given_name/family_name/email are scope-controlled claim families that
-// confineByScope deletes at signing time when the client was not granted
-// profile/email, so resolving them back from the identity backend would hand a
+// name/given_name/family_name/email are the scope-controlled claim families
+// (email, profile) that sign.confineByScope deletes at signing time when the
+// client was not granted them, so resolving them back from the identity backend would hand a
 // third-party client personal data the user deliberately withheld when
 // authorizing it — routing around the consent mechanism instead of honouring
 // it.
@@ -199,15 +200,17 @@ func (hh *HostHandler) writeWhoamiRPC(w http.ResponseWriter, r *http.Request, id
 	res, err := whoamiFromAuthContext(ac)
 	// A context whose live resolve failed is anonymous (#313): whoami
 	// reports it so, and resolves nothing more for it.
-	if err == nil && exchanger != nil && !auth.GrantsWithheld(ac) {
+	if err == nil && exchanger != nil && !sign.GrantsWithheld(ac) {
 		// Role bindings and the roles->entitlements table are preloaded, so
 		// the resolution is a map lookup plus a regex scan. It is the same
 		// resolution the PAT bridge performs per request: the kind the
 		// credential carries, the one enforcement used (#255), and for a
-		// User the binding key its last login or refresh recorded (a read of
-		// the shared store, memoized per replica for 10s), else the sub
-		// (#312). A recorded key that names a client resolves nothing, as the
-		// PAT bridge refuses it.
+		// User the binding key its user's last sign-in or refresh recorded
+		// (a read of the shared store, memoized per replica for 10s), else
+		// the sub (#312); on a host whose claimMappings write a claim the
+		// key depends on, the sub (bindingKeyReadable: only an OIDC
+		// session reads the record there). A recorded key that names a
+		// client resolves nothing, as the PAT bridge refuses it.
 		sub, _ := ac["sub"].(string)
 		bs, rerr := exchanger.RecordedBindingSubject(sub, exchanger.ContextSubjectKind(ac), auth.SiteWhoami)
 		var effective []string

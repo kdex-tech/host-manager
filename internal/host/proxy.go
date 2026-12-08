@@ -683,11 +683,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 						// get identical structured entitlements.
 						ac, rerr := authExchanger.PATAuthContext(r.Context(), data, auth.SiteProxyPAT)
 						if rerr != nil {
-							// A vetoed PAT (#255) is an invalid one, already
-							// logged by the veto without its sub.
-							if !errors.Is(rerr, auth.ErrCredentialKindRefused) {
-								log.Error(rerr, "failed to resolve api token subject", "function", fn.Name, "subject", data.Subject)
-							}
+							auth.LogPATContextError(r.Context(), rerr, auth.SiteProxyPAT, "function", fn.Name)
 						} else {
 							// Mark this identity as PAT-bridge-originated. A PAT
 							// minted through the authorization-code (oauth2) flow IS

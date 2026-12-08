@@ -44,7 +44,8 @@ func (e *Exchanger) grantGeneration(ctx context.Context) (string, bool) {
 }
 
 // BumpGrantGeneration advances the shared grant generation so every cached
-// browser-session grant becomes stale and is re-resolved on the next request.
+// live grant resolve (a browser session's, a bearer JWT's or a PAT's)
+// becomes stale and is re-resolved on the next request.
 // Called from the proxy when a membership mutation succeeds (#203).
 //
 // The token is a per-process random nonce plus a monotonic counter, NOT a
@@ -99,12 +100,16 @@ func (e *Exchanger) ResolveSubjectClaimsLive(subject string) (jwt.MapClaims, err
 // grant path, which a PAT takes too (PATAuthContext).
 //
 // The binding subject follows the token's kind (ContextSubjectKind, #255):
-//   - A User binds on the configured binding key (e.g. email), recomputed
-//     from the token's own claims, as the logins resolve it from their IdP
-//     claims (#215), so an email-keyed KDexRoleBinding holds per request. A
-//     token that does not carry the claim, or one issued to an OAuth client
-//     whose claim a claimMappings rule writes (#311), binds on the key its
-//     user's last login recorded instead, as a PAT does (#312).
+//   - A User binds on the configured binding key (e.g. email)
+//     (jwtBindingSubject). On a host binding on sub, that is its sub. An
+//     OIDC session (isOIDCSession) carrying the claim, on a host whose
+//     claimMappings write no claim the key depends on, recomputes it from
+//     its own claims, as its login resolved it from the IdP's (#215). Any
+//     other token binds on the key its user's last sign-in or refresh
+//     recorded, else its sub (#312); but where a claimMappings rule writes
+//     a claim the key depends on, only an OIDC session reads that record,
+//     and every other token (an OAuth client's, #311; a local login's)
+//     binds on its sub (bindingKeyReadable, #313 R2).
 //   - A Client binds on its client, as a Client, as the client_credentials
 //     mint does, so a binding narrowed to [User] grants it nothing.
 //   - LEGACY(#268): a kind-less token classified as a Client is one named
@@ -124,6 +129,9 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 	}
 	subject, err := ac.GetSubject()
 	if err != nil || subject == "" {
+		// The gate refuses a subjectless credential (ErrSubjectlessCredential);
+		// one that gets here anyway keeps none of the grants it carries.
+		clearGrants(ac)
 		return
 	}
 	bs, err := e.jwtBindingSubject(ac, subject)
@@ -207,11 +215,14 @@ func (e *Exchanger) jwtBindingSubject(ac AuthContext, subject string) (BindingSu
 // asserted. auth_method and idp are mint-decided and reserved, so neither a
 // token's issuer-side claims nor a claimMappings rule can forge them. Any
 // other token (a local or LDAP login, whose subject Secret may supply an
-// email; an OAuth client's token) binds on what its login recorded (#313).
+// email; an OAuth client's token) binds on the key its user's last sign-in
+// or refresh recorded, else its sub, and on its sub wherever a
+// claimMappings rule writes a claim the key depends on (bindingKeyReadable,
+// #313 R2).
 func isOIDCSession(ac AuthContext) bool {
-	method, _ := ac["auth_method"].(string)
-	idp, _ := ac["idp"].(string)
-	return method == string(AuthMethodOIDC) && idp == IDPOIDC
+	method, _ := ac.GetAuthMethod()
+	idp, _ := ac[ClaimIDP].(string)
+	return method == AuthMethodOIDC && idp == IDPOIDC
 }
 
 // bindsOnSub reports whether the host binds roles on `sub`, so a token's
@@ -306,7 +317,7 @@ func (e *Exchanger) resolveLiveGrants(
 	key, hashed := grantCacheKey(gen, ac, bs)
 	cacheable := genRead && hashed && e.grantCache != nil
 	if !genRead {
-		key = "!gen|" + key
+		key = grantKeyNoGeneration + key
 	}
 
 	if e.grantFailures.recent(key, time.Now()) {
@@ -350,7 +361,22 @@ func (e *Exchanger) resolveLiveGrants(
 		return nil, false
 	}
 	overlayScopedClaims(ac, grants.Projected, scope)
-	return grants.Backend, true
+	// Coalesced callers share the leader's result: each gets its own copy
+	// of the backend claims, so no request can change what another merges.
+	return cloneClaims(grants.Backend), true
+}
+
+// cloneClaims copies claims, and the slices among its values
+// (cloneClaimValue); nil stays nil.
+func cloneClaims(claims jwt.MapClaims) jwt.MapClaims {
+	if claims == nil {
+		return nil
+	}
+	out := make(jwt.MapClaims, len(claims))
+	for k, v := range claims {
+		out[k] = cloneClaimValue(v)
+	}
+	return out
 }
 
 // resolvedGrants is one live resolve's result, as the grant cache holds it: the
@@ -480,6 +506,12 @@ func grantCacheKey(gen string, ac AuthContext, bs BindingSubject) (string, bool)
 // short, so a recovered backend is seen within seconds.
 const grantFailureTTL = 5 * time.Second
 
+// grantKeyNoGeneration prefixes the failure-memory and singleflight key of a
+// resolve whose generation could not be read (never cached), so it can
+// share neither with a resolve that read one. A generation is a hex nonce
+// and a counter, or empty, so no real key starts with it.
+const grantKeyNoGeneration = "!gen|"
+
 // maxGrantFailures bounds the remembered failures. Past it, expired entries
 // are swept, and if none had expired the memory starts over.
 const maxGrantFailures = 10_000
@@ -543,12 +575,6 @@ func clearGrants(ac AuthContext) {
 		ac[claim] = []string{}
 	}
 	ac[sign.ClaimGrantsWithheld] = true
-}
-
-// GrantsWithheld reports whether ac's grants were withheld (a failed live
-// resolve, #313): it is anonymous, and nothing may grant it more.
-func GrantsWithheld(ac AuthContext) bool {
-	return sign.GrantsWithheld(ac)
 }
 
 // overlayScopedClaims replaces roles/entitlements on ac with the freshly

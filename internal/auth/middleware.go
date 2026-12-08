@@ -106,11 +106,7 @@ func (c *Config) hostPATIdentity(ctx context.Context, token string, exchanger *E
 	// with the kind the PAT records.
 	ac, err := exchanger.PATAuthContext(ctx, data, SiteHostPAT)
 	if err != nil {
-		// A vetoed PAT (#255) is an invalid one, already logged by the veto
-		// without its sub.
-		if !errors.Is(err, ErrCredentialKindRefused) {
-			logf.FromContext(ctx).Error(err, "failed to resolve api token subject", "subject", data.Subject)
-		}
+		LogPATContextError(ctx, err, SiteHostPAT)
 		return nil, false
 	}
 
@@ -533,4 +529,18 @@ func gateParserOptions(issuer string, audiences []string) []jwt.ParserOption {
 		jwt.WithAudience(audiences...),
 		jwt.WithExpirationRequired(),
 	}
+}
+
+// LogPATContextError logs why PATAuthContext built no context for a PAT at
+// site, with kv, by the refusal's fixed reason (grantRefusalReason) only:
+// never by the error's text or the PAT's sub, as the error names the
+// recorded binding key, which may be an email (#215). Both PAT paths (the
+// host middleware and the proxy bridge) log through it. A vetoed PAT (#255)
+// is an invalid one, already logged by the veto without its sub.
+func LogPATContextError(ctx context.Context, err error, site string, kv ...any) {
+	if errors.Is(err, ErrCredentialKindRefused) {
+		return
+	}
+	logf.FromContext(ctx).Error(nil, "failed to resolve api token subject",
+		append([]any{"reason", grantRefusalReason(err), "site", site}, kv...)...)
 }

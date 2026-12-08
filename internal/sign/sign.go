@@ -91,6 +91,14 @@ const ClaimSubjectKind = "knd"
 // per-client state by it. See kdex-tech/host-manager#295.
 const ClaimClientID = "client_id"
 
+// ClaimAuthMethod is how a credential was obtained (local, oidc, oauth2):
+// mint-decided and reserved.
+const ClaimAuthMethod = "auth_method"
+
+// ClaimIDP is the identity provider a session's identity claims came from:
+// set by the mint after any IdP claim replay, and reserved.
+const ClaimIDP = "idp"
+
 // mintDecidedClaims are the claims the mint decides and a claimMappings rule
 // can neither change, add nor remove: Project carries them from the signing
 // context, and they are reserved, so a rule's write to one is dropped
@@ -103,13 +111,13 @@ const ClaimClientID = "client_id"
 //   - ClaimClientID: a backend partitions per-client state by it (knowdb's
 //     watches), so a rule that wrote another client's id would read that
 //     client's state (#295).
-var mintDecidedClaims = []string{"auth_method", ClaimSubjectKind, ClaimClientID}
+var mintDecidedClaims = []string{ClaimAuthMethod, ClaimSubjectKind, ClaimClientID}
 
 // projectedClaims are the inline claims Project copies from the signing
 // context (see Project): every mint-decided claim, every identity claim,
 // plus the rest.
 var projectedClaims = slices.Concat(mintDecidedClaims, identityClaims,
-	[]string{"entitlements", "idp", "roles", "scope", "scp", "grant_type", "act"})
+	[]string{"entitlements", ClaimIDP, "roles", "scope", "scp", "grant_type", "act"})
 
 // emailClaims is the OIDC email-scope family. email_verified rides with email.
 var emailClaims = []string{"email", "email_verified"}
@@ -175,10 +183,14 @@ func DropReservedClaims(mapped map[string]any) {
 	delete(mapped, ClaimGrantsWithheld)
 }
 
-// DropGrantsIfWithheld deletes the grant claims from a claimMappings result
-// when the mapping's input carries ClaimGrantsWithheld: a failed live
-// resolve is anonymous, whatever a rule derives from an identity claim.
-func DropGrantsIfWithheld(input, mapped map[string]any) {
+// DropForbiddenMapped deletes from a claimMappings result (mapped) every
+// claim no rule may write for the mapping's input: the reserved claims and
+// the marker (DropReservedClaims), and, when input carries
+// ClaimGrantsWithheld, the grant claims, as a failed live resolve is
+// anonymous whatever a rule derives from an identity claim (#313). Every
+// site that runs a mapper (Project, auth.EnrichAuthContext) calls it.
+func DropForbiddenMapped(input, mapped map[string]any) {
+	DropReservedClaims(mapped)
 	if !GrantsWithheld(input) {
 		return
 	}
@@ -406,10 +418,9 @@ func (s *Signer) Project(signingContext jwt.MapClaims) (jwt.MapClaims, error) {
 		// the caller. Every mint-decided claim is reserved, and was copied
 		// from the signing context above, so it stands as the mint set it.
 		// See kdex-tech/host-manager#211.
-		DropReservedClaims(extra)
 		// A context whose grants were withheld (a failed live resolve,
 		// #313) gets none from a rule either, in a FAT above all.
-		DropGrantsIfWithheld(signingContext, extra)
+		DropForbiddenMapped(signingContext, extra)
 		maps.Copy(projected, extra)
 	}
 
@@ -599,11 +610,14 @@ func (s *Signer) signWithoutGrants(projected jwt.MapClaims) (string, error) {
 	return s.SignProjected(projected)
 }
 
-// confineByScope deletes the OAuth scope-controlled claim families not present
-// in grantedScopes. It governs only the standard families — email, profile
-// (profileClaims), entitlements, roles. The openid scope controls id_token
-// issuance, not a claim here; any non-standard claim the mapper produced passes
-// through untouched. Deleting an absent claim is a no-op.
+// confineByScope deletes the OAuth scope-controlled identity claim families
+// not present in grantedScopes: email (emailClaims) and profile
+// (profileClaims). The grant families (roles, entitlements) are not its
+// concern: its one caller, SignIdentity, signs none of them
+// (signWithoutGrants), and the live resolve narrows them by scope per
+// request (#313). The openid scope controls id_token issuance, not a claim
+// here; any non-standard claim the mapper produced passes through
+// untouched. Deleting an absent claim is a no-op.
 func confineByScope(projected jwt.MapClaims, grantedScopes []string) {
 	granted := func(scope string) bool { return slices.Contains(grantedScopes, scope) }
 	if !granted("email") {
@@ -617,12 +631,6 @@ func confineByScope(projected jwt.MapClaims, grantedScopes []string) {
 		for _, claim := range profileClaims {
 			delete(projected, claim)
 		}
-	}
-	if !granted("entitlements") {
-		delete(projected, "entitlements")
-	}
-	if !granted("roles") {
-		delete(projected, "roles")
 	}
 }
 

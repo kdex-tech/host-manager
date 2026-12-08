@@ -42,8 +42,8 @@ func isBrowserSession(ctx context.Context, ac AuthContext) bool {
 	if capability, _ := ac[CapUsesClaim].(bool); capability {
 		return false
 	}
-	method, _ := ac["auth_method"].(string)
-	switch AuthMethod(method) {
+	method, _ := ac.GetAuthMethod()
+	switch method {
 	case AuthMethodLocal, AuthMethodOIDC:
 		return true
 	default:
