@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -19,16 +21,26 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// grantGeneration returns the current shared grant-generation token, or "" when
-// no membership mutation has been observed yet (the stable sentinel).
-func (e *Exchanger) grantGeneration(ctx context.Context) string {
+// grantGeneration returns the current shared grant-generation token, "" when
+// no membership mutation has been observed yet (the stable sentinel), and
+// whether it could be read. A read that fails or times out (bounded by
+// grantResolveTimeout) reports false, and the caller then neither reads nor
+// writes the grant cache: it cannot tell a current entry from one a bump it
+// missed made stale (#313 SEC-1).
+func (e *Exchanger) grantGeneration(ctx context.Context) (string, bool) {
 	if e == nil || e.grantGenCache == nil {
-		return ""
+		return "", true
 	}
-	if raw, found, _, err := e.grantGenCache.Get(ctx, grantGenKey); err == nil && found {
-		return raw
+	ctx, cancel := context.WithTimeout(ctx, grantResolveTimeout)
+	defer cancel()
+	raw, found, _, err := e.grantGenCache.Get(ctx, grantGenKey)
+	if err != nil {
+		return "", false
 	}
-	return ""
+	if !found {
+		return "", true
+	}
+	return raw, true
 }
 
 // BumpGrantGeneration advances the shared grant generation so every cached
@@ -212,25 +224,37 @@ func (s grantScope) allows(claim string) bool {
 // and puts them on ac, narrowed by scope, replacing whatever ac carried: a
 // token minted before #313 still carries grants, and they are never
 // trusted. It is the one live grant path: every credential the host gate
-// accepts takes it (#313). It reports whether the grants resolved.
+// accepts takes it (#313). It returns the backend Lookup claims the resolve
+// used, which a PAT merges onto its context (one Lookup per resolve), and
+// whether the grants resolved.
 //
 // The membership resolve, the backend Lookup and the projection through the
 // host claimMappings (project) run as at mint, so mapper-folded grants (for
 // example `vs_entitlements`) are unchanged. Results are coalesced in the
-// shared grant cache, keyed by generation so a membership mutation (which
-// bumps the generation) forces a fresh resolve. On a cache miss the resolve
+// shared grant cache (grantCacheKey), keyed by generation so a membership
+// mutation (which bumps the generation) forces a fresh resolve. When the
+// generation cannot be read, the cache is neither read nor written: an entry
+// may predate a bump this request cannot see. On a cache miss the resolve
 // itself is additionally coalesced in-process via a singleflight.Group keyed
 // the same way, so a parallel fan-out of requests for one subject fires
 // exactly one live resolve instead of one per request.
 //
+// Every shared-cache call is bounded by grantResolveTimeout, each on its own
+// context, so a slow shared cache cannot hang the surface; the write runs
+// detached from the request, so a resolve slower than the bound (a slow
+// backend Lookup) still caches its result.
+//
 // A failed resolve (membership, backend Lookup or projection) is ANONYMOUS:
 // ac gets empty roles and entitlements, and only the anonymous entitlements
 // apply. It replaces #203's fail-open to the frozen token (SEC-S3). The
-// line names the stage, never the sub or the binding key.
+// failure is remembered for grantFailureTTL on this replica, so an outage
+// costs one Lookup per credential per window, and logged at V(0) at most once
+// per window per replica (V(1) otherwise). The line names the stage, never
+// the sub or the binding key.
 func (e *Exchanger) resolveLiveGrants(
 	reqCtx context.Context, ac AuthContext, bs BindingSubject, scope grantScope,
 	project func(jwt.MapClaims) (jwt.MapClaims, error),
-) bool {
+) (jwt.MapClaims, bool) {
 	// The marker is the resolver's to set, never an input to it.
 	delete(ac, sign.ClaimGrantsWithheld)
 	subject, _ := ac.GetSubject()
@@ -238,36 +262,26 @@ func (e *Exchanger) resolveLiveGrants(
 		logf.FromContext(reqCtx).V(1).Info("withholding the grants of a credential",
 			"reason", errNoGrantsForKind.Error(), "kind", string(bs.Kind))
 		clearGrants(ac)
-		return false
+		return nil, false
 	}
 
-	// Bound every shared-cache (Valkey) call so a slow shared cache can't hang
-	// the whole surface (PERF-F2). A Get/Set error under the timed-out ctx
-	// falls through to a fresh resolve. The backend HTTP Lookup keeps its own
-	// (2s) timeout; bounding that is out of scope here.
-	ctx, cancel := context.WithTimeout(reqCtx, grantResolveTimeout)
-	defer cancel()
+	gen, genRead := e.grantGeneration(reqCtx)
+	key, hashed := grantCacheKey(gen, ac, bs)
+	cacheable := genRead && hashed && e.grantCache != nil
+	if !genRead {
+		key = "!gen|" + key
+	}
 
-	// The client is part of the key: the cached projection ran the host
-	// claimMappings over the credential's whole context, client_id included,
-	// so a rule deriving a grant from it must not hand one client's grants to
-	// another client's session, or to a browser session, which has none
-	// (#295). So are the kind and the binding key (hashed, as it may be an
-	// email), which decide what the resolve matches. Every part is quoted so
-	// no subject or client id can forge another tuple's key.
-	clientID, _ := ac[ClaimClientID].(string)
-	bindingKey := sha256.Sum256([]byte(bs.Key))
-	key := e.grantGeneration(ctx) + "|" + strconv.Quote(subject) + "|" + strconv.Quote(clientID) +
-		"|" + strconv.Quote(string(bs.Kind)) + "|" + hex.EncodeToString(bindingKey[:8])
+	if e.grantFailures.recent(key, time.Now()) {
+		clearGrants(ac)
+		return nil, false
+	}
 
 	// Fast path: current-generation cache hit.
-	if e.grantCache != nil {
-		if raw, found, _, gerr := e.grantCache.Get(ctx, key); gerr == nil && found && raw != "" {
-			var projected jwt.MapClaims
-			if json.Unmarshal([]byte(raw), &projected) == nil {
-				overlayScopedClaims(ac, projected, scope)
-				return true
-			}
+	if cacheable {
+		if grants, ok := e.cachedGrants(reqCtx, key); ok {
+			overlayScopedClaims(ac, grants.Projected, scope)
+			return grants.Backend, true
 		}
 	}
 
@@ -276,62 +290,214 @@ func (e *Exchanger) resolveLiveGrants(
 	// right after a generation bump) collapses to a single live resolve; each
 	// caller still overlays onto its own ac/scope below.
 	result, rerr, _ := e.grantGroup.Do(key, func() (any, error) {
-		roles, ents, rerr := e.ResolveInternalRolesAndEntitlements(bs)
-		if rerr != nil {
-			return nil, fmt.Errorf("membership resolve: %w", rerr)
+		grants, err := e.resolveGrants(ac, subject, bs, project)
+		if err != nil {
+			return nil, err
 		}
-		backend, berr := e.ResolveSubjectClaimsLive(subject)
-		if berr != nil {
-			return nil, fmt.Errorf("backend lookup: %w", berr)
+		if cacheable {
+			e.cacheGrants(reqCtx, key, grants)
 		}
-
-		if roles == nil {
-			roles = []string{}
-		}
-		if ents == nil {
-			ents = []string{}
-		}
-		// Seed the signing context from the credential's own claims so the
-		// claim-mapping sees the same input shape it saw at mint (email, idp,
-		// and any other minted claim). Then override the freshly-resolved
-		// authoritative claims and merge backend Lookup claims through the
-		// same guarded helper the mint path uses: mergeBackendClaims skips
-		// reservedMintClaims (incl. sub) and never overwrites an existing
-		// key, so a backend Lookup response can neither rebind identity
-		// (#140) nor bypass the internal role resolver, and re-projection
-		// stays faithful to mint for non-membership-only mappers (#203 quad
-		// DI-F1 / SEC-S1).
-		signingContext := jwt.MapClaims{}
-		for k, v := range ac {
-			signingContext[k] = v
-		}
-		signingContext["sub"] = subject
-		signingContext["roles"] = roles
-		signingContext["entitlements"] = ents
-		mergeBackendClaims(signingContext, backend)
-
-		projected, perr := project(signingContext)
-		if perr != nil {
-			return nil, fmt.Errorf("projection: %w", perr)
-		}
-		if e.grantCache != nil {
-			if payload, merr := json.Marshal(projected); merr == nil {
-				_ = e.grantCache.Set(ctx, key, string(payload), cache.WithTTL(jitteredGrantTTL()))
-			}
-		}
-		return projected, nil
+		return grants, nil
 	})
-	projected, ok := result.(jwt.MapClaims)
+	grants, ok := result.(*resolvedGrants)
 	if rerr != nil || !ok {
 		if rerr == nil {
 			rerr = errors.New("projection: no claims")
 		}
-		logf.FromContext(reqCtx).Info("could not resolve the grants of a credential; it acts with none",
+		now := time.Now()
+		e.grantFailures.remember(key, now)
+		log := logf.FromContext(reqCtx).V(1)
+		if e.grantFailures.shouldLog(now) {
+			log = logf.FromContext(reqCtx)
+		}
+		log.Info("could not resolve the grants of a credential; it acts with none",
 			"reason", rerr.Error(), "site", bs.Site, "kind", string(bs.Kind))
 		clearGrants(ac)
+		return nil, false
+	}
+	overlayScopedClaims(ac, grants.Projected, scope)
+	return grants.Backend, true
+}
+
+// resolvedGrants is one live resolve's result, as the grant cache holds it: the
+// projection the grants are read from, and the backend Lookup claims it
+// folded, which a PAT merges onto its context.
+type resolvedGrants struct {
+	Projected jwt.MapClaims `json:"projected"`
+	Backend   jwt.MapClaims `json:"backend,omitempty"`
+}
+
+// resolveGrants is the uncached live resolve: membership, the backend
+// Lookup, then the projection through the host claimMappings.
+func (e *Exchanger) resolveGrants(
+	ac AuthContext, subject string, bs BindingSubject, project func(jwt.MapClaims) (jwt.MapClaims, error),
+) (*resolvedGrants, error) {
+	roles, ents, err := e.ResolveInternalRolesAndEntitlements(bs)
+	if err != nil {
+		return nil, fmt.Errorf("membership resolve: %w", err)
+	}
+	backend, err := e.ResolveSubjectClaimsLive(subject)
+	if err != nil {
+		return nil, fmt.Errorf("backend lookup: %w", err)
+	}
+
+	if roles == nil {
+		roles = []string{}
+	}
+	if ents == nil {
+		ents = []string{}
+	}
+	// Seed the signing context from the credential's own claims so the
+	// claim-mapping sees the same input shape it saw at mint (email, idp,
+	// and any other minted claim). Then override the freshly-resolved
+	// authoritative claims and merge backend Lookup claims through the
+	// same guarded helper the mint path uses: mergeBackendClaims skips
+	// reservedMintClaims (incl. sub) and never overwrites an existing
+	// key, so a backend Lookup response can neither rebind identity
+	// (#140) nor bypass the internal role resolver, and re-projection
+	// stays faithful to mint for non-membership-only mappers (#203 quad
+	// DI-F1 / SEC-S1).
+	signingContext := jwt.MapClaims{}
+	maps.Copy(signingContext, ac)
+	signingContext["sub"] = subject
+	signingContext["roles"] = roles
+	signingContext["entitlements"] = ents
+	mergeBackendClaims(signingContext, backend)
+
+	projected, err := project(signingContext)
+	if err != nil {
+		return nil, fmt.Errorf("projection: %w", err)
+	}
+	if projected == nil {
+		return nil, errors.New("projection: no claims")
+	}
+	return &resolvedGrants{Projected: projected, Backend: backend}, nil
+}
+
+// cachedGrants reads key from the grant cache, under its own bounded
+// context.
+func (e *Exchanger) cachedGrants(reqCtx context.Context, key string) (*resolvedGrants, bool) {
+	ctx, cancel := context.WithTimeout(reqCtx, grantResolveTimeout)
+	defer cancel()
+	raw, found, _, err := e.grantCache.Get(ctx, key)
+	if err != nil || !found || raw == "" {
+		return nil, false
+	}
+	var grants resolvedGrants
+	if json.Unmarshal([]byte(raw), &grants) != nil || grants.Projected == nil {
+		return nil, false
+	}
+	return &grants, true
+}
+
+// cacheGrants writes grants under key, bounded but detached from the
+// request: the resolve may have outlived the bound (a slow Lookup), and a
+// singleflight leader's cancelled request must not fail the write for its
+// followers (#313 PERF-1).
+func (e *Exchanger) cacheGrants(reqCtx context.Context, key string, grants *resolvedGrants) {
+	payload, err := json.Marshal(grants)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), grantResolveTimeout)
+	defer cancel()
+	_ = e.grantCache.Set(ctx, key, string(payload), cache.WithTTL(jitteredGrantTTL()))
+}
+
+// grantKeyIgnoredClaims are the claims of a credential's context a cached
+// projection does not depend on: its timing and id, the grants the resolve
+// replaces, the marker, and the per-request snapshots the proxy adds later.
+var grantKeyIgnoredClaims = []string{
+	"exp", "iat", "nbf", "jti", "auth_time", "roles", "entitlements",
+	sign.ClaimGrantsWithheld, "headers", "cookies",
+}
+
+// grantCacheKey is the grant cache's key for a credential's context: the
+// generation, the subject, the client (a rule deriving a grant from it must
+// not hand one client's grants to another's session, #295), the kind and the
+// binding key (hashed, as it may be an email), which decide what the resolve
+// matches, and a hash of every other claim the projection reads, so two
+// credentials of one subject that a claimMappings rule reads differently
+// (auth_method, idp, email_verified, scope...) never share one (#313
+// INTEGRITY-6). Every part is quoted so no subject or client id can forge
+// another tuple's key. It reports false when the context cannot be hashed;
+// such a resolve is not cached.
+func grantCacheKey(gen string, ac AuthContext, bs BindingSubject) (string, bool) {
+	subject, _ := ac.GetSubject()
+	clientID, _ := ac[ClaimClientID].(string)
+	bindingKey := sha256.Sum256([]byte(bs.Key))
+	key := gen + "|" + strconv.Quote(subject) + "|" + strconv.Quote(clientID) +
+		"|" + strconv.Quote(string(bs.Kind)) + "|" + hex.EncodeToString(bindingKey[:8])
+
+	inputs := make(map[string]any, len(ac))
+	for k, v := range ac {
+		if !slices.Contains(grantKeyIgnoredClaims, k) {
+			inputs[k] = v
+		}
+	}
+	raw, err := json.Marshal(inputs) // map keys marshal sorted
+	if err != nil {
+		return key, false
+	}
+	sum := sha256.Sum256(raw)
+	return key + "|" + hex.EncodeToString(sum[:12]), true
+}
+
+// grantFailureTTL is how long a replica remembers a failed live resolve:
+// short, so a recovered backend is seen within seconds.
+const grantFailureTTL = 5 * time.Second
+
+// maxGrantFailures bounds the remembered failures. Past it, expired entries
+// are swept, and if none had expired the memory starts over.
+const maxGrantFailures = 10_000
+
+// grantFailures is one replica's memory of failed live resolves, by grant
+// cache key, and of when it last logged one at V(0). The zero value is ready
+// to use.
+type grantFailures struct {
+	mu         sync.Mutex
+	until      map[string]time.Time
+	lastLogged time.Time
+}
+
+// recent reports whether a resolve for key failed within grantFailureTTL.
+func (f *grantFailures) recent(key string, now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	until, ok := f.until[key]
+	return ok && now.Before(until)
+}
+
+// remember records a failed resolve for key.
+func (f *grantFailures) remember(key string, now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.until == nil {
+		f.until = map[string]time.Time{}
+	}
+	if _, ok := f.until[key]; !ok && len(f.until) >= maxGrantFailures {
+		for k, until := range f.until {
+			if !now.Before(until) {
+				delete(f.until, k)
+			}
+		}
+		if len(f.until) >= maxGrantFailures {
+			clear(f.until)
+		}
+	}
+	f.until[key] = now.Add(grantFailureTTL)
+}
+
+// shouldLog reports whether a failure may be logged at V(0): once per
+// grantFailureTTL per replica, so an outage is one line per window, not one
+// per request (#181).
+func (f *grantFailures) shouldLog(now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if now.Before(f.lastLogged.Add(grantFailureTTL)) {
 		return false
 	}
-	overlayScopedClaims(ac, projected, scope)
+	f.lastLogged = now
 	return true
 }
 

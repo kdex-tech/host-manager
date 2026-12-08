@@ -146,10 +146,12 @@ func (e *Exchanger) PATAuthContext(ctx context.Context, data *apitoken.TokenData
 	case data.JTI != "":
 		setClientID(jwt.MapClaims(ac), "pat:"+data.JTI)
 	}
-	if e.resolveLiveGrants(ctx, ac, bs, allGrants, e.config.Signer.Project) {
+	if backend, ok := e.resolveLiveGrants(ctx, ac, bs, allGrants, e.config.Signer.Project); ok {
 		// Resolved fresh, so a backend grant made since the PAT was minted
-		// applies (#138).
-		mergeBackendClaims(jwt.MapClaims(ac), e.ResolveSubjectClaims(data.Subject))
+		// applies (#138). The claims are the ones the resolve's Lookup
+		// returned (cached with its grants), so one request does one
+		// Lookup, and its profile and grants agree.
+		mergeBackendClaims(jwt.MapClaims(ac), backend)
 	}
 	return ac, nil
 }

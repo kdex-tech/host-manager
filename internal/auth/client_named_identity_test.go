@@ -195,8 +195,6 @@ func TestRefreshSessionGrants_GuardPrecedesTheGrantCache(t *testing.T) {
 	ex, err := NewExchanger(context.Background(), *cfg, cm, newRoleBindingScopeProvider(t, clientNamed), nil)
 	require.NoError(t, err)
 	require.NotNil(t, ex.grantCache)
-	key := ex.grantGeneration(context.Background()) + "|" + clientNamed
-	require.NoError(t, ex.grantCache.Set(context.Background(), key, `{"roles":["acme-admin"],"entitlements":["page::read"]}`))
 
 	// A User session: a session of any other kind keeps its frozen claims
 	// and never reaches the guard (TestRefreshSessionGrants_FutureKindGainsNoUserBinding).
@@ -204,6 +202,13 @@ func TestRefreshSessionGrants_GuardPrecedesTheGrantCache(t *testing.T) {
 		"sub": clientNamed, ClaimSubjectKind: "User",
 		"scope": "openid roles entitlements", "roles": []any{}, "entitlements": []any{},
 	}
+	// Plant the grants a binding of that name would cache, under the key
+	// the live resolve would read: the refusal never reaches the cache.
+	key, ok := grantCacheKey(currentGeneration(t, ex, context.Background()), ac,
+		BindingSubject{Key: clientNamed, Kind: v1alpha1.SubjectKindUser})
+	require.True(t, ok)
+	require.NoError(t, ex.grantCache.Set(context.Background(), key,
+		`{"projected":{"roles":["acme-admin"],"entitlements":["page::read"]}}`))
 	cfg.refreshSessionGrants(context.Background(), ac, ex)
 
 	assert.Empty(t, ac["roles"])

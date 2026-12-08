@@ -36,15 +36,15 @@ func TestGrantGenerationRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
 	// Absent generation is the empty sentinel.
-	require.Equal(t, "", ex.grantGeneration(ctx))
+	require.Equal(t, "", currentGeneration(t, ex, ctx))
 
 	ex.BumpGrantGeneration(ctx)
-	first := ex.grantGeneration(ctx)
+	first := currentGeneration(t, ex, ctx)
 	require.NotEqual(t, "", first)
 
 	// A nil exchanger / nil cache must be safe and return the sentinel.
 	var nilEx *Exchanger
-	require.Equal(t, "", nilEx.grantGeneration(ctx))
+	require.Equal(t, "", currentGeneration(t, nilEx, ctx))
 	nilEx.BumpGrantGeneration(ctx) // must not panic
 }
 
@@ -506,9 +506,9 @@ func TestBumpGrantGenerationProducesUniqueTokens(t *testing.T) {
 	ctx := context.Background()
 
 	ex.BumpGrantGeneration(ctx)
-	g1 := ex.grantGeneration(ctx)
+	g1 := currentGeneration(t, ex, ctx)
 	ex.BumpGrantGeneration(ctx)
-	g2 := ex.grantGeneration(ctx)
+	g2 := currentGeneration(t, ex, ctx)
 	require.NotEmpty(t, g1)
 	require.NotEmpty(t, g2)
 	require.NotEqual(t, g1, g2)
@@ -520,9 +520,9 @@ func TestBumpGrantGenerationProducesUniqueTokens(t *testing.T) {
 	bare := &Exchanger{grantGenCache: newUncycledCache(cm, "session-grant-gen", grantGenTTL)}
 	require.Equal(t, "", bare.grantGenNonce)
 	bare.BumpGrantGeneration(ctx)
-	f1 := bare.grantGeneration(ctx)
+	f1 := currentGeneration(t, bare, ctx)
 	bare.BumpGrantGeneration(ctx)
-	f2 := bare.grantGeneration(ctx)
+	f2 := currentGeneration(t, bare, ctx)
 	require.NotEmpty(t, f1)
 	require.NotEqual(t, f1, f2)
 }
@@ -552,4 +552,12 @@ func TestRefreshSessionGrants_FutureKindGainsNoUserBinding(t *testing.T) {
 	roles, err := user.GetRoles()
 	require.NoError(t, err)
 	assert.Equal(t, []string{"user-role"}, roles, "control: a User session gains it")
+}
+
+// currentGeneration is ex's grant generation, which must be readable.
+func currentGeneration(t *testing.T, ex *Exchanger, ctx context.Context) string {
+	t.Helper()
+	gen, ok := ex.grantGeneration(ctx)
+	require.True(t, ok, "the generation is readable")
+	return gen
 }

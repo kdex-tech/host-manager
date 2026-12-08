@@ -90,8 +90,9 @@ type Exchanger struct {
 	// PAT/OAuth calls from one subject doesn't hit the backend every time. Short
 	// TTL keeps grants fresh (the point of #138). Keyed by subject.
 	subjectResolveCache cache.Cache
-	// grantCache memoizes projected browser-session grants (#203), keyed by
-	// "<generation>|<quoted subject>|<quoted client_id>" (#295). grantGenCache holds the current generation
+	// grantCache memoizes projected live grants (#203, #313), keyed by
+	// grantCacheKey (the generation, the credential and a hash of the claims
+	// its projection reads). grantGenCache holds the current generation
 	// token; a membership mutation bumps it so stale-generation entries are
 	// naturally missed. Both are shared (Valkey) so invalidation is fleet-wide.
 	grantCache    cache.Cache
@@ -108,7 +109,10 @@ type Exchanger struct {
 	// Zero-value singleflight.Group is ready to use. It coalesces within this
 	// process only — a fan-out landing on multiple replicas still resolves once
 	// per replica, acceptable because each resolve is cheap and idempotent.
-	grantGroup      singleflight.Group
+	grantGroup singleflight.Group
+	// grantFailures remembers this replica's failed live resolves briefly,
+	// so an outage costs one Lookup and one log line per window (#313).
+	grantFailures   grantFailures
 	maxSessionAge   time.Duration
 	sp              InternalIdentityProvider
 	eventDispatcher *EventDispatcher
@@ -620,7 +624,13 @@ func (e *Exchanger) ResolveSubjectClaims(subject string) jwt.MapClaims {
 		return nil
 	}
 	if e.subjectResolveCache != nil {
-		if raw, found, _, err := e.subjectResolveCache.Get(context.Background(), subject); err == nil && found && raw != "" {
+		// Bounded, as the live grant resolve's cache calls are, so a slow
+		// shared cache degrades this to a Lookup rather than stalling the
+		// caller (#313 PERF-3).
+		ctx, cancel := context.WithTimeout(context.Background(), grantResolveTimeout)
+		raw, found, _, err := e.subjectResolveCache.Get(ctx, subject)
+		cancel()
+		if err == nil && found && raw != "" {
 			var claims jwt.MapClaims
 			if json.Unmarshal([]byte(raw), &claims) == nil {
 				return claims
@@ -638,10 +648,18 @@ func (e *Exchanger) ResolveSubjectClaims(subject string) jwt.MapClaims {
 	// partial merge of the healthy lookups — fail-closed (fewer claims, never
 	// more). If a multi-lookup deployment ever ships, route this path through the
 	// best-effort ResolveClaims instead of ResolveSubjectClaimsLive to restore the merge.
-	claims, _ := e.ResolveSubjectClaimsLive(subject)
-	if e.subjectResolveCache != nil && len(claims) > 0 {
-		if payload, err := json.Marshal(claims); err == nil {
-			_ = e.subjectResolveCache.Set(context.Background(), subject, string(payload))
+	claims, err := e.ResolveSubjectClaimsLive(subject)
+	// A successful answer is cached, an empty one too, so a subject with no
+	// backend claims is not looked up on every call (#313 PERF-3); a failed
+	// Lookup is not, so the next call retries it.
+	if e.subjectResolveCache != nil && err == nil {
+		if claims == nil {
+			claims = jwt.MapClaims{}
+		}
+		if payload, merr := json.Marshal(claims); merr == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), grantResolveTimeout)
+			_ = e.subjectResolveCache.Set(ctx, subject, string(payload))
+			cancel()
 		}
 	}
 	return claims
