@@ -441,10 +441,9 @@ func (e *Exchanger) cacheGrants(reqCtx context.Context, key string, grants *reso
 // grantKeyIgnoredClaims are the claims of a credential's context a cached
 // projection does not depend on: its timing and id, the grants the resolve
 // replaces, the marker, and the per-request snapshots the proxy adds later.
-var grantKeyIgnoredClaims = []string{
-	"exp", "iat", "nbf", "jti", "auth_time", "roles", "entitlements",
-	sign.ClaimGrantsWithheld, "headers", "cookies",
-}
+var grantKeyIgnoredClaims = slices.Concat([]string{
+	"exp", "iat", "nbf", "jti", "auth_time", sign.ClaimGrantsWithheld, "headers", "cookies",
+}, grantClaims)
 
 // grantCacheKey is the grant cache's key for a credential's context: the
 // generation, the subject, the client (a rule deriving a grant from it must
@@ -540,8 +539,9 @@ func (f *grantFailures) shouldLog(now time.Time) bool {
 // nothing later adds one back: no claimMappings run (EnrichAuthContext, a
 // FAT's Project) and no backend claim.
 func clearGrants(ac AuthContext) {
-	ac["roles"] = []string{}
-	ac["entitlements"] = []string{}
+	for _, claim := range grantClaims {
+		ac[claim] = []string{}
+	}
 	ac[sign.ClaimGrantsWithheld] = true
 }
 
@@ -555,15 +555,16 @@ func GrantsWithheld(ac AuthContext) bool {
 // projected values, but only for a claim scope allows, so the live resolve
 // can only narrow to what the credential was scoped for, never widen it.
 //
-// It intentionally overlays ONLY roles/entitlements — the only claims the
-// live resolve derives. The other scope-controlled families (email, profile)
-// stay exactly as the token carried them; those were already scope-confined
-// at mint by sign.confineByScope, so re-confining them here would be
-// redundant. If a future scope-controlled family is added to confineByScope,
-// it must be considered here too (#203 DRY-1).
+// It intentionally overlays ONLY the grant claims (sign.GrantClaims) — the
+// only claims the live resolve derives. The other scope-controlled families
+// (email, profile) stay exactly as the token carried them; those were
+// already scope-confined at mint by sign.confineByScope, so re-confining
+// them here would be redundant. The overlay, clearGrants and the signer's
+// grant strip share sign.GrantClaims, so a new grant family is added there
+// once (#313 DRY-5).
 func overlayScopedClaims(ac AuthContext, projected jwt.MapClaims, scope grantScope) {
 	delete(ac, sign.ClaimGrantsWithheld)
-	for _, claim := range []string{"roles", "entitlements"} {
+	for _, claim := range grantClaims {
 		delete(ac, claim)
 		if scope.allows(claim) {
 			if v, ok := projected[claim]; ok {

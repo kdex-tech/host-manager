@@ -357,13 +357,15 @@ func TestSigner_Project_CompactsDominatedEntitlements(t *testing.T) {
 	assert.Equal(t, []string{"pages:*:read", "functions::read"}, p["entitlements"])
 }
 
-// TestSigner_SignScoped_ConfinesScopeControlledClaims pins that SignScoped
-// strips scope-controlled claim families absent from grantedScopes AFTER the
-// mapper runs. The mapper here injects into entitlements from an arbitrary,
-// NON-extra_grants source claim (custom_grants) — proving confinement is
-// generic over any ClaimMappings effect, not coupled to a known source claim.
-// See kdex-tech/host-manager#140.
-func TestSigner_SignScoped_ConfinesScopeControlledClaims(t *testing.T) {
+// TestSigner_SignIdentity_ConfinesScopeControlledClaims pins that
+// SignIdentity strips scope-controlled claim families absent from
+// grantedScopes AFTER the mapper runs. The mapper here injects into
+// entitlements from an arbitrary, NON-extra_grants source claim
+// (custom_grants) — proving confinement is generic over any ClaimMappings
+// effect, not coupled to a known source claim. See
+// kdex-tech/host-manager#140. The grant claims are never signed, even when
+// their scopes are granted (#313).
+func TestSigner_SignIdentity_ConfinesScopeControlledClaims(t *testing.T) {
 	s := testSignerWithMapper(t, []dmapper.MappingRule{{
 		SourceExpression: `(has(self.entitlements) ? self.entitlements : []) + (has(self.custom_grants) ? self.custom_grants : [])`,
 		TargetPropPath:   "entitlements",
@@ -385,17 +387,17 @@ func TestSigner_SignScoped_ConfinesScopeControlledClaims(t *testing.T) {
 	}{
 		{"entitlements denied strips mapper-injected grant", []string{"openid"},
 			map[string]bool{"entitlements": false, "email": false, "roles": false, "name": false}},
-		{"entitlements granted keeps grant", []string{"openid", "entitlements"},
-			map[string]bool{"entitlements": true}},
-		{"email+roles granted, entitlements denied", []string{"email", "roles"},
-			map[string]bool{"email": true, "roles": true, "entitlements": false}},
+		{"entitlements granted still signs no grant", []string{"openid", "entitlements"},
+			map[string]bool{"entitlements": false}},
+		{"email+roles granted, no grant signed", []string{"email", "roles"},
+			map[string]bool{"email": true, "roles": false, "entitlements": false}},
 		{"profile granted keeps name", []string{"profile"},
 			map[string]bool{"name": true, "entitlements": false}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := maps.Clone(base)
-			tok, err := s.SignScoped(c, tt.grantedScopes)
+			tok, err := s.SignIdentity(c, tt.grantedScopes)
 			require.NoError(t, err)
 			parsed, _, err := jwt.NewParser(jwt.WithoutClaimsValidation()).ParseUnverified(tok, jwt.MapClaims{})
 			require.NoError(t, err)

@@ -2143,7 +2143,7 @@ var reservedMintClaims = func() map[string]struct{} {
 
 // grantClaims are the claims the mint resolves for a subject at every mint
 // (KDexRoleBindings, backend lookups): never an identity a session carries.
-var grantClaims = []string{"roles", "entitlements"}
+var grantClaims = sign.GrantClaims()
 
 // isMintOwnedClaim reports whether claim is the mint's (reservedMintClaims)
 // or a grant (grantClaims). Such a claim is no role-binding key: applyOIDC
@@ -2212,7 +2212,7 @@ func (e *Exchanger) findInternalWithSource(subject, password string) (jwt.MapCla
 //
 // The merge reuses mergeBackendClaims (skips reservedMintClaims, never overwrites
 // an existing claim), so a backend response can neither rebind identity nor bypass
-// the internal role resolver; the subsequent SignScoped -> Project runs the host
+// the internal role resolver; the subsequent SignIdentity -> Project runs the host
 // ClaimMappings over the enriched context, folding a provisioned custom claim into
 // entitlements exactly as subjectSigningContext does for the refresh/authcode
 // mints. ResolveSubjectClaims is the cached, fail-to-role-only resolve, so a Lookup
@@ -2276,8 +2276,8 @@ func applyScopeFilter(signingContext jwt.MapClaims, requestedScope string, defau
 func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims AuthorizationCodeClaims) (TokenSet, error) {
 	// Resolve the subject's static roles/entitlements AND fresh data-driven
 	// backend claims, then fold both into the signing context pre-attenuation
-	// (#140). Scope confinement of entitlements/roles happens post-mapper in
-	// SignScoped, so a ClaimMappings-injected grant is governed by scope too.
+	// (#140). The access token carries no grant claims (SignIdentity, #313):
+	// its scope governs which grants the host resolves live for it.
 	// The subject is an input here, so it is known before anything can fail.
 	// Mint failures (resolver down, signer misconfigured) are precisely the
 	// ones worth attributing. See kdex-tech/host-manager#158.
@@ -2322,7 +2322,7 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 	setClientID(signingContext, claims.ClientID)
 	// The same replay and merge the refresh rotation runs, so a ClaimMappings
 	// rule reading `email` sees it on an MCP client's token too (#311). The
-	// replay is NOT confined by the granted scope: confinement (SignScoped)
+	// replay is NOT confined by the granted scope: confinement (SignIdentity)
 	// strips the standard claim families a token carries, not the mapper's
 	// inputs, so a rule that copies `email` into a custom claim emits it on a
 	// token granted no `email` scope. The OIDC login's mapper sees `email` the
@@ -2397,7 +2397,7 @@ func (e *Exchanger) mintTokensFromCode(ctx context.Context, claims Authorization
 //
 // The second return value is the re-resolved signing context (roles,
 // entitlements, backend/IdP claims -- the same jwt.MapClaims passed to
-// SignScoped for the returned TokenSet's access token), nil on error. It
+// SignIdentity for the returned TokenSet's access token), nil on error. It
 // exists so RedeemRefreshToken can build a rich session-refresh event
 // payload (loginPayload) out of the SAME re-resolved grant that was actually
 // minted, rather than the stale RefreshTokenClaims snapshot -- see the

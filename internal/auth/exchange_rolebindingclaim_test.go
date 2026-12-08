@@ -364,9 +364,10 @@ func newAuthCodeRBCExchanger(t *testing.T, cacheName string, refreshTTL time.Dur
 }
 
 // rbcAuthCode mints an authorization code for rbcOpaqueSub carrying
-// idpClaims. "roles" must be requested: SignScoped strips the `roles` claim
-// unless the granted scope includes it (sign.go), independent of
-// role-binding resolution.
+// idpClaims. "roles" must be requested: the token's scope decides whether
+// it acts with roles at all (the live resolve's jwtGrantScope; the token
+// itself carries none, SignIdentity, #313), independent of role-binding
+// resolution.
 func rbcAuthCode(t *testing.T, ex *Exchanger, idpClaims jwt.MapClaims) string {
 	t.Helper()
 	code, err := ex.CreateAuthorizationCode(context.Background(), AuthorizationCodeClaims{
@@ -467,7 +468,7 @@ func TestAuthCodeRefresh_DoesNotReplaySessionGrants(t *testing.T) {
 //
 // In production (oauth2.go AuthorizeHandler), IDPClaims is a snapshot of the
 // SESSION token's claims (authCodeIdentityClaims(jwt.MapClaims(authCtx))), and that
-// session token was itself minted by a real login via SignScoped, which runs
+// session token was itself minted by a real login via SignIdentity, which runs
 // sign.Signer.Project. Project's custom-claim whitelist historically allow-
 // listed "email" but not "email_verified", so the session token -- and thus
 // the auth code's IDPClaims snapshot taken from it -- NEVER carried
@@ -482,7 +483,7 @@ func TestAuthCodeRefresh_DoesNotReplaySessionGrants(t *testing.T) {
 // building IDPClaims:
 //  1. ExchangeToken performs a real OIDC login (via the "rbc:" mock-IdP escape
 //     hatch) and mints the SESSION access token exactly as production does
-//     (SignScoped -> sign.Project/confineByScope).
+//     (SignIdentity -> sign.Project/confineByScope).
 //  2. That session token is decoded, exactly as the auth middleware would, to
 //     build the request's AuthContext.
 //  3. The REAL AuthorizeHandler (not a hand-built AuthorizationCodeClaims)
@@ -503,7 +504,7 @@ func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testin
 	require.True(t, f.cfg.OIDC.RequireEmailVerified, "precondition: exercising the DEFAULT secure config")
 
 	// Step 1: a REAL OIDC login mints the session access token exactly as
-	// production does -- ExchangeToken -> SignScoped -> sign.Project /
+	// production does -- ExchangeToken -> SignIdentity -> sign.Project /
 	// confineByScope. Role resolution inside ExchangeToken itself reads the
 	// RAW (pre-projection) id_token claims, so this step alone would already
 	// grant the role; the defect is downstream, in what the MINTED token
@@ -513,8 +514,9 @@ func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testin
 	// Steps 2-3: the session token, decoded as the auth middleware would,
 	// drives the REAL /-/authorize handler -- no hand-built
 	// AuthorizationCodeClaims anywhere in this test. "roles" must be
-	// requested: SignScoped strips the `roles` claim unless the granted scope
-	// includes it, independent of role-binding resolution.
+	// requested: the token's scope decides whether it acts with roles at all
+	// (the token itself carries none, #313), independent of role-binding
+	// resolution.
 	code := f.authorize(t, sessionTS.AccessToken, "openid roles")
 
 	// Step 4: redeem the code exactly as the token endpoint does, then

@@ -337,7 +337,7 @@ func TestMintTokensFromSubject_MarksItsOwnInfrastructureFailures(t *testing.T) {
 	ex := newRotationTestExchanger(t)
 
 	// Same idiom as TestRedeemAuthorizationCode_SignFailureIsServerError:
-	// a real signer of a key type SignScoped does not handle.
+	// a real signer of a key type SignIdentity does not handle.
 	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	badCS := crypto.Signer(edPriv)

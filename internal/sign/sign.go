@@ -547,32 +547,30 @@ func (s *Signer) Sign(signingContext jwt.MapClaims) (string, error) {
 	return s.SignProjected(projected)
 }
 
-// SignScoped is Sign with OAuth scope confinement: it projects the context
-// (which runs the ClaimMappings mapper and Compact), removes the scope-controlled
-// claim families absent from grantedScopes, then signs. Confinement runs AFTER
-// the mapper, so a ClaimMappings rule that injects into a scope-controlled family
-// cannot smuggle it into a token whose scope did not grant it — regardless of
-// which source claim the rule reads. The host's own subject mints use
-// SignIdentity, which confines the same way. See kdex-tech/host-manager#140.
-func (s *Signer) SignScoped(signingContext jwt.MapClaims, grantedScopes []string) (string, error) {
-	projected, err := s.Project(signingContext)
-	if err != nil {
-		return "", err
-	}
-	confineByScope(projected, grantedScopes)
-	return s.SignProjected(projected)
-}
-
-// grantClaims are the claims a host identity token never carries: the
-// host resolves them per request instead (#313).
+// grantClaims are the grant claim families: what a host identity token
+// never carries, as the host resolves them per request instead (#313).
 var grantClaims = []string{"roles", "entitlements"}
 
+// GrantClaims returns a copy of the grant claim families (roles,
+// entitlements): the claims a host identity token never carries, the live
+// resolve overlays and a failed one clears, and the OAuth scopes of the same
+// names govern. One list, so a new family is added in one place.
+func GrantClaims() []string {
+	return slices.Clone(grantClaims)
+}
+
 // SignIdentity signs a token the host itself accepts (its own audience) or
-// an id_token: SignScoped without the grant claims. A grant claim's size
-// grows with the subject's grants, and a session cookie has a 4 KB ceiling,
-// so the host resolves roles and entitlements live on every request
-// instead. The signing context still holds them, so the mapper derives its
-// other outputs as before. See kdex-tech/host-manager#313.
+// an id_token, with OAuth scope confinement and without the grant claims.
+// It projects the context (which runs the ClaimMappings mapper and Compact),
+// removes the scope-controlled claim families absent from grantedScopes,
+// then the grant claims, then signs. Confinement runs AFTER the mapper, so a
+// ClaimMappings rule that injects into a scope-controlled family cannot
+// smuggle it into a token whose scope did not grant it, whatever source
+// claim the rule reads (#140). A grant claim's size grows with the subject's
+// grants, and a session cookie has a 4 KB ceiling, so the host resolves
+// roles and entitlements live on every request instead. The signing context
+// still holds them, so the mapper derives its other outputs as before. See
+// kdex-tech/host-manager#313.
 func (s *Signer) SignIdentity(signingContext jwt.MapClaims, grantedScopes []string) (string, error) {
 	projected, err := s.Project(signingContext)
 	if err != nil {

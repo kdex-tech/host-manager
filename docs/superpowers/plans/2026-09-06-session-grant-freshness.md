@@ -1,5 +1,7 @@
 # Session-Grant Freshness Implementation Plan
 
+> **Superseded in part by kdex-tech/host-manager#313.** This is the historical #203 plan. Its fail-open posture ("resolve failures fail open to the frozen token") no longer holds: host-audience tokens carry no `roles` or `entitlements`, every credential (cookie, bearer JWT, PAT) resolves its grants live, and a failed resolve leaves the request anonymous, with no claimMappings rule able to add a grant back. Read the code (`internal/auth/session_grants.go`) for the current behaviour.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make a browser (cookie) session reflect a membership/role grant or revocation on its **next** request, without a re-login, kept fleet-safe by a shared grant cache invalidated by a coarse generation epoch.
