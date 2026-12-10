@@ -495,10 +495,8 @@ func contextualPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) map[string]
 					continue // 3 segments or fewer, or opaque: binds nothing here
 				}
 				n := len(parts)
-				// The context name ends at the LAST '@', as entitlements
-				// splits it.
 				for _, seg := range parts[1 : n-2] {
-					add(seg[:strings.LastIndex(seg, "@")])
+					add(contextName(seg))
 				}
 				add(parts[n-2])
 			}
@@ -527,11 +525,11 @@ func mixedFormPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) []string {
 	for _, req := range reqs {
 		for _, list := range req {
 			for _, s := range list {
-				parts := strings.Split(s, ":")
-				if len(parts) != 3 {
+				sh := parseShape(s)
+				if sh.kind != shapePlain {
 					continue
 				}
-				key := placeholderKey(parts[1])
+				key := placeholderKey(sh.name)
 				if _, both := contextual[key]; key == "" || !both || slices.Contains(mixed, key) {
 					continue
 				}
@@ -552,40 +550,107 @@ func placeholderKey(name string) string {
 	return ""
 }
 
+// The entitlements library exposes no parse accessor (entitlements#11), so
+// host-manager mirrors its parse. The mirrors are parseShape, contextualParts,
+// contextName and placeholderKey here, which the binder (contextualPlaceholders,
+// mixedFormPlaceholders, splitContextualLeaf), the catalog and /-/check
+// (hasWildcardContextOrName) build on; mint_token's hasDestructiveVerb keeps
+// its own last-segment verb read (see its parity pin).
+// contextual_parse_parity_test.go pins every one of them to the library.
+
+// shapeKind is how the library parses an entitlement or requirement string.
+type shapeKind int
+
+const (
+	// shapeOpaque: no ':', or 4+ segments not in the contextual form.
+	shapeOpaque shapeKind = iota
+	// shapePlain: <resource>:<verb> or <resource>:<name>:<verb>.
+	shapePlain
+	// shapeContextual: <ctx>:<name>@...@<resource>:<name>:<verb>.
+	shapeContextual
+)
+
+// entitlementShape is a string split as the library parses it.
+type entitlementShape struct {
+	kind shapeKind
+	// chain is everything before the leaf triple, verbatim (contextual only),
+	// e.g. "tenants:t1@vector_stores:vs_x".
+	chain string
+	// resource, name and verb are the leaf triple (structured only). A
+	// 2-segment string's name is "", the wildcard.
+	resource, name, verb string
+}
+
+// parseShape splits s as the library parses it. It does not validate.
+func parseShape(s string) entitlementShape {
+	if !strings.Contains(s, ":") {
+		return entitlementShape{}
+	}
+	parts := strings.Split(s, ":")
+	switch len(parts) {
+	case 2:
+		return entitlementShape{kind: shapePlain, resource: parts[0], verb: parts[1]}
+	case 3:
+		return entitlementShape{kind: shapePlain, resource: parts[0], name: parts[1], verb: parts[2]}
+	}
+	if !isContextualParts(parts) {
+		return entitlementShape{}
+	}
+	n := len(parts)
+	last := parts[n-3]
+	ctx := contextName(last)
+	return entitlementShape{
+		kind:     shapeContextual,
+		chain:    strings.Join(parts[:n-3], ":") + ":" + ctx, // n >= 4
+		resource: last[len(ctx)+1:],
+		name:     parts[n-2],
+		verb:     parts[n-1],
+	}
+}
+
 // contextualParts splits s on ':' and reports whether it has the shape
-// entitlements parses as contextual: 4+ segments, every middle segment
-// carrying an '@'. A 4+ segment string with a middle lacking '@' is opaque to
-// entitlements. The library exposes no parse accessor (entitlements#11), so
-// this mirrors its splitContexts and is the one place host-manager does.
+// entitlements parses as contextual (isContextualParts).
 func contextualParts(s string) ([]string, bool) {
 	parts := strings.Split(s, ":")
-	n := len(parts)
-	if n < 4 {
+	if !isContextualParts(parts) {
 		return nil, false
-	}
-	for _, seg := range parts[1 : n-2] {
-		if !strings.Contains(seg, "@") {
-			return nil, false
-		}
 	}
 	return parts, true
 }
 
+// isContextualParts mirrors the library's splitContexts predicate over s split
+// on ':': 4+ segments, every middle segment carrying an '@'. A 4+ segment
+// string with a middle lacking '@' is opaque to entitlements.
+func isContextualParts(parts []string) bool {
+	n := len(parts)
+	if n < 4 {
+		return false
+	}
+	for _, seg := range parts[1 : n-2] {
+		if !strings.Contains(seg, "@") {
+			return false
+		}
+	}
+	return true
+}
+
+// contextName is the context name of a contextual middle segment
+// <name>@<resource>: everything before the LAST '@', as the library splits it
+// (a resource never contains '@', so a name may). seg must contain an '@'.
+func contextName(seg string) string {
+	return seg[:strings.LastIndex(seg, "@")]
+}
+
 // splitContextualLeaf splits a contextual entitlement into its context chain
 // (everything before the leaf triple, verbatim, e.g.
-// "tenants:t1@vector_stores:vs_x") and its leaf resource, name and verb. The
-// leaf resource follows the LAST '@' of the last middle segment, as
-// entitlements splits it. ok is false when s is not contextual.
+// "tenants:t1@vector_stores:vs_x") and its leaf resource, name and verb (see
+// parseShape). ok is false when s is not contextual.
 func splitContextualLeaf(s string) (chain, resource, name, verb string, ok bool) {
-	parts, ok := contextualParts(s)
-	if !ok {
+	sh := parseShape(s)
+	if sh.kind != shapeContextual {
 		return "", "", "", "", false
 	}
-	n := len(parts)
-	last := parts[n-3]
-	at := strings.LastIndex(last, "@")
-	chain = strings.Join(parts[:n-3], ":") + ":" + last[:at] // n >= 4
-	return chain, last[at+1:], parts[n-2], parts[n-1], true
+	return sh.chain, sh.resource, sh.name, sh.verb, true
 }
 
 // canonicalizeContextual replaces each contextual key's bound value with

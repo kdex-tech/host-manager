@@ -163,7 +163,7 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 			// ValidateEntitlement accepts a 4+-part string only in contextual
 			// form; any other shape is too_many_segments.
 			var holds bool
-			if hasWildcardContextOrName(parts) {
+			if hasWildcardContextOrName(check) {
 				holds = dominates(check)
 			} else {
 				holds = checker.HoldsScopeParsed(parsedUserEntitlements, check)
@@ -188,15 +188,20 @@ func isWildcardName(name string) bool {
 	return name == "" || name == "*"
 }
 
-// hasWildcardContextOrName reports whether a contextual check, split on ':',
-// spells a wildcard resourceName or context name. Each middle segment is
-// <ctxName>@<resource>, split at the LAST '@' as the library does.
-func hasWildcardContextOrName(parts []string) bool {
+// hasWildcardContextOrName reports whether a contextual check spells a
+// wildcard resourceName or context name, by the binder's mirror of the
+// library's parse (contextualParts, contextName). False when check is not
+// contextual.
+func hasWildcardContextOrName(check string) bool {
+	parts, ok := contextualParts(check)
+	if !ok {
+		return false
+	}
 	if isWildcardName(parts[len(parts)-2]) {
 		return true
 	}
 	for _, seg := range parts[1 : len(parts)-2] {
-		if at := strings.LastIndex(seg, "@"); at >= 0 && isWildcardName(seg[:at]) {
+		if isWildcardName(contextName(seg)) {
 			return true
 		}
 	}

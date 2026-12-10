@@ -120,20 +120,13 @@ func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]s
 		if entitlements.ValidateRequirement(req) != nil {
 			return
 		}
-		parts := strings.Split(req, ":")
-		switch len(parts) {
-		case 1:
+		// ValidateRequirement admits 4+ segments only in the contextual
+		// shape, so an opaque string here is a 1-segment scope.
+		switch sh := parseShape(req); sh.kind {
+		case shapeOpaque:
 			scopes[req] = struct{}{}
-		case 2:
-			addPair(parts[0], parts[1])
-		case 3:
-			addPair(parts[0], parts[2])
 		default:
-			// ValidateRequirement admits 4+ segments only in the contextual
-			// shape.
-			if _, resource, _, verb, ok := splitContextualLeaf(req); ok {
-				addPair(resource, verb)
-			}
+			addPair(sh.resource, sh.verb)
 		}
 	}
 
