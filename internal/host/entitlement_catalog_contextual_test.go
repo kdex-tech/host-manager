@@ -27,7 +27,8 @@ func securedGet(route string, reqs ...string) ko.PathInfo {
 // when held is nil.
 func rawCatalog(t *testing.T, paths map[string]ko.PathInfo, held []string) string {
 	t.Helper()
-	hh := &HostHandler{log: logr.Discard(), authChecker: auth.NewAuthorizationChecker(nil, logr.Discard()), registeredPaths: paths}
+	hh := &HostHandler{log: logr.Discard(), authChecker: auth.NewAuthorizationChecker(nil, logr.Discard())}
+	publishPaths(hh, paths)
 	mux := http.NewServeMux()
 	hh.entitlementCatalogHandler(mux, map[string]ko.PathInfo{})
 	target := entitlementCatalogPath

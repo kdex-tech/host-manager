@@ -541,6 +541,10 @@ func mixedFormPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) []string {
 	return mixed
 }
 
+// verbAll is the verb the library's Dominates lets a held grant use for
+// every verb.
+const verbAll = "all"
+
 // bindingFault is why a route's binding was refused at build
 // (KDexFunctionHandler.invalidBindings): the reasons, joined, and the
 // placeholder keys involved, if any.

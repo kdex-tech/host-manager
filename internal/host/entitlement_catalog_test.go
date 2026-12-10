@@ -89,6 +89,9 @@ func catalogFixture(t *testing.T) *http.ServeMux {
 	}
 	mux := http.NewServeMux()
 	paths := map[string]ko.PathInfo{}
+	// Publish the literal's paths the production way, so the catalog's
+	// declared set is derived from them.
+	publishPaths(hh, hh.registeredPaths)
 	hh.entitlementCatalogHandler(mux, paths)
 	assert.Contains(t, paths, entitlementCatalogPath, "the catalog must appear in /-/openapi")
 	return mux

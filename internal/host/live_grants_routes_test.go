@@ -143,6 +143,9 @@ func newLiveRoutesFixtureWith(t *testing.T, o liveRoutesOptions) *liveRoutesFixt
 			},
 		},
 	}
+	// Publish the literal's paths the production way, so the catalog's
+	// declared set is derived from them.
+	publishPaths(hh, hh.registeredPaths)
 	return &liveRoutesFixture{hh: hh, cfg: cfg, ex: ex, tm: tm, jwt: token, pat: pat, fat: fat}
 }
 

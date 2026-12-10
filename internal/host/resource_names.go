@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -125,7 +126,7 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			return
 		}
 		// An empty context is no context, as an empty q or verb is.
-		listingCtx := query.Get("context")
+		listingCtx, ctxResource, ctxName := query.Get("context"), "", ""
 		if len(query["context"]) > 1 {
 			http.Error(w, "context must be given once", http.StatusBadRequest)
 			return
@@ -134,7 +135,7 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 		var result resourceNamesPage
 		if slices.Contains(hostNativeResources, resource) {
 			if listingCtx != "" {
-				if _, err := parseListingContext(listingCtx); err != nil {
+				if _, _, err := parseListingContext(listingCtx); err != nil {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
 				}
@@ -149,10 +150,11 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			result = page
 		} else {
 			hh.mu.RLock()
-			route, contexts, err := listingRoute(hh.registeredPaths, resource)
+			listing := hh.publishedLocked().listings[resource]
 			hh.mu.RUnlock()
-			if err != nil {
-				log.Error(err, "resource listing is misconfigured", "resource", resource)
+			route, contexts := listing.route, listing.contexts
+			if listing.err != nil {
+				log.Error(listing.err, "resource listing is misconfigured", "resource", resource)
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				return
 			}
@@ -163,8 +165,8 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			// The resource exists; only now is its context judged, so an
 			// unknown resource is a 404 whatever its context says.
 			if listingCtx != "" {
-				ctxResource, err := parseListingContext(listingCtx)
-				if err != nil {
+				var err error
+				if ctxResource, ctxName, err = parseListingContext(listingCtx); err != nil {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
 				}
@@ -205,7 +207,7 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			// (a canonical name and the bare verb keep it that shape).
 			candidates, prefix := heldForResource(held, resource), resource+":"
 			if listingCtx != "" {
-				candidates, prefix = heldForContext(held, resource), listingCtx+"@"+resource+":"
+				candidates, prefix = heldForContext(held, resource, ctxResource, ctxName, verb), listingCtx+"@"+resource+":"
 			}
 			result.Items = slices.DeleteFunc(result.Items, func(n resourceName) bool {
 				_, ok := entitlements.VerifyAttenuation(candidates, []string{prefix + n.Name + ":" + verb})
@@ -332,11 +334,17 @@ func heldForResource(held []string, resource string) []string {
 	prefix := resource + ":"
 	var out []string
 	for _, h := range held {
-		if strings.HasPrefix(h, prefix) && strings.Count(h, ":") <= 2 {
+		if contextlessOn(h, prefix) {
 			out = append(out, h)
 		}
 	}
 	return out
+}
+
+// contextlessOn reports whether h is a 2- or 3-segment grant on the resource
+// whose prefix ("<resource>:") is given.
+func contextlessOn(h, prefix string) bool {
+	return strings.HasPrefix(h, prefix) && strings.Count(h, ":") <= 2
 }
 
 // hostNativeNames returns the names of a host-native resource the caller
@@ -458,19 +466,30 @@ func decodeNamesCursor(cursor string) (*resourceName, error) {
 	return &last, nil
 }
 
-// listingRoute returns the concrete route of the function operation declaring
-// x-kdex-resource-listing for resource and the context resources it declares,
-// "" when none does, or an error when more than one route does (never pick
-// one silently), when two declarations of the SAME route disagree on
-// contexts (never let map order decide whether its names are context-scoped)
-// or when a declaration's contexts are malformed (never guess). Host-native
-// resources cannot be claimed, and a route with a {param} is not a listing.
-func listingRoute(paths map[string]ko.PathInfo, resource string) (string, []string, error) {
-	if slices.Contains(hostNativeResources, resource) {
-		return "", nil, nil
+// listingEntry is one resource's x-kdex-resource-listing declaration in the
+// listing index: the concrete route of the declaring function operation and
+// the context resources it declares, or err when the declaration is a
+// configuration fault.
+type listingEntry struct {
+	route    string
+	contexts []string
+	err      error
+}
+
+// listingIndex indexes, once per publish, every function operation declaring
+// x-kdex-resource-listing, by the resource it lists. A resource is a fault
+// (err) when a declaration's contexts are malformed (never guess whether its
+// names are context-scoped), when two declarations of the SAME route disagree
+// on contexts (never let map order decide), or when more than one route
+// declares it (never pick one silently). Host-native resources cannot be
+// claimed, a route with a {param} is not a listing, and a resource absent
+// from the index has no listing.
+func listingIndex(paths map[string]ko.PathInfo) map[string]listingEntry {
+	type declared struct {
+		routes map[string][]string // route -> contexts
+		faults []string
 	}
-	var routes []string
-	var contexts []string
+	byResource := map[string]*declared{}
 	for _, info := range paths {
 		if info.Type != ko.FunctionPathType {
 			continue
@@ -480,30 +499,41 @@ func listingRoute(paths map[string]ko.PathInfo, resource string) (string, []stri
 				continue
 			}
 			decl, err := parseListingDecl(item.Get.Extensions[kdexResourceListingExtension])
-			if decl.resource != resource {
+			if decl.resource == "" || slices.Contains(hostNativeResources, decl.resource) {
 				continue
 			}
-			if err != nil {
-				return "", nil, fmt.Errorf("route %s: %w", route, err)
+			d := byResource[decl.resource]
+			if d == nil {
+				d = &declared{routes: map[string][]string{}}
+				byResource[decl.resource] = d
 			}
-			if slices.Contains(routes, route) {
-				if !sameContexts(contexts, decl.contexts) {
-					return "", nil, fmt.Errorf("route %s: two declarations of the %s listing disagree on contexts", route, resource)
+			if err != nil {
+				d.faults = append(d.faults, fmt.Sprintf("route %s: %v", route, err))
+				continue
+			}
+			if prev, seen := d.routes[route]; seen {
+				if !sameContexts(prev, decl.contexts) {
+					d.faults = append(d.faults, fmt.Sprintf("route %s: two declarations of the %s listing disagree on contexts", route, decl.resource))
 				}
 				continue
 			}
-			routes = append(routes, route)
-			contexts = decl.contexts
+			d.routes[route] = decl.contexts
 		}
 	}
-	switch len(routes) {
-	case 0:
-		return "", nil, nil
-	case 1:
-		return routes[0], contexts, nil
+	index := make(map[string]listingEntry, len(byResource))
+	for resource, d := range byResource {
+		routes := sortedKeys(d.routes)
+		switch {
+		case len(d.faults) > 0:
+			slices.Sort(d.faults)
+			index[resource] = listingEntry{err: errors.New(strings.Join(slices.Compact(d.faults), "; "))}
+		case len(routes) > 1:
+			index[resource] = listingEntry{err: fmt.Errorf("%d functions declare %s for resource %q: %v", len(routes), kdexResourceListingExtension, resource, routes)}
+		case len(routes) == 1:
+			index[resource] = listingEntry{route: routes[0], contexts: d.routes[routes[0]]}
+		}
 	}
-	slices.Sort(routes)
-	return "", nil, fmt.Errorf("%d functions declare %s for resource %q: %v", len(routes), kdexResourceListingExtension, resource, routes)
+	return index
 }
 
 // sameContexts reports whether a and b declare the same context resources,
@@ -615,36 +645,54 @@ func (e errBadContext) Error() string { return string(e) }
 // (TestContextNameWithAt_AgreesWithLibrary). Every further link adds a ':',
 // so the exactly-one-':' rule alone refuses a chain. See
 // kdex-tech/host-manager#314.
-func parseListingContext(v string) (string, error) {
+func parseListingContext(v string) (ctxResource, ctxName string, err error) {
 	ctxResource, ctxName, ok := strings.Cut(v, ":")
 	if ok && strings.Contains(ctxName, ":") && strings.Contains(ctxName, "@") {
-		return "", errBadContext("context must be a single level: a context chain ('@' then another ':') is not supported")
+		return "", "", errBadContext("context must be a single level: a context chain ('@' then another ':') is not supported")
 	}
 	if !ok || strings.Contains(ctxName, ":") {
-		return "", errBadContext("context must be exactly <ctxResource>:<ctxName>")
+		return "", "", errBadContext("context must be exactly <ctxResource>:<ctxName>")
 	}
 	if !isResourceToken(ctxResource) {
-		return "", errBadContext("context's ctxResource is not a resource token")
+		return "", "", errBadContext("context's ctxResource is not a resource token")
 	}
 	if ctxName == "" || ctxName == "*" {
-		return "", errBadContext("context's ctxName must be concrete, not a wildcard")
+		return "", "", errBadContext("context's ctxName must be concrete, not a wildcard")
 	}
 	if !entitlements.IsCanonicalResourceName(ctxName) {
-		return "", errBadContext("context's ctxName must be canonical (entitlements EncodeResourceName)")
+		return "", "", errBadContext("context's ctxName must be canonical (entitlements EncodeResourceName)")
 	}
-	return ctxResource, nil
+	return ctxResource, ctxName, nil
 }
 
-// heldForContext is heldForResource for a contextual candidate
-// <ctx>@<resource>:<name>:<verb>: it keeps the context-less 2- and 3-segment
-// grants on resource, which apply in every context (SPEC, Contexts), and the
-// contextual grants whose LEAF resource is resource. Any other grant names
-// another (leaf) resource or is opaque, and cannot dominate the candidate.
-// See #314.
-func heldForContext(held []string, resource string) []string {
+// heldForContext is heldForResource for the contextual candidate
+// <ctxResource>:<ctxName>@<resource>:<name>:<verb> (one context link, as
+// parseListingContext admits). It keeps the context-less 2- and 3-segment
+// grants on resource, which apply in every context (SPEC, Contexts), and only
+// those contextual grants that could dominate the candidate: leaf resource
+// resource, verb verb or all (Dominates), and a ONE-link chain on ctxResource
+// whose name is ctxName or a wildcard. A held chain must be an ordered
+// subsequence of the requested one (SPEC, contextCovers), so a longer held
+// chain never covers one link. Everything else -- another (leaf) resource,
+// verb or context, or an opaque string -- cannot dominate it. See #314.
+func heldForContext(held []string, resource, ctxResource, ctxName, verb string) []string {
+	prefix := resource + ":"
 	var out []string
 	for _, h := range held {
-		if sh := parseShape(h); sh.kind != shapeOpaque && sh.resource == resource {
+		if contextlessOn(h, prefix) {
+			out = append(out, h)
+			continue
+		}
+		// A one-link contextual string has exactly four segments.
+		if strings.Count(h, ":") != 3 {
+			continue
+		}
+		sh := parseShape(h)
+		if sh.kind != shapeContextual || sh.resource != resource || (sh.verb != verb && sh.verb != verbAll) {
+			continue
+		}
+		linkResource, linkName, _ := strings.Cut(sh.chain, ":")
+		if linkResource == ctxResource && (isWildcardName(linkName) || linkName == ctxName) {
 			out = append(out, h)
 		}
 	}

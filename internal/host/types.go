@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -141,14 +140,17 @@ type HostHandler struct {
 	legacyRoleGrantMu         sync.Mutex
 	legacyRoleGrantLogged     map[string]struct{}
 	legacyRoleGrantSuppressed bool
-	registeredPaths           map[string]ko.PathInfo
+	// registeredPaths is what /-/openapi, the catalog and the names route
+	// serve. Replace it ONLY via publishRegisteredPathsLocked and never
+	// mutate it in place: published is derived from it there, once per
+	// generation, and an edit that bypasses publish is never seen by the
+	// catalog or the listing index.
+	registeredPaths map[string]ko.PathInfo
 	// registeredPathsGen counts publishRegisteredPathsLocked calls, and
-	// declared caches declaredEntitlements for one generation, so the
-	// catalog walks the spec once per rebuild rather than per request.
-	// registeredPathsGen is guarded by hh.mu; declared is atomic because
-	// readers holding only hh.mu.RLock fill it.
+	// published is everything derived from that generation (publishedSet).
+	// Both are guarded by hh.mu.
 	registeredPathsGen  uint64
-	declared            atomic.Pointer[declaredSet]
+	published           *publishedSet
 	registerLimiter     *registerLimiter
 	registerLimiterOnce sync.Once
 	scheme              string

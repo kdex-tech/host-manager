@@ -46,7 +46,16 @@ func listingPath(resource string) ko.PathInfo {
 	}
 }
 
-func newNamesFixture(t *testing.T) *namesFixture {
+// publishPaths replaces hh's registered paths the one way production does,
+// through publishRegisteredPathsLocked, so everything derived from them (the
+// catalog's declared set, the listing index) is derived for the test too.
+func publishPaths(hh *HostHandler, paths map[string]ko.PathInfo) {
+	hh.mu.Lock()
+	defer hh.mu.Unlock()
+	hh.publishRegisteredPathsLocked(paths)
+}
+
+func newNamesFixture(t testing.TB) *namesFixture {
 	t.Helper()
 	cm, err := cache.NewCacheManager("", "names-test", nil)
 	require.NoError(t, err)
@@ -78,7 +87,7 @@ func newNamesFixture(t *testing.T) *namesFixture {
 	hh.Pages.Set(gated("hidden", "Back Office", "/hidden"))
 	// Pages.Set rebuilds the mux, which replaces registeredPaths: set them
 	// afterwards.
-	hh.registeredPaths = map[string]ko.PathInfo{"/api/v1/roles": listingPath("roles")}
+	publishPaths(hh, map[string]ko.PathInfo{"/api/v1/roles": listingPath("roles")})
 
 	f := &namesFixture{hh: hh, owner: &ownerCall{}, ownerStatus: http.StatusOK,
 		ownerBody: `{"items":[{"name":"analysts","label":"Data Analysts"},{"name":"engineers"}],"next":"c2"}`}
@@ -331,7 +340,7 @@ func TestResourceNames_ConflictingDeclarationsFailClosed(t *testing.T) {
 	f := newNamesFixture(t)
 	other := listingPath("roles")
 	other.API.Paths = map[string]ko.PathItem{"/api/v1/files/roles": other.API.Paths["/api/v1/roles"]}
-	f.hh.registeredPaths["/api/v1/files/roles"] = other
+	f.publish(map[string]ko.PathInfo{"/api/v1/files/roles": other})
 	code, _ := f.get(t, "/-/entitlements/resources/roles/names", []string{"x"})
 	assert.Equal(t, http.StatusInternalServerError, code)
 	assert.False(t, f.owner.hit)
@@ -420,7 +429,7 @@ func TestResourceNames_FunctionsAreHostNative(t *testing.T) {
 // A function cannot claim a host-native resource.
 func TestResourceNames_HostNativeResourcesCannotBeClaimed(t *testing.T) {
 	f := newNamesFixture(t)
-	f.hh.registeredPaths["/api/v1/pages"] = listingPath("pages")
+	f.publish(map[string]ko.PathInfo{"/api/v1/pages": listingPath("pages")})
 	_, body := f.get(t, "/-/entitlements/resources/pages/names", []string{"pages::read"})
 	assert.Equal(t, []string{"/hidden", "/gated", "/public"}, names(body))
 	assert.False(t, f.owner.hit)

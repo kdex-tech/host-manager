@@ -2,10 +2,13 @@ package host
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
@@ -24,12 +27,12 @@ var tagsListing = map[string]any{"resource": "tags", "contexts": []any{"vector_s
 // route and serves that route with the fixture's owner stand-in, recording
 // the call in f.owner and answering f.ownerStatus / f.ownerBody.
 func (f *namesFixture) withListing(route string, ext any) {
-	f.hh.registeredPaths[route] = ko.PathInfo{
+	f.publish(map[string]ko.PathInfo{route: {
 		Type: ko.FunctionPathType,
 		API: ko.OpenAPI{Paths: map[string]ko.PathItem{
 			route: {Get: &openapi.Operation{Extensions: map[string]any{kdexResourceListingExtension: ext}}},
 		}},
-	}
+	}})
 	f.mux.HandleFunc("GET "+route, func(w http.ResponseWriter, r *http.Request) {
 		f.owner.hit = true
 		f.owner.method = r.Method
@@ -173,12 +176,12 @@ func TestResourceNames_ContextualListingWithoutContextIsEmpty(t *testing.T) {
 
 func (f *namesFixture) registeredPathsListingThatMustNotBeCalled(t *testing.T) {
 	route := "/api/v1/tags"
-	f.hh.registeredPaths[route] = ko.PathInfo{
+	f.publish(map[string]ko.PathInfo{route: {
 		Type: ko.FunctionPathType,
 		API: ko.OpenAPI{Paths: map[string]ko.PathItem{
 			route: {Get: &openapi.Operation{Extensions: map[string]any{kdexResourceListingExtension: tagsListing}}},
 		}},
-	}
+	}})
 	f.mux.HandleFunc("GET "+route, func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("the provider was called without a context: %s", r.URL.RawQuery)
 		w.WriteHeader(http.StatusOK)
@@ -343,7 +346,8 @@ func TestResourceNames_VerbUnderContext(t *testing.T) {
 
 // heldForContext drops only grants that cannot dominate a contextual
 // <ctx>@<resource>:<name>:<verb>: over every candidate here, attenuation
-// against the pre-filtered list answers exactly as against the whole list.
+// against the pre-filtered list answers exactly as against the whole list,
+// on a fixed table and on seeded random held sets.
 func TestHeldForContext_SameAnswersAsTheWholeList(t *testing.T) {
 	held := []string{
 		"tags:*:read", "tags:staff:read", "tags:read", "tags::all", "tags:public:all",
@@ -351,34 +355,46 @@ func TestHeldForContext_SameAnswersAsTheWholeList(t *testing.T) {
 		"vector_stores:*:read", "vector_stores:vs_x:all", "vector_stores:vs_x@files:*:read",
 		"tenants:t1@vector_stores:vs_x@tags:staff:read", "tenants:*@vector_stores:*@tags:*:all",
 		"tags:x@tags:*:read", "users:alice@x.com@tags:*:read", "vector_stores:a@b@tags:staff:read",
+		"vector_stores:@tags:*:read", "vector_stores:vs_x@tags:*:update",
 		"tagsx:*:read", "tag:*:read", "tags", "tags:a:b:c", "x",
 	}
-	contexts := []string{"vector_stores:vs_x", "vector_stores:vs_y", "tags:x", "users:alice@x.com", "vector_stores:a@b"}
-	reqNames := []string{"staff", "public", "caf%C3%A9", "%2A", "alice@example.com"}
+	contexts := []string{"vector_stores:vs_x", "vector_stores:vs_y", "tags:x", "users:alice@x.com", "vector_stores:a@b", "t:x"}
+	reqNames := []string{"staff", "public", "caf%C3%A9", "%2A", "alice@example.com", "a"}
 	verbs := []string{"read", "update", "all"}
-	for i := range held {
-		for j := i + 1; j <= len(held); j++ {
-			set := held[i:j]
-			pre := heldForContext(set, "tags")
-			for _, c := range contexts {
+	same := func(set []string) {
+		t.Helper()
+		for _, c := range contexts {
+			ctxResource, ctxName, _ := strings.Cut(c, ":")
+			for _, v := range verbs {
+				pre := heldForContext(set, "tags", ctxResource, ctxName, v)
 				for _, n := range reqNames {
-					for _, v := range verbs {
-						req := []string{c + "@tags:" + n + ":" + v}
-						_, whole := entitlements.VerifyAttenuation(set, req)
-						_, filtered := entitlements.VerifyAttenuation(pre, req)
-						assert.Equal(t, whole, filtered, "held %v, requested %s", set, req[0])
-					}
+					req := []string{c + "@tags:" + n + ":" + v}
+					_, whole := entitlements.VerifyAttenuation(set, req)
+					_, filtered := entitlements.VerifyAttenuation(pre, req)
+					require.Equal(t, whole, filtered, "held %q, requested %s, kept %q", set, req[0], pre)
 				}
 			}
 		}
 	}
+	for i := range held {
+		for j := i + 1; j <= len(held); j++ {
+			same(held[i:j])
+		}
+	}
+	r := rand.New(rand.NewPCG(314, 2))
+	for range 3000 {
+		same(randomHeld(r))
+	}
+
 	assert.Equal(t,
-		[]string{"tags:*:read", "vector_stores:vs_x@tags:staff:read", "tenants:t1@vector_stores:vs_x@tags:staff:read", "tags:x@tags:*:read"},
+		[]string{"tags:*:read", "tags:update", "vector_stores:vs_x@tags:staff:read", "vector_stores:*@tags:*:all", "vector_stores:@tags:n:read"},
 		heldForContext([]string{
-			"tags:*:read", "vector_stores:vs_x@tags:staff:read", "vector_stores:*:read", "vector_stores:vs_x@files:*:read",
-			"tenants:t1@vector_stores:vs_x@tags:staff:read", "tags:x@tags:*:read", "tagsx:*:read", "tags", "tags:a:b:c",
-		}, "tags"),
-		"kept: context-less tags grants and contextual grants whose leaf is tags")
+			"tags:*:read", "tags:update", "vector_stores:vs_x@tags:staff:read", "vector_stores:*@tags:*:all", "vector_stores:@tags:n:read",
+			"vector_stores:vs_y@tags:staff:read", "vector_stores:vs_x@tags:staff:update", "tenants:t1@vector_stores:vs_x@tags:staff:read",
+			"users:vs_x@tags:*:read", "vector_stores:*:read", "vector_stores:vs_x@files:*:read", "tags:x@tags:*:read",
+			"tagsx:*:read", "tags", "tags:a:b:c",
+		}, "tags", "vector_stores", "vs_x", "read"),
+		"kept: context-less tags grants, and one-link vector_stores contextual tags grants for read or all whose context name is vs_x or a wildcard")
 }
 
 // A listing that declares no contexts is unchanged: the same bytes and the
@@ -400,17 +416,52 @@ func TestResourceNames_NoContextsListingIsUnchanged(t *testing.T) {
 				`{"items":[{"name":"analysts","label":"Data Analysts"},{"name":"engineers"}],"next":"c2"}` + "\n", "limit=50"},
 		} {
 			f := newNamesFixture(t)
-			f.hh.registeredPaths["/api/v1/roles"] = ko.PathInfo{
+			f.publish(map[string]ko.PathInfo{"/api/v1/roles": {
 				Type: ko.FunctionPathType,
 				API: ko.OpenAPI{Paths: map[string]ko.PathItem{
 					"/api/v1/roles": {Get: &openapi.Operation{Extensions: map[string]any{kdexResourceListingExtension: ext}}},
 				}},
-			}
+			}})
 			rr := f.rawGet(t, target, []string{"roles:analysts:assign"})
 			assert.Equal(t, http.StatusOK, rr.Code, target)
 			assert.Equal(t, want.body, rr.Body.String(), target)
 			assert.Equal(t, want.query, f.owner.rawQuery, target)
 		}
+	}
+}
+
+// BenchmarkResourceNamesContext is the quad 2 perf lens's P2: a 200-name
+// page under ?context= with ?verb=, against held sets of wildcard-named
+// context-less grants for other verbs plus contextual grants in other
+// stores, all on the listed resource. Each name is one VerifyAttenuation
+// over what heldForContext keeps.
+func BenchmarkResourceNamesContext(b *testing.B) {
+	var items []string
+	for i := range resourceNamesMaxLimit {
+		items = append(items, fmt.Sprintf(`{"name":"n%d"}`, i))
+	}
+	for _, n := range []int{200, 2000} {
+		var held []string
+		for i := range n / 2 {
+			held = append(held, fmt.Sprintf("tags:*:v%d", i), fmt.Sprintf("vector_stores:vs%d@tags:*:read", i))
+		}
+		held = append(held, "vector_stores:vs_x@tags:n7:read")
+		f := newNamesFixture(b)
+		f.withListing("/api/v1/tags", tagsListing)
+		f.ownerBody = `{"items":[` + strings.Join(items, ",") + `]}`
+		target := fmt.Sprintf("/-/entitlements/resources/tags/names?verb=read&context=vector_stores:vs_x&limit=%d", resourceNamesMaxLimit)
+		b.Run(fmt.Sprintf("held=%d/page=%d", len(held), resourceNamesMaxLimit), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				req := httptest.NewRequest("GET", target, nil)
+				req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": held}))
+				rr := httptest.NewRecorder()
+				f.mux.ServeHTTP(rr, req)
+				if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"n7"`) || strings.Contains(rr.Body.String(), `"n8"`) {
+					b.Fatalf("unexpected answer %d %s", rr.Code, rr.Body.String())
+				}
+			}
+		})
 	}
 }
 
@@ -457,9 +508,9 @@ func TestResourceNames_ContextReachesTheFunctionThroughItsGate(t *testing.T) {
 	fn.Status.URL = upstream.URL
 
 	hh := binderHost(t)
-	hh.registeredPaths = map[string]ko.PathInfo{
+	publishPaths(hh, map[string]ko.PathInfo{
 		fn.Spec.API.BasePath: {Type: ko.FunctionPathType, API: *ko.FromKDexAPI(&fn.Spec.API)},
-	}
+	})
 	mux := http.NewServeMux()
 	mux.Handle("GET /vector_store_names/v1/tags", hh.reverseProxyHandler(fn, "https://test-host.example.com"))
 	hh.resourceNamesHandler(mux, map[string]ko.PathInfo{})

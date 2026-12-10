@@ -40,7 +40,7 @@ const (
 func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredPaths map[string]ko.PathInfo) {
 	mux.HandleFunc("GET "+entitlementCatalogPath, func(w http.ResponseWriter, r *http.Request) {
 		hh.mu.RLock()
-		d := hh.declaredEntitlementsLocked()
+		d := hh.publishedLocked()
 		hh.mu.RUnlock()
 
 		if r.URL.Query().Get("all") == "true" {
@@ -104,27 +104,39 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 	}, registeredPaths)
 }
 
-// declaredSet is declaredEntitlements of one registeredPaths generation. Its
-// maps are shared by every request of that generation and never mutated.
-type declaredSet struct {
+// publishedSet is everything derived from one published registeredPaths
+// generation: the declared (resource, verb) pairs, the opaque scopes, the
+// context-only marks (declaredEntitlements) and the listing index
+// (listingIndex). publishRegisteredPathsLocked computes it under the write
+// lock, so no request walks the spec or re-parses an extension, and no first
+// reader after a rebuild computes anything under the read lock (#277 quad
+// perf P4; #314 quad 2 perf P3/P4). Its maps and slices are shared by every
+// request of the generation and never mutated: copy before handing one out
+// (markContextual).
+type publishedSet struct {
 	gen         uint64
 	pairs       map[string]map[string]struct{}
 	scopes      map[string]struct{}
 	contextOnly map[string][]string
+	listings    map[string]listingEntry
 }
 
-// declaredEntitlementsLocked is declaredEntitlements(hh.registeredPaths),
-// computed once per published generation (publishRegisteredPathsLocked) and
-// then reused (#277 quad, perf P4). Concurrent first readers may each compute
-// it; they store equal values. Caller holds hh.mu (read or write).
-func (hh *HostHandler) declaredEntitlementsLocked() declaredSet {
-	if d := hh.declared.Load(); d != nil && d.gen == hh.registeredPathsGen {
-		return *d
+// derivePublished computes the publishedSet of paths, generation gen.
+func derivePublished(paths map[string]ko.PathInfo, gen uint64) *publishedSet {
+	pairs, scopes, contextOnly := declaredEntitlements(paths)
+	return &publishedSet{gen: gen, pairs: pairs, scopes: scopes, contextOnly: contextOnly, listings: listingIndex(paths)}
+}
+
+// noPaths is the publishedSet of a handler that has published nothing yet.
+var noPaths = &publishedSet{}
+
+// publishedLocked is the current generation's publishedSet. Caller holds
+// hh.mu (read or write).
+func (hh *HostHandler) publishedLocked() *publishedSet {
+	if hh.published == nil {
+		return noPaths
 	}
-	pairs, scopes, contextOnly := declaredEntitlements(hh.registeredPaths)
-	d := declaredSet{gen: hh.registeredPathsGen, pairs: pairs, scopes: scopes, contextOnly: contextOnly}
-	hh.declared.Store(&d)
-	return d
+	return hh.published
 }
 
 // declaredEntitlements walks the registered paths and returns every declared
@@ -358,37 +370,55 @@ type heldGrant struct {
 }
 
 // heldIndex is the held set split once per catalogFrom call and grouped by
-// (leaf) resource, so each declared (resource, verb) pair visits only the
-// grants on its own resource (#277 quad, perf P2 / DRY F5). Opaque grants are
-// dropped: they are scopes, never a pair.
+// (leaf) resource and verb, so each declared (resource, verb) pair visits
+// only the grants that could dominate it: those on its own resource whose
+// verb is the pair's or "all" (Dominates) (#277 quad, perf P2 / DRY F5; #314
+// quad 2, perf P1). Opaque grants are dropped: they are scopes, never a pair.
 type heldIndex struct {
-	// contextless are the 2- and 3-segment grants, by resource.
-	contextless map[string][]heldGrant
-	// contextual are the contextual grants, by leaf resource.
-	contextual map[string][]heldGrant
+	// contextless are the 2- and 3-segment grants, by resource and verb.
+	contextless map[resourceVerb][]heldGrant
+	// contextual are the contextual grants, by leaf resource and verb.
+	contextual map[resourceVerb][]heldGrant
 }
 
+type resourceVerb struct{ resource, verb string }
+
 func indexHeld(held []string) heldIndex {
-	idx := heldIndex{contextless: map[string][]heldGrant{}, contextual: map[string][]heldGrant{}}
+	idx := heldIndex{contextless: map[resourceVerb][]heldGrant{}, contextual: map[resourceVerb][]heldGrant{}}
 	for _, h := range held {
 		g := heldGrant{raw: h, entitlementShape: parseShape(h)}
+		key := resourceVerb{g.resource, g.verb}
 		switch g.kind {
 		case shapePlain:
-			idx.contextless[g.resource] = append(idx.contextless[g.resource], g)
+			idx.contextless[key] = append(idx.contextless[key], g)
 		case shapeContextual:
-			idx.contextual[g.resource] = append(idx.contextual[g.resource], g)
+			idx.contextual[key] = append(idx.contextual[key], g)
 		}
 	}
 	return idx
+}
+
+// forVerb is the grants of m on resource that could dominate verb: those
+// held for verb itself and those held for "all".
+func forVerb(m map[resourceVerb][]heldGrant, resource, verb string) []heldGrant {
+	own := m[resourceVerb{resource, verb}]
+	if verb == verbAll {
+		return own
+	}
+	all := m[resourceVerb{resource, verbAll}]
+	if len(all) == 0 {
+		return own
+	}
+	return append(slices.Clip(own), all...)
 }
 
 // grantable reports, from the context-less held grants on resource, whether
 // they dominate resource:*:verb (all) and otherwise the specific names they
 // dominate resource:<name>:verb for; and, from the held contextual grants
 // whose leaf resource is resource, what each context chain dominates (see
-// grantableContexts).
+// grantableContexts). Only grants held for verb or "all" are consulted.
 func (idx heldIndex) grantable(resource, verb string) (bool, []string, []catalogContextChoice) {
-	contextless := idx.contextless[resource]
+	contextless := forVerb(idx.contextless, resource, verb)
 	var names []string
 	seen := map[string]struct{}{}
 	for _, g := range contextless {
@@ -408,7 +438,7 @@ func (idx heldIndex) grantable(resource, verb string) (bool, []string, []catalog
 		}
 	}
 	slices.Sort(names)
-	return false, names, grantableContexts(idx.contextual[resource], contextless, resource, verb)
+	return false, names, grantableContexts(forVerb(idx.contextual, resource, verb), contextless, resource, verb)
 }
 
 // grantableContexts groups the held contextual grants on resource by their

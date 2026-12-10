@@ -578,10 +578,13 @@ func (hh *HostHandler) RebuildMux() {
 
 // publishRegisteredPathsLocked publishes a rebuild's registered paths. It is
 // the one place hh.registeredPaths is replaced in production, so it is where
-// anything derived from them is invalidated. Caller holds hh.mu.Lock.
+// everything derived from them (publishedSet: the catalog's declared set and
+// the listing index) is computed, once, for the new generation. Caller holds
+// hh.mu.Lock.
 func (hh *HostHandler) publishRegisteredPathsLocked(paths map[string]ko.PathInfo) {
 	hh.registeredPaths = paths
 	hh.registeredPathsGen++
+	hh.published = derivePublished(paths, hh.registeredPathsGen)
 }
 
 // routeOwner identifies the page that claimed a route pattern: name is the

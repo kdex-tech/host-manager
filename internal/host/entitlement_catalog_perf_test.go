@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr"
 	entitlements "github.com/kdex-tech/entitlements/go"
 	ko "github.com/kdex-tech/host-manager/internal/openapi"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -218,16 +219,63 @@ func TestCatalogFrom_EquivalentToLegacy(t *testing.T) {
 	}
 }
 
-// declaredEntitlements is computed once per published registeredPaths, not
-// per request (#277 quad, perf P4): the catalog reuses it until RebuildMux
-// publishes a new set (publishRegisteredPathsLocked), then recomputes.
-func TestEntitlementCatalog_DeclaredIsCachedPerPublish(t *testing.T) {
+// Everything the catalog and the names route derive from registeredPaths --
+// the declared pairs, scopes and context-only marks, and the listing index --
+// is computed by publishRegisteredPathsLocked, under the write lock, so a
+// request walks no spec and re-parses no extension, and the first readers
+// after a rebuild compute nothing (#314 quad 2, perf P3/P4). Each publish
+// replaces it (one generation each).
+func TestPublish_DerivesTheCatalogAndListingsOnce(t *testing.T) {
+	pathWith := func(req string, listing any) map[string]ko.PathInfo {
+		return map[string]ko.PathInfo{"/api/x": {Type: ko.FunctionPathType, API: ko.OpenAPI{Paths: map[string]ko.PathItem{
+			"/api/x": {Get: &openapi.Operation{
+				Security:   &openapi.SecurityRequirements{{"bearer": {req}}},
+				Extensions: map[string]any{kdexResourceListingExtension: listing},
+			}},
+		}}}}
+	}
+	hh := &HostHandler{log: logr.Discard()}
+	assert.Empty(t, hh.publishedLocked().pairs, "nothing published yet: an empty set, never a walk")
+
+	hh.mu.Lock()
+	hh.publishRegisteredPathsLocked(pathWith("vector_stores:{vs}@first:{n}:read", map[string]any{"resource": "first", "contexts": []any{"vector_stores"}}))
+	hh.mu.Unlock()
+	p := hh.published
+	require.NotNil(t, p, "derived at publish, before any request")
+	assert.Equal(t, uint64(1), p.gen)
+	assert.Contains(t, p.pairs, "first")
+	assert.Equal(t, map[string][]string{"first": {"vector_stores"}}, p.contextOnly)
+	assert.Equal(t, map[string]listingEntry{"first": {route: "/api/x", contexts: []string{"vector_stores"}}}, p.listings)
+	hh.mu.RLock()
+	assert.Same(t, p, hh.publishedLocked(), "readers get the published set as is")
+	hh.mu.RUnlock()
+
+	hh.mu.Lock()
+	hh.publishRegisteredPathsLocked(pathWith("second:read", map[string]any{"resource": "second", "contexts": []any{"*"}}))
+	hh.mu.Unlock()
+	p = hh.publishedLocked()
+	assert.Equal(t, uint64(2), p.gen)
+	assert.Contains(t, p.pairs, "second")
+	assert.NotContains(t, p.pairs, "first", "a publish replaces the derived set")
+	require.Contains(t, p.listings, "second")
+	assert.Error(t, p.listings["second"].err, "a faulty declaration is indexed as a fault")
+	assert.NotContains(t, p.listings, "first")
+}
+
+// The catalog answers from the published generation: a publish invalidates
+// what the previous one derived.
+func TestEntitlementCatalog_PublishInvalidatesTheCache(t *testing.T) {
 	pathWith := func(req string) map[string]ko.PathInfo {
 		return map[string]ko.PathInfo{"/api/x": {Type: ko.SystemPathType, API: ko.OpenAPI{Paths: map[string]ko.PathItem{
 			"/api/x": {Get: &openapi.Operation{Security: &openapi.SecurityRequirements{{"bearer": {req}}}}},
 		}}}}
 	}
-	hh := &HostHandler{log: logr.Discard(), registeredPaths: pathWith("first:read")}
+	hh := &HostHandler{log: logr.Discard()}
+	publish := func(paths map[string]ko.PathInfo) {
+		hh.mu.Lock()
+		defer hh.mu.Unlock()
+		hh.publishRegisteredPathsLocked(paths)
+	}
 	mux := http.NewServeMux()
 	hh.entitlementCatalogHandler(mux, map[string]ko.PathInfo{})
 	resources := func() []string {
@@ -239,17 +287,10 @@ func TestEntitlementCatalog_DeclaredIsCachedPerPublish(t *testing.T) {
 		return out
 	}
 
+	publish(pathWith("first:read"))
 	require.Equal(t, []string{"first"}, resources())
-	// An in-place edit is not a publish: the cached answer stands, which
-	// shows the walk did not run again.
-	hh.mu.Lock()
-	hh.registeredPaths["/api/y"] = pathWith("second:read")["/api/x"]
-	hh.mu.Unlock()
-	require.Equal(t, []string{"first"}, resources(), "cached until the next publish")
-
-	hh.mu.Lock()
-	hh.publishRegisteredPathsLocked(pathWith("third:read"))
-	hh.mu.Unlock()
+	require.Equal(t, []string{"first"}, resources(), "the same generation answers the same")
+	publish(pathWith("third:read"))
 	require.Equal(t, []string{"third"}, resources(), "a publish invalidates the cache")
 }
 
@@ -272,6 +313,19 @@ func BenchmarkCatalogFrom(b *testing.B) {
 	}
 	pairs := map[string]map[string]struct{}{"tags": {"read": {}}}
 	b.Run("contextless-covered/held=1000", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			catalogFrom(pairs, nil, held)
+		}
+	})
+	// The quad 2 perf lens's P1: 500 wildcard-named context-less grants for
+	// OTHER verbs and 500 contextual names, so every contextual candidate
+	// used to be checked against every wildcard.
+	held = nil
+	for i := range 500 {
+		held = append(held, fmt.Sprintf("tags:*:v%d", i), fmt.Sprintf("vector_stores:vs%d@tags:n%d:read", i, i))
+	}
+	b.Run("wild-other-verbs/held=1000", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			catalogFrom(pairs, nil, held)
