@@ -40,8 +40,35 @@ func contextualTagFn() *kdexv1alpha1.KDexFunction {
 	}`)
 }
 
-func tagHeld(grant string) []string {
-	return []string{"functions:/api/v1/vector_stores:read", grant}
+// heldWith is a held set carrying a function's identity scope plus grants.
+func heldWith(fnScope string, grants ...string) []string {
+	return append([]string{fnScope}, grants...)
+}
+
+func tagHeld(grants ...string) []string {
+	return heldWith("functions:/api/v1/vector_stores:read", grants...)
+}
+
+// gateCase is one request through a binder fixture and the status it gets;
+// the backend is reached exactly when the status is 200.
+type gateCase struct {
+	name    string
+	target  string
+	headers map[string]string
+	held    []string
+	want    int
+}
+
+func runGateCases(t *testing.T, h http.Handler, reached *bool, cases []gateCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			*reached = false
+			code := requestAs(t, h, "GET", tc.target, tc.held, tc.headers)
+			assert.Equal(t, tc.want, code)
+			assert.Equal(t, tc.want == http.StatusOK, *reached)
+		})
+	}
 }
 
 // A contextual held grant must be canonically encoded (entitlements 0.7.0
@@ -50,42 +77,26 @@ func tagHeld(grant string) []string {
 // decoded value itself (#277).
 func TestGate_ContextualPlaceholder_BindsCanonicalEncoding(t *testing.T) {
 	h, reached := binderFixture(t, contextualTagFn())
-
-	cases := []struct {
-		name string
-		path string
-		held string
-		want int
-	}{
-		{"non-ASCII tag matches its canonical grant",
-			"/api/v1/vector_stores/vs1/tags/caf%C3%A9", "vector_stores:vs1@tags:caf%C3%A9:read", http.StatusOK},
-		{"a decoded (non-canonical) grant no longer matches",
-			"/api/v1/vector_stores/vs1/tags/caf%C3%A9", "vector_stores:vs1@tags:café:read", http.StatusForbidden},
-		{"the SPEC tag vis:members is servable",
-			"/api/v1/vector_stores/vs1/tags/vis%3Amembers", "vector_stores:vs1@tags:vis%3Amembers:read", http.StatusOK},
-		{"another tag is still denied",
-			"/api/v1/vector_stores/vs1/tags/vis%3Amembers", "vector_stores:vs1@tags:other:read", http.StatusForbidden},
-		{"the same tag in another store is denied",
-			"/api/v1/vector_stores/vs2/tags/vis%3Amembers", "vector_stores:vs1@tags:vis%3Amembers:read", http.StatusForbidden},
-		{"a context name is encoded too",
-			"/api/v1/vector_stores/st%C3%B8re/tags/t1", "vector_stores:st%C3%B8re@tags:t1:read", http.StatusOK},
-		{"a context name with ':' is servable",
-			"/api/v1/vector_stores/a%3Ab/tags/t1", "vector_stores:a%3Ab@tags:t1:read", http.StatusOK},
-		{"a literal '*' tag is the name %2A, not a wildcard",
-			"/api/v1/vector_stores/vs1/tags/*", "vector_stores:vs1@tags:t1:read", http.StatusForbidden},
-		{"a literal '*' tag matches its canonical grant",
-			"/api/v1/vector_stores/vs1/tags/*", "vector_stores:vs1@tags:%2A:read", http.StatusOK},
-		{"an already-encoded value is encoded again, as the backend decodes it once",
-			"/api/v1/vector_stores/vs1/tags/caf%25C3%25A9", "vector_stores:vs1@tags:caf%C3%A9:read", http.StatusForbidden},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			*reached = false
-			code := requestAs(t, h, "GET", tc.path, tagHeld(tc.held), nil)
-			assert.Equal(t, tc.want, code)
-			assert.Equal(t, tc.want == http.StatusOK, *reached)
-		})
-	}
+	runGateCases(t, h, reached, []gateCase{
+		{name: "non-ASCII tag matches its canonical grant",
+			target: "/api/v1/vector_stores/vs1/tags/caf%C3%A9", held: tagHeld("vector_stores:vs1@tags:caf%C3%A9:read"), want: http.StatusOK},
+		{name: "a decoded (non-canonical) grant no longer matches",
+			target: "/api/v1/vector_stores/vs1/tags/caf%C3%A9", held: tagHeld("vector_stores:vs1@tags:café:read"), want: http.StatusForbidden},
+		{name: "the SPEC tag vis:members is servable",
+			target: "/api/v1/vector_stores/vs1/tags/vis%3Amembers", held: tagHeld("vector_stores:vs1@tags:vis%3Amembers:read"), want: http.StatusOK},
+		{name: "another tag is still denied",
+			target: "/api/v1/vector_stores/vs1/tags/vis%3Amembers", held: tagHeld("vector_stores:vs1@tags:other:read"), want: http.StatusForbidden},
+		{name: "the same tag in another store is denied",
+			target: "/api/v1/vector_stores/vs2/tags/vis%3Amembers", held: tagHeld("vector_stores:vs1@tags:vis%3Amembers:read"), want: http.StatusForbidden},
+		{name: "a context name is encoded too",
+			target: "/api/v1/vector_stores/st%C3%B8re/tags/t1", held: tagHeld("vector_stores:st%C3%B8re@tags:t1:read"), want: http.StatusOK},
+		{name: "a context name with ':' is servable",
+			target: "/api/v1/vector_stores/a%3Ab/tags/t1", held: tagHeld("vector_stores:a%3Ab@tags:t1:read"), want: http.StatusOK},
+		{name: "a percent-encoded '*' is the name *, refused like a raw one",
+			target: "/api/v1/vector_stores/vs1/tags/%2A", held: tagHeld("vector_stores:vs1@tags:%2A:read"), want: http.StatusBadRequest},
+		{name: "an already-encoded value is encoded again, as the backend decodes it once",
+			target: "/api/v1/vector_stores/vs1/tags/caf%25C3%25A9", held: tagHeld("vector_stores:vs1@tags:caf%C3%A9:read"), want: http.StatusForbidden},
+	})
 }
 
 // A contextual value with no canonical encoding (not well-formed UTF-8) can
@@ -100,35 +111,61 @@ func TestGate_ContextualPlaceholder_UnencodableValueIs400(t *testing.T) {
 	}
 }
 
+// A raw value of exactly "*" in a contextual slot is refused (400) before it
+// is encoded, whatever the caller holds: encoded it would bind the name %2A
+// and pass a wildcard holder, while the backend receives a literal "*" it may
+// read as "all" (#277 quad, sec F2). It answers as the unencodable value does.
+func TestGate_ContextualPlaceholder_RawStarIs400(t *testing.T) {
+	h, reached := binderFixture(t, contextualTagFn())
+	for _, held := range [][]string{
+		nil,
+		tagHeld("vector_stores:*@tags:*:read"),
+		tagHeld("vector_stores:vs1@tags:%2A:read"),
+		tagHeld("vector_stores:%2A@tags:t1:read"),
+	} {
+		for _, path := range []string{
+			"/api/v1/vector_stores/vs1/tags/*",
+			"/api/v1/vector_stores/*/tags/t1",
+		} {
+			*reached = false
+			assert.Equal(t, http.StatusBadRequest, requestAs(t, h, "GET", path, held, nil), "%s held=%v", path, held)
+			assert.False(t, *reached)
+		}
+	}
+}
+
 // Regression pin: a placeholder used only in 3-segment requirements binds
-// exactly as before #277 -- the decoded value, byte for byte.
+// exactly as before #277 -- the decoded value, byte for byte -- and a raw "*"
+// there is still the library's invalid bound value, a 400.
 func TestGate_ThreeSegmentPlaceholder_StillBindsDecoded(t *testing.T) {
 	fn := gateFn("fn-files", "/api/v1/files", "/api/v1/files/{name}", `{
 		"operationId": "getFile",
 		"security": [{"bearer": ["functions:/api/v1/files:read", "files:{name}:read"]}]
 	}`)
 	h, reached := binderFixture(t, fn)
-	held := func(g string) []string { return []string{"functions:/api/v1/files:read", g} }
+	held := func(g string) []string { return heldWith("functions:/api/v1/files:read", g) }
 
-	assert.Equal(t, http.StatusOK, requestAs(t, h, "GET", "/api/v1/files/caf%C3%A9", held("files:café:read"), nil),
-		"the decoded value binds")
-	assert.True(t, *reached)
-
-	*reached = false
-	assert.Equal(t, http.StatusForbidden, requestAs(t, h, "GET", "/api/v1/files/caf%C3%A9", held("files:caf%C3%A9:read"), nil),
-		"the encoded value does not bind on a 3-segment requirement")
-	assert.False(t, *reached)
-
-	assert.Equal(t, http.StatusBadRequest, requestAs(t, h, "GET", "/api/v1/files/a%3Ab", held("files::all"), nil),
-		"a decoded ':' is still an invalid bound value")
-	assert.False(t, *reached)
+	runGateCases(t, h, reached, []gateCase{
+		{name: "the decoded value binds",
+			target: "/api/v1/files/caf%C3%A9", held: held("files:café:read"), want: http.StatusOK},
+		{name: "the encoded value does not bind on a 3-segment requirement",
+			target: "/api/v1/files/caf%C3%A9", held: held("files:caf%C3%A9:read"), want: http.StatusForbidden},
+		{name: "a decoded ':' is still an invalid bound value",
+			target: "/api/v1/files/a%3Ab", held: held("files::all"), want: http.StatusBadRequest},
+		{name: "a raw '*' is still an invalid bound value",
+			target: "/api/v1/files/*", held: held("files::all"), want: http.StatusBadRequest},
+		{name: "a percent-encoded '*' is too",
+			target: "/api/v1/files/%2A", held: held("files::all"), want: http.StatusBadRequest},
+	})
 }
 
-// R1: a key used by both a contextual and a 3-segment requirement on one
-// operation binds the encoded value in both. The 3-segment requirement then
-// fails closed for a name with reserved characters: its decoded grant no
-// longer matches. Deny, never widen.
-func TestGate_KeyInBothForms_TakesEncodedValue(t *testing.T) {
+// A key used by both a contextual and a 3-segment requirement on one
+// operation would need two bindings (decoded for the 3-segment one, encoded
+// for the contextual one); one binding for both lets a plain grant whose
+// literal name looks like an encoding admit a different name (#277 quad, sec
+// F1). The route is refused at build time, as a malformed
+// x-entitlement-binding is: nothing binds, so every request is a CR fault.
+func TestGate_KeyInBothForms_IsRejectedAtBuild(t *testing.T) {
 	fn := gateFn("fn-mixed", "/api/v1/vector_stores", "/api/v1/vector_stores/{vs}/tags/{tag}", `{
 		"operationId": "getTagMixed",
 		"security": [{"bearer": [
@@ -138,27 +175,67 @@ func TestGate_KeyInBothForms_TakesEncodedValue(t *testing.T) {
 		]}]
 	}`)
 	h, reached := binderFixture(t, fn)
-	held := func(gs ...string) []string { return append([]string{"functions:/api/v1/vector_stores:read"}, gs...) }
+	runGateCases(t, h, reached, []gateCase{
+		{name: "a plain name",
+			target: "/api/v1/vector_stores/vs1/tags/t1",
+			held:   tagHeld("vector_stores:vs1:read", "vector_stores:vs1@tags:t1:read"), want: http.StatusInternalServerError},
+		{name: "the encoding collision",
+			target: "/api/v1/vector_stores/a%20b/tags/t1",
+			held:   tagHeld("vector_stores:a%20b:read", "vector_stores:a%20b@tags:t1:read"), want: http.StatusInternalServerError},
+		{name: "a wildcard holder",
+			target: "/api/v1/vector_stores/vs1/tags/t1",
+			held:   tagHeld("vector_stores::all", "vector_stores:*@tags:*:all"), want: http.StatusInternalServerError},
+	})
+}
 
-	assert.Equal(t, http.StatusOK, requestAs(t, h, "GET", "/api/v1/vector_stores/vs1/tags/t1",
-		held("vector_stores:vs1:read", "vector_stores:vs1@tags:t1:read"), nil), "a plain name is unaffected")
-	assert.True(t, *reached)
-
-	*reached = false
-	assert.Equal(t, http.StatusOK, requestAs(t, h, "GET", "/api/v1/vector_stores/st%C3%B8re/tags/t1",
-		held("vector_stores:st%C3%B8re:read", "vector_stores:st%C3%B8re@tags:t1:read"), nil),
-		"the shared key binds the encoded value in the 3-segment requirement too")
-	assert.True(t, *reached)
-
-	*reached = false
-	assert.Equal(t, http.StatusForbidden, requestAs(t, h, "GET", "/api/v1/vector_stores/st%C3%B8re/tags/t1",
-		held("vector_stores:støre:read", "vector_stores:st%C3%B8re@tags:t1:read"), nil),
-		"the decoded 3-segment grant fails closed for the shared key")
+// Across alternatives too: the binding is per operation, not per alternative.
+func TestGate_KeyInBothForms_AcrossAlternatives_IsRejectedAtBuild(t *testing.T) {
+	fn := gateFn("fn-mixed-alt", "/api/v1/vector_stores", "/api/v1/vector_stores/{vs}/tags/{tag}", `{
+		"operationId": "getTagMixedAlt",
+		"security": [
+			{"bearer": ["functions:/api/v1/vector_stores:read", "vector_stores:{vs}:read"]},
+			{"bearer": ["functions:/api/v1/vector_stores:read", "vector_stores:{vs}@tags:{tag}:read"]}
+		]
+	}`)
+	h, reached := binderFixture(t, fn)
+	assert.Equal(t, http.StatusInternalServerError, requestAs(t, h, "GET", "/api/v1/vector_stores/vs1/tags/t1",
+		tagHeld("vector_stores:vs1:read"), nil))
 	assert.False(t, *reached)
 }
 
+// Two DIFFERENT keys, one per form, on one operation still work, even when
+// they read the same path segment: the 3-segment key binds the decoded value
+// and the contextual key the encoded one.
+func TestGate_DifferentKeysPerForm_StillWork(t *testing.T) {
+	fn := gateFn("fn-split", "/api/v1/vector_stores", "/api/v1/vector_stores/{vs}/tags/{tag}", `{
+		"operationId": "getTagSplit",
+		"security": [{"bearer": [
+			"functions:/api/v1/vector_stores:read",
+			"vector_stores:{vs}:read",
+			"vector_stores:{store}@tags:{tag}:read"
+		]}],
+		"x-entitlement-binding": {"store": [{"in": "path", "name": "vs"}]}
+	}`)
+	h, reached := binderFixture(t, fn)
+	runGateCases(t, h, reached, []gateCase{
+		{name: "a plain name",
+			target: "/api/v1/vector_stores/vs1/tags/t1",
+			held:   tagHeld("vector_stores:vs1:read", "vector_stores:vs1@tags:t1:read"), want: http.StatusOK},
+		{name: "each key binds its own form",
+			target: "/api/v1/vector_stores/st%C3%B8re/tags/t1",
+			held:   tagHeld("vector_stores:støre:read", "vector_stores:st%C3%B8re@tags:t1:read"), want: http.StatusOK},
+		{name: "an encoded 3-segment grant does not match the decoded value",
+			target: "/api/v1/vector_stores/st%C3%B8re/tags/t1",
+			held:   tagHeld("vector_stores:st%C3%B8re:read", "vector_stores:st%C3%B8re@tags:t1:read"), want: http.StatusForbidden},
+		{name: "another store is denied",
+			target: "/api/v1/vector_stores/vs2/tags/t1",
+			held:   tagHeld("vector_stores:vs1:read", "vector_stores:vs1@tags:t1:read"), want: http.StatusForbidden},
+	})
+}
+
 // Every source that can feed a contextual placeholder binds canonically:
-// a header (never percent-decoded) and a query parameter (decoded once).
+// a header (never percent-decoded) and a query parameter (decoded once). A
+// raw "*" is refused from every source.
 func TestGate_ContextualPlaceholder_HeaderAndQuerySources(t *testing.T) {
 	fn := gateFn("fn-search", "/api/v1/search", "/api/v1/search", `{
 		"operationId": "searchTag",
@@ -172,34 +249,31 @@ func TestGate_ContextualPlaceholder_HeaderAndQuerySources(t *testing.T) {
 		}
 	}`)
 	h, reached := binderFixture(t, fn)
-	held := func(g string) []string { return []string{"functions:/api/v1/search:read", g} }
+	held := func(g string) []string { return heldWith("functions:/api/v1/search:read", g) }
+	store := map[string]string{"X-Store": "vs1"}
 
-	cases := []struct {
-		name    string
-		target  string
-		headers map[string]string
-		held    string
-		want    int
-	}{
-		{"query tag with ':'", "/api/v1/search?tag=vis%3Amembers", map[string]string{"X-Store": "vs1"},
-			"vector_stores:vs1@tags:vis%3Amembers:read", http.StatusOK},
-		{"query tag, wrong grant", "/api/v1/search?tag=vis%3Amembers", map[string]string{"X-Store": "vs1"},
-			"vector_stores:vs1@tags:other:read", http.StatusForbidden},
-		{"query tag non-ASCII", "/api/v1/search?tag=caf%C3%A9", map[string]string{"X-Store": "vs1"},
-			"vector_stores:vs1@tags:caf%C3%A9:read", http.StatusOK},
-		{"header tag with ':'", "/api/v1/search", map[string]string{"X-Store": "vs1", "X-Tag": "vis:members"},
-			"vector_stores:vs1@tags:vis%3Amembers:read", http.StatusOK},
-		{"header tag is not percent-decoded", "/api/v1/search", map[string]string{"X-Store": "vs1", "X-Tag": "vis%3Amembers"},
-			"vector_stores:vs1@tags:vis%3Amembers:read", http.StatusForbidden},
-		{"header context name with ':'", "/api/v1/search?tag=t1", map[string]string{"X-Store": "a:b"},
-			"vector_stores:a%3Ab@tags:t1:read", http.StatusOK},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			*reached = false
-			code := requestAs(t, h, "GET", tc.target, held(tc.held), tc.headers)
-			assert.Equal(t, tc.want, code)
-			assert.Equal(t, tc.want == http.StatusOK, *reached)
-		})
-	}
+	runGateCases(t, h, reached, []gateCase{
+		{name: "query tag with ':'", target: "/api/v1/search?tag=vis%3Amembers", headers: store,
+			held: held("vector_stores:vs1@tags:vis%3Amembers:read"), want: http.StatusOK},
+		{name: "query tag, wrong grant", target: "/api/v1/search?tag=vis%3Amembers", headers: store,
+			held: held("vector_stores:vs1@tags:other:read"), want: http.StatusForbidden},
+		{name: "query tag non-ASCII", target: "/api/v1/search?tag=caf%C3%A9", headers: store,
+			held: held("vector_stores:vs1@tags:caf%C3%A9:read"), want: http.StatusOK},
+		{name: "header tag with ':'", target: "/api/v1/search", headers: map[string]string{"X-Store": "vs1", "X-Tag": "vis:members"},
+			held: held("vector_stores:vs1@tags:vis%3Amembers:read"), want: http.StatusOK},
+		{name: "header tag is not percent-decoded", target: "/api/v1/search", headers: map[string]string{"X-Store": "vs1", "X-Tag": "vis%3Amembers"},
+			held: held("vector_stores:vs1@tags:vis%3Amembers:read"), want: http.StatusForbidden},
+		{name: "header context name with ':'", target: "/api/v1/search?tag=t1", headers: map[string]string{"X-Store": "a:b"},
+			held: held("vector_stores:a%3Ab@tags:t1:read"), want: http.StatusOK},
+		{name: "query tag raw '*'", target: "/api/v1/search?tag=*", headers: store,
+			held: held("vector_stores:*@tags:*:read"), want: http.StatusBadRequest},
+		{name: "query tag percent-encoded '*'", target: "/api/v1/search?tag=%2A", headers: store,
+			held: held("vector_stores:vs1@tags:%2A:read"), want: http.StatusBadRequest},
+		{name: "header tag raw '*'", target: "/api/v1/search", headers: map[string]string{"X-Store": "vs1", "X-Tag": "*"},
+			held: held("vector_stores:*@tags:*:read"), want: http.StatusBadRequest},
+		{name: "header context name raw '*'", target: "/api/v1/search?tag=t1", headers: map[string]string{"X-Store": "*"},
+			held: held("vector_stores:*@tags:*:read"), want: http.StatusBadRequest},
+		{name: "header '%2A' is a literal name, not '*'", target: "/api/v1/search?tag=t1", headers: map[string]string{"X-Store": "%2A"},
+			held: held("vector_stores:%252A@tags:t1:read"), want: http.StatusOK},
+	})
 }

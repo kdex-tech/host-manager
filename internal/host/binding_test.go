@@ -306,15 +306,43 @@ func TestSplitContextualLeaf(t *testing.T) {
 // value with no encoding is removed and reported.
 func TestCanonicalizeContextual(t *testing.T) {
 	ctx := map[string]struct{}{"tag": {}, "vs": {}, "missing": {}}
-	b := entitlements.Binding{"tag": "vis:members", "vs": "*", "name": "café"}
+	b := entitlements.Binding{"tag": "vis:members", "vs": "st*re", "name": "café"}
 	assert.True(t, canonicalizeContextual(b, ctx))
-	assert.Equal(t, entitlements.Binding{"tag": "vis%3Amembers", "vs": "%2A", "name": "café"}, b)
+	assert.Equal(t, entitlements.Binding{"tag": "vis%3Amembers", "vs": "st*re", "name": "café"}, b)
 
 	b = entitlements.Binding{"tag": "\xff", "vs": "vs1"}
 	assert.False(t, canonicalizeContextual(b, ctx))
 	assert.Equal(t, entitlements.Binding{"vs": "vs1"}, b, "an unencodable value stays unbound")
 
+	b = entitlements.Binding{"tag": "t1", "vs": "*", "name": "*"}
+	assert.False(t, canonicalizeContextual(b, ctx))
+	assert.Equal(t, entitlements.Binding{"tag": "t1", "name": "*"}, b,
+		"a raw * in a contextual slot is refused, never encoded to %2A; a non-contextual key is untouched")
+
 	assert.True(t, canonicalizeContextual(nil, ctx), "a nil binding (malformed declaration) is a no-op")
+}
+
+// A placeholder key used both in a contextual requirement and in a 3-segment
+// one on the same operation is reported, across alternatives and schemes;
+// two different keys, one per form, are not.
+func TestMixedFormPlaceholders(t *testing.T) {
+	assert.Equal(t, []string{"vs"}, mixedFormPlaceholders([]kdexv1alpha1.SecurityRequirement{
+		{"bearer": {"vector_stores:{vs}:read", "vector_stores:{vs}@tags:{tag}:read"}},
+	}))
+	assert.Equal(t, []string{"tag", "vs"}, mixedFormPlaceholders([]kdexv1alpha1.SecurityRequirement{
+		{"bearer": {"vector_stores:{vs}@tags:{tag}:read"}},
+		{"oauth2": {"tags:{tag}:read"}, "bearer": {"vector_stores:{vs}:update"}},
+	}), "sorted, across alternatives and schemes")
+	assert.Nil(t, mixedFormPlaceholders([]kdexv1alpha1.SecurityRequirement{
+		{"bearer": {"vector_stores:{vs}:read", "vector_stores:{store}@tags:{tag}:read"}},
+	}), "different keys per form are fine")
+	assert.Nil(t, mixedFormPlaceholders([]kdexv1alpha1.SecurityRequirement{
+		{"bearer": {"files:{name}:read", "files:{name}:update", "a:{x}@b:{y}:read", "a:{x}@c:{y}:read"}},
+	}), "a key reused within one form is fine")
+	assert.Nil(t, mixedFormPlaceholders([]kdexv1alpha1.SecurityRequirement{
+		{"bearer": {"files:{}:read", "a:{}@b:c:read", "x:{y}:z:read"}},
+	}), "{} is literal and a 4-segment opaque string binds nothing")
+	assert.Nil(t, mixedFormPlaceholders(nil))
 }
 
 // A bracketed bound name's aliases are the keys PHP reads as it -- text after

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -477,13 +478,14 @@ func readSource(r *http.Request, pattern string, src bindingSource) (string, boo
 func contextualPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) map[string]struct{} {
 	var keys map[string]struct{}
 	add := func(name string) {
-		if len(name) <= 2 || !strings.HasPrefix(name, "{") || !strings.HasSuffix(name, "}") {
+		key := placeholderKey(name)
+		if key == "" {
 			return
 		}
 		if keys == nil {
 			keys = make(map[string]struct{})
 		}
-		keys[name[1:len(name)-1]] = struct{}{}
+		keys[key] = struct{}{}
 	}
 	for _, req := range reqs {
 		for _, list := range req {
@@ -503,6 +505,51 @@ func contextualPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) map[string]
 		}
 	}
 	return keys
+}
+
+// mixedFormPlaceholders returns, sorted, the placeholder keys an operation's
+// requirements use in BOTH a contextual requirement (see
+// contextualPlaceholders) and a 3-segment one, across every alternative and
+// scheme; nil when there are none.
+//
+// One binding serves the whole operation, but the two forms need different
+// values: a contextual slot binds the canonical encoding, a 3-segment one the
+// decoded value. Binding the encoding for both let a plain grant whose literal
+// name looks like an encoding (files:a%20b:read) admit a different name ("a
+// b"), so the route build refuses such an operation instead (#277 quad, sec
+// F1). Different keys reading the same source are fine.
+func mixedFormPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) []string {
+	contextual := contextualPlaceholders(reqs)
+	if contextual == nil {
+		return nil
+	}
+	var mixed []string
+	for _, req := range reqs {
+		for _, list := range req {
+			for _, s := range list {
+				parts := strings.Split(s, ":")
+				if len(parts) != 3 {
+					continue
+				}
+				key := placeholderKey(parts[1])
+				if _, both := contextual[key]; key == "" || !both || slices.Contains(mixed, key) {
+					continue
+				}
+				mixed = append(mixed, key)
+			}
+		}
+	}
+	slices.Sort(mixed)
+	return mixed
+}
+
+// placeholderKey mirrors the entitlements library's unexported rule: the key
+// when name is "{key}", else "". "{}" is a literal name, not a placeholder.
+func placeholderKey(name string) string {
+	if len(name) > 2 && strings.HasPrefix(name, "{") && strings.HasSuffix(name, "}") {
+		return name[1 : len(name)-1]
+	}
+	return ""
 }
 
 // contextualParts splits s on ':' and reports whether it has the shape
@@ -545,17 +592,20 @@ func splitContextualLeaf(s string) (chain, resource, name, verb string, ok bool)
 // entitlements.EncodeResourceName of it, in place. A key absent from binding
 // is left absent.
 //
-// A key in contextual is encoded wherever else the operation uses it: if a
-// 3-segment requirement on the same operation shares the key, it is checked
-// against the encoded value too. That fails closed: a name with reserved
-// characters no longer matches a decoded 3-segment grant, so it denies and
-// never widens (#277, ruling R1). One binding per key, never two.
+// A key is never shared with a 3-segment requirement on the same operation:
+// the route build refuses such an operation (mixedFormPlaceholders), so every
+// requirement reading a key here wants the encoded value.
 //
-// A value with no canonical encoding (not well-formed UTF-8) can name no
-// grant. Its key is removed, so it stays unbound, and the result is false: the
-// gate answers 400, since the caller sent the value. Left to
-// BindRequirements, an unbound path key would be classed as a CR fault (500),
-// which any caller could drive with one bad byte.
+// Two values are refused instead, and the result is false: the gate answers
+// 400, since the caller sent the value. Each key is removed, so it stays
+// unbound; left to BindRequirements, an unbound path key would be classed as a
+// CR fault (500), which any caller could drive with one bad byte.
+//   - A value with no canonical encoding (empty, or not well-formed UTF-8)
+//     can name no grant.
+//   - A raw "*" would encode to the literal name %2A and pass the gate for a
+//     wildcard holder, while the backend receives a "*" it may read as "all".
+//     A 3-segment placeholder refuses it too (ErrInvalidBoundValue, also a
+//     400), so a literal "*" name is unreachable through any placeholder.
 func canonicalizeContextual(binding entitlements.Binding, contextual map[string]struct{}) bool {
 	ok := true
 	for key := range contextual {
@@ -564,7 +614,7 @@ func canonicalizeContextual(binding entitlements.Binding, contextual map[string]
 			continue
 		}
 		enc, err := entitlements.EncodeResourceName(v)
-		if err != nil {
+		if err != nil || v == "*" {
 			delete(binding, key)
 			ok = false
 			continue

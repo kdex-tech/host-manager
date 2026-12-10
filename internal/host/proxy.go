@@ -479,6 +479,14 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 				if ck := contextualPlaceholders(raw); ck != nil {
 					contextualKeys[key] = ck
 				}
+				// A key bound in both forms would need two values; refuse
+				// the route's binding as a malformed declaration is refused:
+				// nothing binds, so every request is a CR fault (#277).
+				if mixed := mixedFormPlaceholders(raw); mixed != nil {
+					hh.log.Error(nil, "placeholder used in both a contextual and a 3-segment requirement; placeholders on this route will not bind",
+						"function", fn.Name, "route", key, "keys", mixed)
+					invalidBindings[key] = struct{}{}
+				}
 			}
 		}
 	}
@@ -781,10 +789,11 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 			}
 			// A placeholder in a contextual requirement binds canonically
 			// encoded: contextual grants are, and matching compares bytes
-			// (#277). One with no encoding names no grant: refuse it here,
-			// as the caller's error.
+			// (#277). One with no encoding names no grant, and a raw "*"
+			// would bind a literal the backend may read as "all": refuse
+			// both here, as the caller's error.
 			if !canonicalizeContextual(binding, fh.contextualKeys[key]) {
-				log.V(1).Info("requirement binding refused: a contextual value has no canonical encoding",
+				log.V(1).Info("requirement binding refused: a contextual value is \"*\" or has no canonical encoding",
 					"function", fn.Name, "route", key)
 				http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 				return
