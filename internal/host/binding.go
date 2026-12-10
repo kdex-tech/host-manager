@@ -488,25 +488,14 @@ func contextualPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) map[string]
 	for _, req := range reqs {
 		for _, list := range req {
 			for _, s := range list {
-				parts := strings.Split(s, ":")
+				parts, ok := contextualParts(s)
+				if !ok {
+					continue // 3 segments or fewer, or opaque: binds nothing here
+				}
 				n := len(parts)
-				if n < 4 {
-					continue
-				}
-				middles := parts[1 : n-2]
-				contextual := true
-				for _, seg := range middles {
-					if !strings.Contains(seg, "@") {
-						contextual = false // opaque to entitlements: binds nothing
-						break
-					}
-				}
-				if !contextual {
-					continue
-				}
 				// The context name ends at the LAST '@', as entitlements
 				// splits it.
-				for _, seg := range middles {
+				for _, seg := range parts[1 : n-2] {
 					add(seg[:strings.LastIndex(seg, "@")])
 				}
 				add(parts[n-2])
@@ -514,6 +503,42 @@ func contextualPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) map[string]
 		}
 	}
 	return keys
+}
+
+// contextualParts splits s on ':' and reports whether it has the shape
+// entitlements parses as contextual: 4+ segments, every middle segment
+// carrying an '@'. A 4+ segment string with a middle lacking '@' is opaque to
+// entitlements. The library exposes no parse accessor (entitlements#11), so
+// this mirrors its splitContexts and is the one place host-manager does.
+func contextualParts(s string) ([]string, bool) {
+	parts := strings.Split(s, ":")
+	n := len(parts)
+	if n < 4 {
+		return nil, false
+	}
+	for _, seg := range parts[1 : n-2] {
+		if !strings.Contains(seg, "@") {
+			return nil, false
+		}
+	}
+	return parts, true
+}
+
+// splitContextualLeaf splits a contextual entitlement into its context chain
+// (everything before the leaf triple, verbatim, e.g.
+// "tenants:t1@vector_stores:vs_x") and its leaf resource, name and verb. The
+// leaf resource follows the LAST '@' of the last middle segment, as
+// entitlements splits it. ok is false when s is not contextual.
+func splitContextualLeaf(s string) (chain, resource, name, verb string, ok bool) {
+	parts, ok := contextualParts(s)
+	if !ok {
+		return "", "", "", "", false
+	}
+	n := len(parts)
+	last := parts[n-3]
+	at := strings.LastIndex(last, "@")
+	chain = strings.Join(parts[:n-3], ":") + ":" + last[:at] // n >= 4
+	return chain, last[at+1:], parts[n-2], parts[n-1], true
 }
 
 // canonicalizeContextual replaces each contextual key's bound value with

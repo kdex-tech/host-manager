@@ -66,9 +66,13 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 					Get: &openapi.Operation{
 						Description: "Lists the (resource, verb) pairs and opaque scopes something on this host checks: " +
 							"every operation's security requirements and " + kdexEntitlementsExtension + " entries, " +
-							"plus the implicit pages/read and functions/read identities. Clamped to the caller's " +
-							"held entitlements by default (\"all\" when a held entitlement covers every name, else " +
-							"the specific names held); ?all=true returns it unclamped. Advice for a UI, not enforcement.",
+							"plus the implicit pages/read and functions/read identities; a contextual requirement " +
+							"(e.g. vector_stores:{vs}@tags:{tag}:read) declares its leaf pair (tags, read). Clamped to the caller's " +
+							"held entitlements by default: \"all\" when a held context-less entitlement covers every name, else " +
+							"the specific names held; \"contexts\" lists, per held context chain (verbatim, e.g. " +
+							"vector_stores:vs_x), whether a held contextual entitlement covers every name there (\"all\") or " +
+							"which names, and is omitted when empty. ?all=true returns it unclamped, with no contexts. " +
+							"Advice for a UI, not enforcement.",
 						OperationID: "entitlement-catalog-get",
 						Parameters: openapi.Parameters{
 							&openapi.ParameterRef{Value: &openapi.Parameter{
@@ -81,7 +85,7 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 						Responses: openapi.NewResponses(
 							openapi.WithName("200", &openapi.Response{
 								Content:     openapi.NewContentWithSchema(&openapi.Schema{Type: &openapi.Types{openapi.TypeObject}}, []string{"application/json"}),
-								Description: new("{resources: [{resource, verbs: [{verb, all?, names?}]}], scopes: [...]}"),
+								Description: new("{resources: [{resource, verbs: [{verb, all?, names?, contexts?: [{context, all, names?}]}]}], scopes: [...]}"),
 							}),
 							openapi.WithStatus(401, &openapi.ResponseRef{Ref: ko.RespRefUnauthorized}),
 						),
@@ -99,8 +103,10 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 // declaredEntitlements walks the registered paths and returns every declared
 // (resource -> verbs) pair and every opaque scope. A requirement that is not
 // well-formed (entitlements.ValidateRequirement) is skipped rather than
-// misreported -- the lenient verification parser would read "a:b:c:d" as an
-// opaque scope.
+// misreported: the lenient verification parser would read a 4+ segment string
+// with a middle lacking '@' (e.g. "a:b:c:d") as an opaque scope. A contextual
+// requirement (e.g. "vector_stores:{vs}@tags:{tag}:read") declares its LEAF
+// pair, here (tags, read); its context resources are not declared by it.
 func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]struct{}, map[string]struct{}) {
 	pairs := map[string]map[string]struct{}{}
 	scopes := map[string]struct{}{}
@@ -122,6 +128,12 @@ func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]s
 			addPair(parts[0], parts[1])
 		case 3:
 			addPair(parts[0], parts[2])
+		default:
+			// ValidateRequirement admits 4+ segments only in the contextual
+			// shape.
+			if _, resource, _, verb, ok := splitContextualLeaf(req); ok {
+				addPair(resource, verb)
+			}
 		}
 	}
 
@@ -203,18 +215,35 @@ type catalogResource struct {
 type catalogVerbChoice struct {
 	Verb string `json:"verb"`
 	// All is set when the caller may grant the verb for every name. Nil when
-	// the catalog is unclamped.
+	// the catalog is unclamped. Context-less grants only.
 	All *bool `json:"all,omitempty"`
 	// Names are the specific names the caller holds the verb for, when All
-	// is false.
+	// is false. Context-less grants only.
+	Names []string `json:"names,omitempty"`
+	// Contexts are what the caller may grant under a context chain, from its
+	// held contextual grants (#277). Omitted when empty, so a caller holding
+	// only context-less grants sees the same bytes as before contexts existed.
+	// Never set when the catalog is unclamped.
+	Contexts []catalogContextChoice `json:"contexts,omitempty"`
+}
+
+// catalogContextChoice is the grantable part of one held context chain.
+type catalogContextChoice struct {
+	// Context is the held grant's chain verbatim: everything before the leaf
+	// triple, e.g. "vector_stores:vs_x" or "tenants:t1@vector_stores:*".
+	Context string `json:"context"`
+	// All is set when the caller may grant <context>@<resource>:*:<verb>.
+	All bool `json:"all"`
+	// Names are the leaf names held under Context, when All is false.
 	Names []string `json:"names,omitempty"`
 }
 
 // catalogFrom builds the response. With held == nil it is unclamped; otherwise
 // a pair is kept only when some held entitlement dominates it for some name,
-// and a scope only when it is held exactly. Dominance is entitlements.Dominates,
-// the attenuation predicate, so the catalog can never offer more than a
-// VerifyAttenuation check at save time would accept.
+// either context-less or under some context, and a scope only when it is held
+// exactly. Dominance is entitlements.Dominates, the attenuation predicate, so
+// the catalog can never offer more than a VerifyAttenuation check at save time
+// would accept.
 func catalogFrom(pairs map[string]map[string]struct{}, scopes map[string]struct{}, held []string) entitlementCatalog {
 	clamp := held != nil
 	cat := entitlementCatalog{Resources: []catalogResource{}, Scopes: []string{}}
@@ -226,11 +255,11 @@ func catalogFrom(pairs map[string]map[string]struct{}, scopes map[string]struct{
 				res.Verbs = append(res.Verbs, catalogVerbChoice{Verb: verb})
 				continue
 			}
-			all, names := grantable(held, resource, verb)
-			if !all && len(names) == 0 {
+			all, names, contexts := grantable(held, resource, verb)
+			if !all && len(names) == 0 && len(contexts) == 0 {
 				continue
 			}
-			choice := catalogVerbChoice{Verb: verb, All: new(all)}
+			choice := catalogVerbChoice{Verb: verb, All: new(all), Contexts: contexts}
 			if !all {
 				choice.Names = names
 			}
@@ -249,25 +278,95 @@ func catalogFrom(pairs map[string]map[string]struct{}, scopes map[string]struct{
 	return cat
 }
 
-// grantable reports whether the held set dominates resource:*:verb (all), and
-// otherwise the specific names it dominates resource:<name>:verb for.
-func grantable(held []string, resource, verb string) (bool, []string) {
-	var names []string
+// grantable reports, from the context-less held grants, whether the held set
+// dominates resource:*:verb (all) and otherwise the specific names it
+// dominates resource:<name>:verb for; and, from the held contextual grants
+// whose leaf resource is resource, what each context chain dominates (see
+// grantableContexts).
+func grantable(held []string, resource, verb string) (bool, []string, []catalogContextChoice) {
+	var names, contextless []string
 	for _, h := range held {
 		parts := strings.Split(h, ":")
 		if len(parts) < 2 || len(parts) > 3 || parts[0] != resource {
 			continue
 		}
 		if entitlements.Dominates(h, resource+":*:"+verb) {
-			return true, nil
+			// A context-less grant covers every context too, so there is
+			// nothing left to offer per context.
+			return true, nil, nil
 		}
+		contextless = append(contextless, h)
 		if len(parts) == 3 && entitlements.Dominates(h, resource+":"+parts[1]+":"+verb) &&
 			!slices.Contains(names, parts[1]) {
 			names = append(names, parts[1])
 		}
 	}
 	slices.Sort(names)
-	return false, names
+	return false, names, grantableContexts(held, contextless, resource, verb)
+}
+
+// grantableContexts groups the held contextual grants whose leaf resource is
+// resource by their context chain, verbatim: All when the grant dominates
+// <chain>@resource:*:verb, else the leaf names it dominates
+// <chain>@resource:<name>:verb for. Entries with the same chain merge (All
+// wins over names) and come back sorted by chain.
+//
+// An offer that a context-less held grant already dominates is suppressed,
+// decided by Dominates: a context-less grant covers every context, and the
+// top-level names already offer it. Chains are not otherwise compared with
+// each other, so a held vector_stores:* chain does not hide a vector_stores:x
+// one; each held chain is offered as held.
+func grantableContexts(held, contextless []string, resource, verb string) []catalogContextChoice {
+	covered := func(candidate string) bool {
+		for _, c := range contextless {
+			if entitlements.Dominates(c, candidate) {
+				return true
+			}
+		}
+		return false
+	}
+	byChain := map[string]*catalogContextChoice{}
+	at := func(chain string) *catalogContextChoice {
+		c := byChain[chain]
+		if c == nil {
+			c = &catalogContextChoice{Context: chain}
+			byChain[chain] = c
+		}
+		return c
+	}
+	for _, h := range held {
+		chain, leaf, name, _, ok := splitContextualLeaf(h)
+		if !ok || leaf != resource {
+			continue
+		}
+		prefix := chain + "@" + resource + ":"
+		// No context-less grant dominates resource:*:verb (grantable returned
+		// early otherwise), so none dominates this wildcard offer either.
+		if entitlements.Dominates(h, prefix+"*:"+verb) {
+			at(chain).All = true
+			continue
+		}
+		candidate := prefix + name + ":" + verb
+		if entitlements.Dominates(h, candidate) && !covered(candidate) {
+			c := at(chain)
+			if !slices.Contains(c.Names, name) {
+				c.Names = append(c.Names, name)
+			}
+		}
+	}
+	if len(byChain) == 0 {
+		return nil
+	}
+	out := make([]catalogContextChoice, 0, len(byChain))
+	for _, chain := range sortedKeys(byChain) {
+		c := *byChain[chain]
+		if c.All {
+			c.Names = nil
+		}
+		slices.Sort(c.Names)
+		out = append(out, c)
+	}
+	return out
 }
 
 func sortedKeys[V any](m map[string]V) []string {

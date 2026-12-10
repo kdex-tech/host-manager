@@ -280,6 +280,28 @@ func TestContextualPlaceholders(t *testing.T) {
 	})
 }
 
+// splitContextualLeaf mirrors the entitlements contextual split: the chain is
+// everything before the leaf triple, verbatim, and the leaf resource follows
+// the LAST '@' (a context name may carry one).
+func TestSplitContextualLeaf(t *testing.T) {
+	for _, tc := range []struct {
+		in, chain, resource, name, verb string
+		ok                              bool
+	}{
+		{"vector_stores:vs_x@tags:*:read", "vector_stores:vs_x", "tags", "*", "read", true},
+		{"tenants:t1@vector_stores:vs_x@tags:a:read", "tenants:t1@vector_stores:vs_x", "tags", "a", "read", true},
+		{"users:alice@x.com@docs:d1:all", "users:alice@x.com", "docs", "d1", "all", true},
+		{"vector_stores:*@tags::read", "vector_stores:*", "tags", "", "read", true},
+		{"a:b:c:d", "", "", "", "", false}, // a middle lacks '@': opaque
+		{"tags:*:read", "", "", "", "", false},
+		{"scope", "", "", "", "", false},
+	} {
+		chain, resource, name, verb, ok := splitContextualLeaf(tc.in)
+		assert.Equal(t, tc.ok, ok, tc.in)
+		assert.Equal(t, []string{tc.chain, tc.resource, tc.name, tc.verb}, []string{chain, resource, name, verb}, tc.in)
+	}
+}
+
 // A contextual key binds canonically encoded; any other key is untouched; a
 // value with no encoding is removed and reported.
 func TestCanonicalizeContextual(t *testing.T) {
