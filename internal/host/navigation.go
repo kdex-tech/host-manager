@@ -45,18 +45,45 @@ func (hh *HostHandler) treeEntitlements(ctx context.Context) *entitlements.Parse
 	return &p
 }
 
-// visibleChildren checks each page's visibility once and buckets the visible
-// ones by parent name ("" for top-level pages), so a tree build costs N
-// checks rather than N per level (#285). Buckets keep hh.tree's name order,
-// so the build does not depend on map iteration order (#286). A
-// parentPageRef with an empty name names no page: such a page is in no
-// bucket, as it was in no tree before. Caller holds hh.mu.RLock.
+// treeVisibility is one tree build's visibility decisions: visible records
+// visibleInTree for every page in hh.tree, by page name, and children holds
+// the visible pages bucketed by parent name ("" for top-level pages).
+type treeVisibility struct {
+	children map[string][]page.PageHandler
+	visible  map[string]bool
+}
+
+// isVisible is the build's recorded decision for handler, so a rewrite
+// alias's target is not checked a second time (#277: P+A checks become P).
+// A page the build did not see falls back to visibleInTree.
+func (hh *HostHandler) isVisible(
+	vis treeVisibility,
+	handler page.PageHandler,
+	parsedUserEntitlements *entitlements.ParsedEntitlements,
+) bool {
+	if v, ok := vis.visible[handler.Name]; ok {
+		return v
+	}
+	return hh.visibleInTree(handler, parsedUserEntitlements)
+}
+
+// visibleChildren checks each page's visibility once, records the decision,
+// and buckets the visible ones by parent name ("" for top-level pages), so a
+// tree build costs N checks rather than N per level (#285). Buckets keep
+// hh.tree's name order, so the build does not depend on map iteration order
+// (#286). A parentPageRef with an empty name names no page: such a page is
+// in no bucket, as it was in no tree before. Caller holds hh.mu.RLock.
 func (hh *HostHandler) visibleChildren(
 	parsedUserEntitlements *entitlements.ParsedEntitlements,
-) map[string][]page.PageHandler {
-	children := map[string][]page.PageHandler{}
+) treeVisibility {
+	vis := treeVisibility{
+		children: map[string][]page.PageHandler{},
+		visible:  make(map[string]bool, len(hh.tree.pages)),
+	}
 	for _, handler := range hh.tree.pages {
-		if !hh.visibleInTree(handler, parsedUserEntitlements) {
+		visible := hh.visibleInTree(handler, parsedUserEntitlements)
+		vis.visible[handler.Name] = visible
+		if !visible {
 			continue
 		}
 		parentName := ""
@@ -66,9 +93,9 @@ func (hh *HostHandler) visibleChildren(
 			}
 			parentName = ref.Name
 		}
-		children[parentName] = append(children[parentName], handler)
+		vis.children[parentName] = append(vis.children[parentName], handler)
 	}
-	return children
+	return vis
 }
 
 // pageMap is the page tree BuildMenuEntries gives the caller in ctx, as a
@@ -93,7 +120,7 @@ func (hh *HostHandler) pageMap(ctx context.Context, l language.Tag) map[string]a
 // hh.mu.RLock.
 func (hh *HostHandler) firstAuthorizedPage(userEntitlements *entitlements.ParsedEntitlements) string {
 	var candidates []page.PageHandler
-	for _, ph := range hh.visibleChildren(userEntitlements)[""] {
+	for _, ph := range hh.visibleChildren(userEntitlements).children[""] {
 		if pageModeOf(ph.Page) != render.PageTypeText {
 			candidates = append(candidates, ph)
 		}
@@ -180,12 +207,14 @@ func pageModeOf(spec *kdexv1alpha1.KDexPageSpec) render.PageType {
 // sitemap can list it as the canonical URL instead of the alias. Href is
 // empty when the target is not servable, when the path cannot be built, or
 // when the target is a page this tree hides, so a sitemap never lists a
-// gated target. Kind and Name are always set: /-/openapi already publishes
-// them. Caller holds hh.mu.RLock.
+// gated target. The target's visibility is the build's recorded decision
+// (vis), not a second check. Kind and Name are always set: /-/openapi already
+// publishes them. Caller holds hh.mu.RLock.
 func (hh *HostHandler) rewriteEntry(
 	alias page.PageHandler,
 	l *language.Tag,
 	parsedUserEntitlements *entitlements.ParsedEntitlements,
+	vis treeVisibility,
 ) *render.PageRewrite {
 	rw := alias.Page.Rewrite
 	entry := &render.PageRewrite{
@@ -195,7 +224,7 @@ func (hh *HostHandler) rewriteEntry(
 	}
 	if rw.TargetRef.Kind == "KDexPage" {
 		target, ok := hh.tree.byName[rw.TargetRef.Name]
-		if !ok || !hh.visibleInTree(target, parsedUserEntitlements) {
+		if !ok || !hh.isVisible(vis, target, parsedUserEntitlements) {
 			return entry
 		}
 	}
@@ -228,9 +257,9 @@ func (hh *HostHandler) buildMenuEntriesRecursive(entry *render.PageEntry,
 	isDefaultLanguage bool,
 	parentName string,
 	parsedUserEntitlements *entitlements.ParsedEntitlements,
-	children map[string][]page.PageHandler,
+	vis treeVisibility,
 ) {
-	for _, handler := range children[parentName] {
+	for _, handler := range vis.children[parentName] {
 		ph := handler.Page
 
 		if entry.Children == nil {
@@ -266,7 +295,7 @@ func (hh *HostHandler) buildMenuEntriesRecursive(entry *render.PageEntry,
 		// from an HTML page without a tag (#284).
 		switch pageEntry.Type {
 		case render.PageTypeRewrite:
-			pageEntry.Rewrite = hh.rewriteEntry(handler, l, parsedUserEntitlements)
+			pageEntry.Rewrite = hh.rewriteEntry(handler, l, parsedUserEntitlements, vis)
 		case render.PageTypeText:
 			pageEntry.MimeType = ph.MimeType
 		}
@@ -289,7 +318,7 @@ func (hh *HostHandler) buildMenuEntriesRecursive(entry *render.PageEntry,
 			}
 		}
 
-		hh.buildMenuEntriesRecursive(&pageEntry, l, isDefaultLanguage, handler.Name, parsedUserEntitlements, children)
+		hh.buildMenuEntriesRecursive(&pageEntry, l, isDefaultLanguage, handler.Name, parsedUserEntitlements, vis)
 
 		(*entry.Children)[label] = pageEntry
 	}
