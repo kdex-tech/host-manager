@@ -378,6 +378,11 @@ type KDexFunctionHandler struct {
 	// malformed. Such a route binds nothing: falling back to the same-named
 	// path parameter would bind a source the author did not declare.
 	invalidBindings map[string]struct{}
+	// contextualKeys holds, per route (keyed like parsedRequirements), the
+	// placeholder keys its requirements use in a contextual requirement.
+	// Those bind canonically encoded (canonicalizeContextual, #277). A route
+	// with none is absent.
+	contextualKeys map[string]map[string]struct{}
 	// declaredOps is every operation the spec explicitly declares, keyed
 	// method + " " + pattern, whether or not it declares security. It is the
 	// source of truth for what is declared; parsedRequirements holds only the

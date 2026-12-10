@@ -402,6 +402,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	parsedRequirements := make(map[string]entitlements.ParsedRequirements)
 	bindingSpecs := make(map[string]bindingSpec)
 	invalidBindings := make(map[string]struct{})
+	contextualKeys := make(map[string]map[string]struct{})
 	// declaredOps is every operation the spec declares, keyed method + " " +
 	// pattern. It is what makes an UNDECLARED route refusable: without it, the
 	// gate below could not tell "this route declares no requirements" from
@@ -475,6 +476,9 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 					}
 				}
 				parsedRequirements[key] = hh.authChecker.ParseRequirements(raw)
+				if ck := contextualPlaceholders(raw); ck != nil {
+					contextualKeys[key] = ck
+				}
 			}
 		}
 	}
@@ -497,6 +501,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		parsedRequirements: parsedRequirements,
 		bindingSpecs:       bindingSpecs,
 		invalidBindings:    invalidBindings,
+		contextualKeys:     contextualKeys,
 		declaredOps:        declaredOps,
 		declaredMethods:    declaredMethods,
 		patternMux:         patternMux,
@@ -774,12 +779,23 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 			if !malformedBinding {
 				binding = resolveBinding(r, pattern, spec, pkeys)
 			}
+			// A placeholder in a contextual requirement binds canonically
+			// encoded: contextual grants are, and matching compares bytes
+			// (#277). One with no encoding names no grant: refuse it here,
+			// as the caller's error.
+			if !canonicalizeContextual(binding, fh.contextualKeys[key]) {
+				log.V(1).Info("requirement binding refused: a contextual value has no canonical encoding",
+					"function", fn.Name, "route", key)
+				http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+				return
+			}
 			boundReqs, bindErr := authChecker.BindRequirements(reqs, binding)
 			if bindErr != nil {
 				// A bound value of "*", or one containing ':', came from the
 				// caller's own request: a client error, not a CR fault. As a
 				// 500 it let any anonymous caller drive error-logged 5xx by
-				// putting "*" in a path.
+				// putting "*" in a path. Only a 3-segment-only placeholder
+				// can bind one: a contextual value is encoded above.
 				if errors.Is(bindErr, entitlements.ErrInvalidBoundValue) {
 					log.V(1).Info("requirement binding failed: invalid bound value",
 						"function", fn.Name, "route", key)

@@ -8,6 +8,7 @@ import (
 
 	entitlements "github.com/kdex-tech/entitlements/go"
 	"github.com/stretchr/testify/assert"
+	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 )
 
 func TestPathParamFromMatch(t *testing.T) {
@@ -245,6 +246,53 @@ func TestPlaceholderKeys(t *testing.T) {
 	t.Run("no spec and no params yields empty", func(t *testing.T) {
 		assert.Empty(t, placeholderKeys(nil, "/v1/ingest"))
 	})
+}
+
+// contextualPlaceholders picks out exactly the keys entitlements binds in a
+// contextual requirement: context names and the leaf resourceName, nothing
+// from a 3-segment or an opaque (no '@') requirement.
+func TestContextualPlaceholders(t *testing.T) {
+	keys := func(m map[string]struct{}) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		return out
+	}
+	t.Run("context names and leaf name", func(t *testing.T) {
+		got := contextualPlaceholders([]kdexv1alpha1.SecurityRequirement{
+			{"bearer": {"functions:/api:read", "files:{name}:read", "vector_stores:{vs}@tags:{tag}:read"}},
+			{"oauth2": {"users:{u}@docs:{d}@notes:n1:read"}},
+		})
+		assert.ElementsMatch(t, []string{"vs", "tag", "u", "d"}, keys(got))
+	})
+	t.Run("a context name splits at the last '@'", func(t *testing.T) {
+		got := contextualPlaceholders([]kdexv1alpha1.SecurityRequirement{
+			{"bearer": {"users:a@{x}@docs:{d}:read"}},
+		})
+		assert.ElementsMatch(t, []string{"d"}, keys(got), "a@{x} is the name, not {x}")
+	})
+	t.Run("3-segment and opaque requirements contribute nothing", func(t *testing.T) {
+		assert.Nil(t, contextualPlaceholders([]kdexv1alpha1.SecurityRequirement{
+			{"bearer": {"files:{name}:read", "a:{b}:{c}:read", "tags:read", "{}:x@y:{}:read"}},
+		}))
+		assert.Nil(t, contextualPlaceholders(nil))
+	})
+}
+
+// A contextual key binds canonically encoded; any other key is untouched; a
+// value with no encoding is removed and reported.
+func TestCanonicalizeContextual(t *testing.T) {
+	ctx := map[string]struct{}{"tag": {}, "vs": {}, "missing": {}}
+	b := entitlements.Binding{"tag": "vis:members", "vs": "*", "name": "café"}
+	assert.True(t, canonicalizeContextual(b, ctx))
+	assert.Equal(t, entitlements.Binding{"tag": "vis%3Amembers", "vs": "%2A", "name": "café"}, b)
+
+	b = entitlements.Binding{"tag": "\xff", "vs": "vs1"}
+	assert.False(t, canonicalizeContextual(b, ctx))
+	assert.Equal(t, entitlements.Binding{"vs": "vs1"}, b, "an unencodable value stays unbound")
+
+	assert.True(t, canonicalizeContextual(nil, ctx), "a nil binding (malformed declaration) is a no-op")
 }
 
 // A bracketed bound name's aliases are the keys PHP reads as it -- text after

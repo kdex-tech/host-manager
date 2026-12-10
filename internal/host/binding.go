@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	entitlements "github.com/kdex-tech/entitlements/go"
+	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 )
 
 // pathParamFromMatch extracts a path parameter's value by re-matching the route
@@ -462,6 +463,90 @@ func readSource(r *http.Request, pattern string, src bindingSource) (string, boo
 		return "", false
 	}
 	return v, true
+}
+
+// contextualPlaceholders returns the placeholder keys an operation's
+// requirements use in a contextual requirement (4+ ':'-segments, every middle
+// segment carrying an '@', the shape entitlements parses as contextual): each
+// {key} context name and the {key} leaf resourceName. Nil when there are none.
+//
+// Under entitlements 0.7.0 a contextual held grant must be canonically
+// encoded, and matching compares bytes, so such a key binds the canonical
+// encoding of its value (canonicalizeContextual). A key used only in
+// 3-segment requirements binds the decoded value, exactly as before (#277).
+func contextualPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) map[string]struct{} {
+	var keys map[string]struct{}
+	add := func(name string) {
+		if len(name) <= 2 || !strings.HasPrefix(name, "{") || !strings.HasSuffix(name, "}") {
+			return
+		}
+		if keys == nil {
+			keys = make(map[string]struct{})
+		}
+		keys[name[1:len(name)-1]] = struct{}{}
+	}
+	for _, req := range reqs {
+		for _, list := range req {
+			for _, s := range list {
+				parts := strings.Split(s, ":")
+				n := len(parts)
+				if n < 4 {
+					continue
+				}
+				middles := parts[1 : n-2]
+				contextual := true
+				for _, seg := range middles {
+					if !strings.Contains(seg, "@") {
+						contextual = false // opaque to entitlements: binds nothing
+						break
+					}
+				}
+				if !contextual {
+					continue
+				}
+				// The context name ends at the LAST '@', as entitlements
+				// splits it.
+				for _, seg := range middles {
+					add(seg[:strings.LastIndex(seg, "@")])
+				}
+				add(parts[n-2])
+			}
+		}
+	}
+	return keys
+}
+
+// canonicalizeContextual replaces each contextual key's bound value with
+// entitlements.EncodeResourceName of it, in place. A key absent from binding
+// is left absent.
+//
+// A key in contextual is encoded wherever else the operation uses it: if a
+// 3-segment requirement on the same operation shares the key, it is checked
+// against the encoded value too. That fails closed: a name with reserved
+// characters no longer matches a decoded 3-segment grant, so it denies and
+// never widens (#277, ruling R1). One binding per key, never two.
+//
+// A value with no canonical encoding (not well-formed UTF-8) can name no
+// grant. Its key is removed, so it stays unbound, and the result is false: the
+// gate answers 400, since the caller sent the value. Left to
+// BindRequirements, an unbound path key would be classed as a CR fault (500),
+// which any caller could drive with one bad byte.
+func canonicalizeContextual(binding entitlements.Binding, contextual map[string]struct{}) bool {
+	ok := true
+	for key := range contextual {
+		v, bound := binding[key]
+		if !bound {
+			continue
+		}
+		enc, err := entitlements.EncodeResourceName(v)
+		if err != nil {
+			delete(binding, key)
+			ok = false
+			continue
+		}
+		binding[key] = enc
+	}
+	return ok
 }
 
 // placeholderKeys returns the placeholder names worth resolving for a route:

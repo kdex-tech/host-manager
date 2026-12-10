@@ -226,10 +226,11 @@ func (ac *AuthorizationChecker) ParseRequirements(kdexreqs []kdexv1alpha1.Securi
 	return ac.ec.ParseRequirements(requirements)
 }
 
-// BindRequirements substitutes each {placeholder} resourceName in reqs with its
-// bound value. Delegates to the entitlements checker; see its doc comment for
-// the error contract (ErrUnboundPlaceholder / ErrInvalidBoundValue /
-// ErrWildcardRequirement).
+// BindRequirements substitutes each {placeholder} in reqs with its bound
+// value: a resourceName, and since entitlements v0.7.0 a context name too
+// (vector_stores:{vs}@tags:{tag}:read binds both). Delegates to the
+// entitlements checker; see its doc comment for the error contract
+// (ErrUnboundPlaceholder / ErrInvalidBoundValue / ErrWildcardRequirement).
 func (ac *AuthorizationChecker) BindRequirements(
 	reqs entitlements.ParsedRequirements,
 	binding entitlements.Binding,
