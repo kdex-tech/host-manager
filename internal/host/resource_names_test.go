@@ -163,6 +163,70 @@ func TestResourceNames_VerbClampsToGrantableNames(t *testing.T) {
 	assert.Equal(t, []string{"analysts", "engineers"}, names(body))
 }
 
+// The ?verb= clamp considers only held grants that could dominate
+// <resource>:<name>:<verb>; this pins its answers across held shapes: verb
+// all, the short and medium wildcards, other resources, opaque strings, and
+// contextual grants (which never satisfy a context-less name). See #277.
+func TestResourceNames_VerbClampHeldShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		verb string
+		held []string
+		want []string
+	}{
+		{"verb all held, wildcard name", "assign", []string{"roles:*:all"}, []string{"analysts", "engineers"}},
+		{"verb all held, one name", "assign", []string{"roles:analysts:all"}, []string{"analysts"}},
+		{"verb all requested, all held", "all", []string{"roles:engineers:all"}, []string{"engineers"}},
+		{"verb all requested, specific held", "all", []string{"roles::assign"}, []string{}},
+		{"short syntax", "read", []string{"roles:read"}, []string{"analysts", "engineers"}},
+		{"medium syntax", "read", []string{"roles::read"}, []string{"analysts", "engineers"}},
+		{"wrong verb", "read", []string{"roles:analysts:assign"}, []string{}},
+		{"other resource", "read", []string{"secrets:*:all", "rolesx:*:all", "role:*:all"}, []string{}},
+		{"opaque", "read", []string{"roles", "roles:analysts:read:x"}, []string{}},
+		{"contextual held", "read", []string{"vector_stores:*@roles:*:read", "roles:x@roles:*:read"}, []string{}},
+		{"mixed", "read", []string{"secrets:*:read", "vector_stores:*@roles:*:read", "roles:engineers:all", "roles:analysts:read"},
+			[]string{"analysts", "engineers"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNamesFixture(t)
+			code, body := f.get(t, "/-/entitlements/resources/roles/names?verb="+tc.verb, tc.held)
+			require.Equal(t, http.StatusOK, code)
+			assert.Equal(t, tc.want, names(body))
+		})
+	}
+}
+
+// heldForResource drops only grants that cannot dominate a context-less
+// <resource>:<name>:<verb>: over every pair here, attenuation against the
+// pre-filtered list answers exactly as against the whole list.
+func TestHeldForResource_SameAnswersAsTheWholeList(t *testing.T) {
+	held := []string{
+		"roles:*:all", "roles:analysts:all", "roles:engineers:read", "roles:read", "roles::assign",
+		"secrets:*:read", "rolesx:*:all", "role:*:all", "roles", "roles:a:b:c", "x",
+		"vector_stores:*@roles:*:read", "roles:x@roles:*:read", "roles:*@secrets:*:all",
+	}
+	reqNames := []string{"analysts", "engineers", "x", "caf%C3%A9", "%2A"}
+	verbs := []string{"read", "assign", "update", "all"}
+	for i := range held {
+		// Every contiguous window of held, so each grant is tried alone and in company.
+		for j := i + 1; j <= len(held); j++ {
+			set := held[i:j]
+			pre := heldForResource(set, "roles")
+			for _, n := range reqNames {
+				for _, v := range verbs {
+					req := []string{"roles:" + n + ":" + v}
+					_, whole := entitlements.VerifyAttenuation(set, req)
+					_, filtered := entitlements.VerifyAttenuation(pre, req)
+					assert.Equal(t, whole, filtered, "held %v, requested %s", set, req[0])
+				}
+			}
+		}
+	}
+	assert.Equal(t, []string{"roles:read", "roles:x@roles:*:read"},
+		heldForResource([]string{"secrets:*:read", "roles:read", "roles", "rolesx:read", "roles:x@roles:*:read"}, "roles"))
+}
+
 // A raw name from an owner such as "x@secrets:prod", placed into
 // roles:<name>:read, would parse as the CONTEXTUAL secrets:prod:read under
 // context roles:x, which a held secrets:*:read dominates. Such a name is not a

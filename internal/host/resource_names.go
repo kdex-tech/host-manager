@@ -141,8 +141,9 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			return !isListableName(n.Name)
 		})
 		if verb != "" {
+			candidates := heldForResource(held, resource)
 			result.Items = slices.DeleteFunc(result.Items, func(n resourceName) bool {
-				_, ok := entitlements.VerifyAttenuation(held, []string{resource + ":" + n.Name + ":" + verb})
+				_, ok := entitlements.VerifyAttenuation(candidates, []string{resource + ":" + n.Name + ":" + verb})
 				return !ok
 			})
 		}
@@ -214,6 +215,24 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 // defense in depth, so no listed name can ever start a context. See #277.
 func isListableName(name string) bool {
 	return entitlements.IsCanonicalResourceName(name) && !strings.ContainsAny(name, ":@")
+}
+
+// heldForResource keeps, once per listing, only the held grants that could
+// dominate a context-less <resource>:<name>:<verb>: those starting with
+// resource+":". Any other grant names another resource, is opaque, or is
+// contextual with a chain that does not start at resource; and a contextual
+// grant never covers a context-less requirement (SPEC, Contexts), so the
+// ones kept here only cost a Dominates call. Dropping the rest keeps the
+// per-name check off the caller's whole entitlement list. See #277.
+func heldForResource(held []string, resource string) []string {
+	prefix := resource + ":"
+	var out []string
+	for _, h := range held {
+		if strings.HasPrefix(h, prefix) {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // hostNativeNames returns the names of a host-native resource the caller
