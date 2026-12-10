@@ -33,6 +33,20 @@ const (
 	//   ?limit=  page size (the host forwards 1..200; never return more)
 	//   ?cursor= the previous page's next, opaque to the host
 	// See kdex-tech/host-manager#232.
+	//
+	// A listing whose names only mean something inside a context (a tag
+	// within a vector store) declares the context resources it accepts:
+	//   x-kdex-resource-listing: {resource: tags, contexts: [vector_stores]}
+	// Each entry must be a resource token; a malformed contexts makes the
+	// declaration a configuration fault (500, logged). Such a listing also
+	// takes
+	//   ?context= <ctxResource>:<ctxName>, one level, ctxName canonical and
+	//            concrete, ctxResource one of contexts; forwarded verbatim
+	// and lists the names that context holds. Without ?context= the host
+	// answers {items: []} and never calls it: a context-less name would be
+	// granted as <resource>:<name>:<verb>, which applies in EVERY context.
+	// The provider MUST also answer no items when called without context
+	// (defense in depth). See kdex-tech/host-manager#314.
 	kdexResourceListingExtension = "x-kdex-resource-listing"
 
 	resourceNamesDefaultLimit = 50
@@ -64,16 +78,23 @@ type resourceNamesPage struct {
 //     x-kdex-resource-listing for it. The request is re-dispatched into the
 //     host's own mux to that function's route, so the function's own gate,
 //     FAT and binding run with the caller's credentials, and the owner
-//     returns only instances the caller may see. Only q and cursor are
-//     forwarded.
+//     returns only instances the caller may see. Only q, cursor, limit and
+//     context are forwarded.
+//
+// ?context=<ctxResource>:<ctxName> scopes the listing to one context (#314):
+// it is accepted only by a listing that declares ctxResource in contexts,
+// and is otherwise, or when malformed, a 400. A listing that declares
+// contexts answers no names without one, and is not called.
 //
 // ?verb= narrows the answer to names the caller can grant for that verb
-// (entitlements.VerifyAttenuation against the token's context-less
-// entitlements, as mint_token does); a verb that is not bare is a 400. Two
-// functions declaring the same resource is a configuration fault: neither is
-// chosen. A name that is not a canonical resourceName is never listed. Both
-// filters run on the page the owner returned, so a page may be short, or
-// empty, while next is set.
+// (entitlements.VerifyAttenuation against the token's entitlements, as
+// mint_token does): <resource>:<name>:<verb> against the context-less
+// grants, or under a context <ctx>@<resource>:<name>:<verb>, which a
+// context-less grant on resource also covers. A verb that is not bare is a
+// 400. Two functions declaring the same resource is a configuration fault:
+// neither is chosen. A name that is not a canonical resourceName is never
+// listed. Both filters run on the page the owner returned, so a page may be
+// short, or empty, while next is set.
 func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths map[string]ko.PathInfo) {
 	if hh.authChecker == nil {
 		return // auth disabled: no caller to list for
@@ -103,6 +124,23 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			http.Error(w, "verb must be a bare verb (no ':' or '@')", http.StatusBadRequest)
 			return
 		}
+		// An empty context is no context, as an empty q or verb is.
+		listingCtx, ctxResource := query.Get("context"), ""
+		if len(query["context"]) > 1 {
+			http.Error(w, "context must be given once", http.StatusBadRequest)
+			return
+		}
+		if listingCtx != "" {
+			var err error
+			if ctxResource, err = parseListingContext(listingCtx); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if slices.Contains(hostNativeResources, resource) {
+				http.Error(w, fmt.Sprintf("%s is host-native: its listing takes no context", resource), http.StatusBadRequest)
+				return
+			}
+		}
 
 		var result resourceNamesPage
 		if slices.Contains(hostNativeResources, resource) {
@@ -114,7 +152,7 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			result = page
 		} else {
 			hh.mu.RLock()
-			route, err := listingRoute(hh.registeredPaths, resource)
+			route, contexts, err := listingRoute(hh.registeredPaths, resource)
 			hh.mu.RUnlock()
 			if err != nil {
 				log.Error(err, "resource listing is misconfigured", "resource", resource)
@@ -125,7 +163,17 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 				http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 				return
 			}
-			page, status, header := dispatchListing(mux, r, route, q, cursor, limit)
+			if listingCtx != "" && !slices.Contains(contexts, ctxResource) {
+				http.Error(w, fmt.Sprintf("the %s listing does not accept context resource %q", resource, ctxResource), http.StatusBadRequest)
+				return
+			}
+			if listingCtx == "" && len(contexts) > 0 {
+				// Context-scoped names are never listed without their
+				// context: the provider is not asked (#314).
+				writeNames(w, resourceNamesPage{})
+				return
+			}
+			page, status, header := dispatchListing(mux, r, route, q, cursor, listingCtx, limit)
 			if status != http.StatusOK {
 				// The owner's own gate decided (401/403/...): pass its
 				// verdict through, keeping its challenge.
@@ -147,18 +195,18 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			return !isListableName(n.Name)
 		})
 		if verb != "" {
-			candidates := heldForResource(held, resource)
+			// Under a context the candidate is <ctx>@<resource>:<name>:<verb>
+			// (a canonical name and the bare verb keep it that shape).
+			candidates, prefix := heldForResource(held, resource), resource+":"
+			if listingCtx != "" {
+				candidates, prefix = heldForContext(held, resource), listingCtx+"@"+resource+":"
+			}
 			result.Items = slices.DeleteFunc(result.Items, func(n resourceName) bool {
-				_, ok := entitlements.VerifyAttenuation(candidates, []string{resource + ":" + n.Name + ":" + verb})
+				_, ok := entitlements.VerifyAttenuation(candidates, []string{prefix + n.Name + ":" + verb})
 				return !ok
 			})
 		}
-		if result.Items == nil {
-			result.Items = []resourceName{}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", noStoreCacheControl)
-		_ = json.NewEncoder(w).Encode(result)
+		writeNames(w, result)
 	})
 
 	hh.registerPath(resourceNamesPath, ko.PathInfo{
@@ -173,8 +221,13 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 							"A name that is not a canonical resourceName (entitlements EncodeResourceName) is never listed. " +
 							"?verb= keeps only names the caller can grant for that verb, judged against the caller's " +
 							"context-less entitlements only (a contextual grant is offered by /-/entitlements/catalog, " +
-							"not here). Both filters apply to the page the owner returned, so a page may come back short, " +
-							"or empty, while next is set: keep following next.",
+							"not here), or under ?context= against <ctx>@<resource>:<name>:<verb>, which a context-less " +
+							"grant on the resource also covers. Both filters apply to the page the owner returned, so a page " +
+							"may come back short, or empty, while next is set: keep following next. " +
+							"A listing whose " + kdexResourceListingExtension + " declares contexts (e.g. {resource: tags, " +
+							"contexts: [vector_stores]}) has names that mean something only within a context: it answers " +
+							"{items: []} without ?context= and its function is not called; such a function MUST also return " +
+							"no items when called without context. A listing that declares no contexts refuses ?context=.",
 						OperationID: "entitlement-resource-names-get",
 						Parameters: openapi.Parameters{
 							&openapi.ParameterRef{Value: &openapi.Parameter{
@@ -195,8 +248,19 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 							}},
 							&openapi.ParameterRef{Value: &openapi.Parameter{
 								Name: "verb", In: "query",
-								Description: "Keep only names grantable for this verb, by context-less entitlements. " +
+								Description: "Keep only names grantable for this verb, by context-less entitlements " +
+									"(under ?context=, by grants in that context too). " +
 									"Must be a bare verb: one containing ':' or '@', whitespace or a control character is a 400.",
+								Schema: openapi.NewSchemaRef("", openapi.NewStringSchema()),
+							}},
+							&openapi.ParameterRef{Value: &openapi.Parameter{
+								Name: "context", In: "query",
+								Description: "Scope the listing to one context, <ctxResource>:<ctxName> (e.g. vector_stores:vs_x), " +
+									"the catalog's contexts[].context with a concrete name picked for a wildcard. Forwarded " +
+									"verbatim to a listing that declares ctxResource in its contexts. A 400 when: a wildcard or " +
+									"empty ctxName, a chain (any '@'), not exactly one ':', a ctxName that is not canonical, " +
+									"a host-native resource (pages, functions), or a listing that does not declare ctxResource " +
+									"in its contexts.",
 								Schema: openapi.NewSchemaRef("", openapi.NewStringSchema()),
 							}},
 						},
@@ -218,6 +282,16 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 		},
 		Type: ko.SystemPathType,
 	}, registeredPaths)
+}
+
+// writeNames writes a names page; no items is [], never null.
+func writeNames(w http.ResponseWriter, page resourceNamesPage) {
+	if page.Items == nil {
+		page.Items = []resourceName{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", noStoreCacheControl)
+	_ = json.NewEncoder(w).Encode(page)
 }
 
 // isListableName reports whether name can be offered as a resourceName: it is
@@ -378,69 +452,194 @@ func decodeNamesCursor(cursor string) (*resourceName, error) {
 }
 
 // listingRoute returns the concrete route of the function operation declaring
-// x-kdex-resource-listing for resource, "" when none does, or an error when
-// more than one route does (never pick one silently). Host-native resources
-// cannot be claimed, and a route with a {param} is not a listing.
-func listingRoute(paths map[string]ko.PathInfo, resource string) (string, error) {
+// x-kdex-resource-listing for resource and the context resources it declares,
+// "" when none does, or an error when more than one route does (never pick
+// one silently) or the declaration's contexts are malformed (never guess
+// whether its names are context-scoped). Host-native resources cannot be
+// claimed, and a route with a {param} is not a listing.
+func listingRoute(paths map[string]ko.PathInfo, resource string) (string, []string, error) {
 	if slices.Contains(hostNativeResources, resource) {
-		return "", nil
+		return "", nil, nil
 	}
 	var routes []string
+	var contexts []string
 	for _, info := range paths {
 		if info.Type != ko.FunctionPathType {
 			continue
 		}
 		for route, item := range info.API.Paths {
-			if item.Get == nil || strings.Contains(route, "{") ||
-				listingResource(item.Get.Extensions[kdexResourceListingExtension]) != resource {
+			if item.Get == nil || strings.Contains(route, "{") {
 				continue
+			}
+			decl, err := parseListingDecl(item.Get.Extensions[kdexResourceListingExtension])
+			if decl.resource != resource {
+				continue
+			}
+			if err != nil {
+				return "", nil, fmt.Errorf("route %s: %w", route, err)
 			}
 			if !slices.Contains(routes, route) {
 				routes = append(routes, route)
+				contexts = decl.contexts
 			}
 		}
 	}
 	switch len(routes) {
 	case 0:
-		return "", nil
+		return "", nil, nil
 	case 1:
-		return routes[0], nil
+		return routes[0], contexts, nil
 	}
 	slices.Sort(routes)
-	return "", fmt.Errorf("%d functions declare %s for resource %q: %v", len(routes), kdexResourceListingExtension, resource, routes)
+	return "", nil, fmt.Errorf("%d functions declare %s for resource %q: %v", len(routes), kdexResourceListingExtension, resource, routes)
 }
 
-// listingResource reads the declared resource from the extension value,
-// whether built in code (map), decoded from a CR (map[string]any) or left raw.
-func listingResource(v any) string {
+// listingDecl is a parsed x-kdex-resource-listing value.
+type listingDecl struct {
+	// resource is the resource the listing names instances of.
+	resource string
+	// contexts are the context resources the listing accepts in ?context=.
+	// Non-empty means its names are context-scoped: they are listed only
+	// under a context.
+	contexts []string
+}
+
+// parseListingDecl reads the extension value, whether built in code (map),
+// decoded from a CR (map[string]any) or left raw (json.RawMessage). Anything
+// else declares nothing. contexts may be absent or null (none), or a list of
+// resource tokens ([]string, []any or raw); anything else, or an entry that is
+// not a resource token, is an error, with resource still read so the fault is
+// charged to its own listing.
+func parseListingDecl(v any) (listingDecl, error) {
+	var m map[string]any
 	switch t := v.(type) {
 	case map[string]any:
-		s, _ := t["resource"].(string)
-		return s
+		m = t
 	case json.RawMessage:
-		var decl struct {
-			Resource string `json:"resource"`
+		if json.Unmarshal(t, &m) != nil {
+			return listingDecl{}, nil
 		}
-		if json.Unmarshal(t, &decl) == nil {
-			return decl.Resource
+	default:
+		return listingDecl{}, nil
+	}
+	d := listingDecl{}
+	d.resource, _ = m["resource"].(string)
+	raw, present := m["contexts"]
+	if !present || raw == nil {
+		return d, nil
+	}
+	contexts, ok := strictStrings(raw)
+	if !ok {
+		return d, fmt.Errorf("%s contexts must be a list of resources, got %T", kdexResourceListingExtension, raw)
+	}
+	for _, c := range contexts {
+		if !isResourceToken(c) {
+			return d, fmt.Errorf("%s contexts entry %q is not a resource", kdexResourceListingExtension, c)
 		}
 	}
-	return ""
+	if len(contexts) > 0 {
+		d.contexts = contexts
+	}
+	return d, nil
+}
+
+// strictStrings is extensionStrings that refuses, rather than skips, what is
+// not a list of strings.
+func strictStrings(v any) ([]string, bool) {
+	switch t := v.(type) {
+	case []string:
+		return t, true
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, e := range t {
+			s, ok := e.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	case json.RawMessage:
+		var out []string
+		if json.Unmarshal(t, &out) != nil {
+			return nil, false
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// isResourceToken reports whether s can be the resource of an entitlement:
+// non-empty, not the wildcard, no ':' or '@' (either would re-shape the
+// string), and well-formed as the library validates one (no whitespace,
+// control characters or invalid UTF-8).
+func isResourceToken(s string) bool {
+	return s != "" && s != "*" && !strings.ContainsAny(s, ":@") && entitlements.ValidateEntitlement(s+":v") == nil
+}
+
+// errBadContext is a ?context= value the names route refuses with a 400; its
+// message names the rule broken.
+type errBadContext string
+
+func (e errBadContext) Error() string { return string(e) }
+
+// parseListingContext checks a ?context= value against the v1 form, a single
+// concrete <ctxResource>:<ctxName>, and returns ctxResource. The value is the
+// one the catalog's contexts[].context carries, with a concrete name picked
+// for a wildcard. See kdex-tech/host-manager#314.
+func parseListingContext(v string) (string, error) {
+	if strings.Contains(v, "@") {
+		return "", errBadContext("context must be a single level: a context chain ('@') is not supported")
+	}
+	ctxResource, ctxName, ok := strings.Cut(v, ":")
+	if !ok || strings.Contains(ctxName, ":") {
+		return "", errBadContext("context must be exactly <ctxResource>:<ctxName>")
+	}
+	if !isResourceToken(ctxResource) {
+		return "", errBadContext("context's ctxResource is not a resource token")
+	}
+	if ctxName == "" || ctxName == "*" {
+		return "", errBadContext("context's ctxName must be concrete, not a wildcard")
+	}
+	if !entitlements.IsCanonicalResourceName(ctxName) {
+		return "", errBadContext("context's ctxName must be canonical (entitlements EncodeResourceName)")
+	}
+	return ctxResource, nil
+}
+
+// heldForContext is heldForResource for a contextual candidate
+// <ctx>@<resource>:<name>:<verb>: it keeps the context-less 2- and 3-segment
+// grants on resource, which apply in every context (SPEC, Contexts), and the
+// contextual grants whose LEAF resource is resource. Any other grant names
+// another (leaf) resource or is opaque, and cannot dominate the candidate.
+// See #314.
+func heldForContext(held []string, resource string) []string {
+	var out []string
+	for _, h := range held {
+		if sh := parseShape(h); sh.kind != shapeOpaque && sh.resource == resource {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // dispatchListing re-dispatches a clone of r -- the caller's context and
-// credentials -- as GET route?q=&cursor=&limit= into mux, the snapshot this handler
-// was registered into (as rewrite mode does), and buffers the answer. It
-// returns the parsed page on a 200 with a well-formed body, nil on a malformed
-// one (an item without a name, or more items than limit), and always the
-// owner's status and headers.
-func dispatchListing(mux *http.ServeMux, r *http.Request, route, q, cursor string, limit int) (*resourceNamesPage, int, http.Header) {
+// credentials -- as GET route?q=&cursor=&limit=&context= into mux, the
+// snapshot this handler was registered into (as rewrite mode does), and
+// buffers the answer. Only those four are forwarded, each only when set
+// (limit always), and context verbatim. It returns the parsed page on a 200
+// with a well-formed body, nil on a malformed one (an item without a name, or
+// more items than limit), and always the owner's status and headers.
+func dispatchListing(mux *http.ServeMux, r *http.Request, route, q, cursor, listingCtx string, limit int) (*resourceNamesPage, int, http.Header) {
 	vals := url.Values{"limit": {strconv.Itoa(limit)}}
 	if q != "" {
 		vals.Set("q", q)
 	}
 	if cursor != "" {
 		vals.Set("cursor", cursor)
+	}
+	if listingCtx != "" {
+		vals.Set("context", listingCtx)
 	}
 	r2 := r.Clone(r.Context())
 	r2.Method = http.MethodGet

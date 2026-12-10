@@ -41,7 +41,13 @@ func binderFixture(t *testing.T, fn *kdexv1alpha1.KDexFunction) (http.Handler, *
 	}))
 	t.Cleanup(upstream.Close)
 	fn.Status.URL = upstream.URL
+	return binderHost(t).reverseProxyHandler(fn, "https://test-host.example.com"), reached
+}
 
+// binderHost is the host a binder fixture builds its function handler on: a
+// FAT signer and an auth checker, nothing else.
+func binderHost(t *testing.T) *HostHandler {
+	t.Helper()
 	// keys.KeyPair.Private is a crypto.Signer; P-256 mirrors the existing
 	// apitokenBridgeFixture and keygen is instant.
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -53,7 +59,7 @@ func binderFixture(t *testing.T, fn *kdexv1alpha1.KDexFunction) (http.Handler, *
 
 	// No TokenManager and no apiKey/oauth2 scheme on these fixtures, so the
 	// PASETO bridge never runs and authExchanger may stay nil.
-	hh := &HostHandler{
+	return &HostHandler{
 		log:          logr.Discard(),
 		cacheManager: cacheManager,
 		authChecker:  auth.NewAuthorizationChecker(nil, logr.Discard()),
@@ -61,7 +67,6 @@ func binderFixture(t *testing.T, fn *kdexv1alpha1.KDexFunction) (http.Handler, *
 			ActivePair: &keys.KeyPair{ActiveKey: true, KeyId: "test-kid", Private: signerKey},
 		},
 	}
-	return hh.reverseProxyHandler(fn, "https://test-host.example.com"), reached
 }
 
 // scopedStoreFn is a function whose GET op is path-scoped and declares a
