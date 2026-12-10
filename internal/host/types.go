@@ -382,10 +382,13 @@ type KDexFunctionHandler struct {
 	// mux-build, not per request. A route with no declaration is absent, and its
 	// placeholders (if any) bind by path identity match.
 	bindingSpecs map[string]bindingSpec
-	// invalidBindings holds the routes whose x-entitlement-binding is
-	// malformed. Such a route binds nothing: falling back to the same-named
-	// path parameter would bind a source the author did not declare.
-	invalidBindings map[string]struct{}
+	// invalidBindings holds the routes whose binding is refused at build:
+	// a malformed x-entitlement-binding, or a placeholder used in both a
+	// contextual and a 3-segment requirement. Such a route binds nothing:
+	// falling back to the same-named path parameter would bind a source the
+	// author did not declare. The value is the build-time cause, logged
+	// again with each request's 500.
+	invalidBindings map[string]bindingFault
 	// contextualKeys holds, per route (keyed like parsedRequirements), the
 	// placeholder keys its requirements use in a contextual requirement.
 	// Those bind canonically encoded (canonicalizeContextual, #277). A route

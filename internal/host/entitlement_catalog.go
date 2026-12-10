@@ -217,10 +217,12 @@ func immediateContextResource(chain string) string {
 	return head[strings.LastIndex(head, "@")+1:]
 }
 
-// markContextual sets each catalogued resource's Contextual from contextOnly.
+// markContextual sets each catalogued resource's Contextual from contextOnly,
+// a copy: contextOnly is the per-publish cache every request shares, so a
+// response must never alias it.
 func markContextual(cat entitlementCatalog, contextOnly map[string][]string) entitlementCatalog {
 	for i := range cat.Resources {
-		cat.Resources[i].Contextual = contextOnly[cat.Resources[i].Resource]
+		cat.Resources[i].Contextual = slices.Clone(contextOnly[cat.Resources[i].Resource])
 	}
 	return cat
 }

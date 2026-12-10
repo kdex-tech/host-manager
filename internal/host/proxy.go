@@ -401,7 +401,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	patternMux := http.NewServeMux()
 	parsedRequirements := make(map[string]entitlements.ParsedRequirements)
 	bindingSpecs := make(map[string]bindingSpec)
-	invalidBindings := make(map[string]struct{})
+	invalidBindings := make(map[string]bindingFault)
 	contextualKeys := make(map[string]map[string]struct{})
 	// declaredOps is every operation the spec declares, keyed method + " " +
 	// pattern. It is what makes an UNDECLARED route refusable: without it, the
@@ -452,7 +452,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 			if spec, err := parseBindingSpec(op.Extensions); err != nil {
 				hh.log.Error(err, "invalid x-entitlement-binding; placeholders on this route will not bind",
 					"function", fn.Name, "route", key)
-				invalidBindings[key] = struct{}{}
+				invalidBindings[key] = invalidBindings[key].with("invalid x-entitlement-binding: "+err.Error(), nil)
 			} else if spec != nil {
 				bindingSpecs[key] = spec
 			}
@@ -483,9 +483,10 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 				// the route's binding as a malformed declaration is refused:
 				// nothing binds, so every request is a CR fault (#277).
 				if mixed := mixedFormPlaceholders(raw); mixed != nil {
-					hh.log.Error(nil, "placeholder used in both a contextual and a 3-segment requirement; placeholders on this route will not bind",
+					const reason = "placeholder used in both a contextual and a 3-segment requirement"
+					hh.log.Error(nil, reason+"; placeholders on this route will not bind",
 						"function", fn.Name, "route", key, "keys", mixed)
-					invalidBindings[key] = struct{}{}
+					invalidBindings[key] = invalidBindings[key].with(reason, mixed)
 				}
 			}
 		}
@@ -773,7 +774,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 			// without the declaration would fall back to the same-named path
 			// parameter -- a source the author did not declare, while the
 			// backend reads the declared one.
-			_, malformedBinding := fh.invalidBindings[key]
+			fault, malformedBinding := fh.invalidBindings[key]
 			// A query parameter or header a binding reads must have one value:
 			// the gate checks the first, and a backend that takes the last
 			// (Django, PHP) would act on one the gate never checked.
@@ -836,8 +837,13 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 				// made it indistinguishable from a genuine denial except by an
 				// incidental missing header.
 				// docs/superpowers/specs/2026-08-28-denial-contract-design.md
-				log.Error(bindErr, "requirement binding failed; server fault",
-					"function", fn.Name, "route", key)
+				// A binding refused at build carries its cause, so this
+				// line names it; the body stays generic.
+				faultKV := []any{"function", fn.Name, "route", key}
+				if malformedBinding {
+					faultKV = append(faultKV, "reason", fault.reason, "keys", fault.keys)
+				}
+				log.Error(bindErr, "requirement binding failed; server fault", faultKV...)
 				http.Error(w, http.StatusText(http.StatusInternalServerError),
 					http.StatusInternalServerError)
 				return

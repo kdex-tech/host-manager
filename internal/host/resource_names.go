@@ -125,25 +125,22 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			return
 		}
 		// An empty context is no context, as an empty q or verb is.
-		listingCtx, ctxResource := query.Get("context"), ""
+		listingCtx := query.Get("context")
 		if len(query["context"]) > 1 {
 			http.Error(w, "context must be given once", http.StatusBadRequest)
 			return
 		}
-		if listingCtx != "" {
-			var err error
-			if ctxResource, err = parseListingContext(listingCtx); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			if slices.Contains(hostNativeResources, resource) {
-				http.Error(w, fmt.Sprintf("%s is host-native: its listing takes no context", resource), http.StatusBadRequest)
-				return
-			}
-		}
 
 		var result resourceNamesPage
 		if slices.Contains(hostNativeResources, resource) {
+			if listingCtx != "" {
+				if _, err := parseListingContext(listingCtx); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				http.Error(w, fmt.Sprintf("%s is host-native: its listing takes no context", resource), http.StatusBadRequest)
+				return
+			}
 			page, err := pageOfNames(hh.hostNativeNames(r, resource), q, cursor, limit)
 			if err != nil {
 				http.Error(w, "invalid cursor", http.StatusBadRequest)
@@ -163,9 +160,18 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 				http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 				return
 			}
-			if listingCtx != "" && !slices.Contains(contexts, ctxResource) {
-				http.Error(w, fmt.Sprintf("the %s listing does not accept context resource %q", resource, ctxResource), http.StatusBadRequest)
-				return
+			// The resource exists; only now is its context judged, so an
+			// unknown resource is a 404 whatever its context says.
+			if listingCtx != "" {
+				ctxResource, err := parseListingContext(listingCtx)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if !slices.Contains(contexts, ctxResource) {
+					http.Error(w, fmt.Sprintf("the %s listing does not accept context resource %q", resource, ctxResource), http.StatusBadRequest)
+					return
+				}
 			}
 			if listingCtx == "" && len(contexts) > 0 {
 				// Context-scoped names are never listed without their
@@ -257,10 +263,11 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 								Name: "context", In: "query",
 								Description: "Scope the listing to one context, <ctxResource>:<ctxName> (e.g. vector_stores:vs_x), " +
 									"the catalog's contexts[].context with a concrete name picked for a wildcard. Forwarded " +
-									"verbatim to a listing that declares ctxResource in its contexts. A 400 when: a wildcard or " +
-									"empty ctxName, a chain (any '@'), not exactly one ':', a ctxName that is not canonical, " +
-									"a host-native resource (pages, functions), or a listing that does not declare ctxResource " +
-									"in its contexts.",
+									"verbatim to a listing that declares ctxResource in its contexts. A ctxName may contain '@' " +
+									"(users:alice@x.com is one context, as the library splits a link at its last '@'). A 400 when: " +
+									"a wildcard or empty ctxName, a chain (an '@' then another ':'), not exactly one ':', a ctxName that " +
+									"is not canonical, a host-native resource (pages, functions), or a listing that does not declare " +
+									"ctxResource in its contexts; an unknown resource is a 404 first.",
 								Schema: openapi.NewSchemaRef("", openapi.NewStringSchema()),
 							}},
 						},
@@ -454,9 +461,10 @@ func decodeNamesCursor(cursor string) (*resourceName, error) {
 // listingRoute returns the concrete route of the function operation declaring
 // x-kdex-resource-listing for resource and the context resources it declares,
 // "" when none does, or an error when more than one route does (never pick
-// one silently) or the declaration's contexts are malformed (never guess
-// whether its names are context-scoped). Host-native resources cannot be
-// claimed, and a route with a {param} is not a listing.
+// one silently), when two declarations of the SAME route disagree on
+// contexts (never let map order decide whether its names are context-scoped)
+// or when a declaration's contexts are malformed (never guess). Host-native
+// resources cannot be claimed, and a route with a {param} is not a listing.
 func listingRoute(paths map[string]ko.PathInfo, resource string) (string, []string, error) {
 	if slices.Contains(hostNativeResources, resource) {
 		return "", nil, nil
@@ -478,10 +486,14 @@ func listingRoute(paths map[string]ko.PathInfo, resource string) (string, []stri
 			if err != nil {
 				return "", nil, fmt.Errorf("route %s: %w", route, err)
 			}
-			if !slices.Contains(routes, route) {
-				routes = append(routes, route)
-				contexts = decl.contexts
+			if slices.Contains(routes, route) {
+				if !sameContexts(contexts, decl.contexts) {
+					return "", nil, fmt.Errorf("route %s: two declarations of the %s listing disagree on contexts", route, resource)
+				}
+				continue
 			}
+			routes = append(routes, route)
+			contexts = decl.contexts
 		}
 	}
 	switch len(routes) {
@@ -492,6 +504,17 @@ func listingRoute(paths map[string]ko.PathInfo, resource string) (string, []stri
 	}
 	slices.Sort(routes)
 	return "", nil, fmt.Errorf("%d functions declare %s for resource %q: %v", len(routes), kdexResourceListingExtension, resource, routes)
+}
+
+// sameContexts reports whether a and b declare the same context resources,
+// in any order.
+func sameContexts(a, b []string) bool {
+	norm := func(s []string) []string {
+		s = slices.Clone(s)
+		slices.Sort(s)
+		return slices.Compact(s)
+	}
+	return slices.Equal(norm(a), norm(b))
 }
 
 // listingDecl is a parsed x-kdex-resource-listing value.
@@ -586,12 +609,17 @@ func (e errBadContext) Error() string { return string(e) }
 // parseListingContext checks a ?context= value against the v1 form, a single
 // concrete <ctxResource>:<ctxName>, and returns ctxResource. The value is the
 // one the catalog's contexts[].context carries, with a concrete name picked
-// for a wildcard. See kdex-tech/host-manager#314.
+// for a wildcard. A ctxName may contain '@' (alice@x.com): the library splits
+// a context link at its LAST '@' and a resource never contains one, so
+// <ctxResource>:alice@x.com@<resource>:<name>:<verb> is still ONE context
+// (TestContextNameWithAt_AgreesWithLibrary). Every further link adds a ':',
+// so the exactly-one-':' rule alone refuses a chain. See
+// kdex-tech/host-manager#314.
 func parseListingContext(v string) (string, error) {
-	if strings.Contains(v, "@") {
-		return "", errBadContext("context must be a single level: a context chain ('@') is not supported")
-	}
 	ctxResource, ctxName, ok := strings.Cut(v, ":")
+	if ok && strings.Contains(ctxName, ":") && strings.Contains(ctxName, "@") {
+		return "", errBadContext("context must be a single level: a context chain ('@' then another ':') is not supported")
+	}
 	if !ok || strings.Contains(ctxName, ":") {
 		return "", errBadContext("context must be exactly <ctxResource>:<ctxName>")
 	}

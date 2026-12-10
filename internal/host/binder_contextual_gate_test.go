@@ -2,13 +2,18 @@ package host
 
 import (
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
+	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // gateFn builds a one-route KDexFunction for the binder gate tests: a GET on
@@ -185,6 +190,52 @@ func TestGate_KeyInBothForms_IsRejectedAtBuild(t *testing.T) {
 		{name: "a wildcard holder",
 			target: "/api/v1/vector_stores/vs1/tags/t1",
 			held:   tagHeld("vector_stores::all", "vector_stores:*@tags:*:all"), want: http.StatusInternalServerError},
+	})
+}
+
+// The per-request line of a binding fault names its cause -- the function,
+// route, keys and the build-time reason -- so a CR author reading request
+// logs need not find the one build line. The body stays generic (#314 quad,
+// S2).
+func TestGate_BindingFault_RequestLogNamesTheCause(t *testing.T) {
+	requestLog := func(t *testing.T, fn *kdexv1alpha1.KDexFunction, target string) (int, string, string) {
+		t.Helper()
+		h, _ := binderFixture(t, fn)
+		var lines []string
+		log := funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{})
+		req := httptest.NewRequest("GET", target, nil)
+		ctx := auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": tagHeld("vector_stores:*@tags:*:all", "vector_stores::all")})
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req.WithContext(logf.IntoContext(ctx, log)))
+		return rr.Code, rr.Body.String(), strings.Join(lines, "\n")
+	}
+
+	t.Run("a key in both forms", func(t *testing.T) {
+		code, body, logged := requestLog(t, gateFn("fn-mixed", "/api/v1/vector_stores", "/api/v1/vector_stores/{vs}/tags/{tag}", `{
+			"operationId": "getTagMixed",
+			"security": [{"bearer": [
+				"functions:/api/v1/vector_stores:read",
+				"vector_stores:{vs}:read",
+				"vector_stores:{vs}@tags:{tag}:read"
+			]}]
+		}`), "/api/v1/vector_stores/vs1/tags/t1")
+		assert.Equal(t, http.StatusInternalServerError, code)
+		assert.Equal(t, http.StatusText(http.StatusInternalServerError)+"\n", body, "the body stays generic")
+		for _, want := range []string{`"function"="fn-mixed"`, `"route"="GET /api/v1/vector_stores/{vs}/tags/{tag}"`,
+			`"keys"=["vs"]`, `"reason"="placeholder used in both a contextual and a 3-segment requirement`} {
+			assert.Contains(t, logged, want)
+		}
+	})
+
+	t.Run("a malformed x-entitlement-binding", func(t *testing.T) {
+		code, _, logged := requestLog(t, gateFn("fn-bad-binding", "/api/v1/vector_stores", "/api/v1/vector_stores/{vs}/tags/{tag}", `{
+			"operationId": "getTagBadBinding",
+			"security": [{"bearer": ["functions:/api/v1/vector_stores:read", "vector_stores:{vs}@tags:{tag}:read"]}],
+			"x-entitlement-binding": {"vs": "not a list"}
+		}`), "/api/v1/vector_stores/vs1/tags/t1")
+		assert.Equal(t, http.StatusInternalServerError, code)
+		assert.Contains(t, logged, `"function"="fn-bad-binding"`)
+		assert.Contains(t, logged, `"reason"="invalid x-entitlement-binding`)
 	})
 }
 

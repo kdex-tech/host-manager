@@ -44,6 +44,8 @@ func parityCorpus() []string {
 		"t:@v:n:read", "t:x@:n:v", "a:b:c:d", "opaque", "", ":", "::", ":::", "::::",
 		"a::c:d", "a:b@c@d:e:f:read", "a:b@c:d@e:n:v", "a:b@c:n:v@", "a:@b:n:v",
 		"a:b@:n:v", "a:b@c@:n:v", "a:b@c:n:v:w", "users:alice@x.com@docs:d1:read",
+		"users:alice@x.com@tags:n:read", "users:*@tags:*:read", "users:alice@x.com@tags:*:read",
+		"vector_stores:a@@tags:n:read", "vector_stores:@@tags:n:read",
 		"a:{x}@{y}@b:z:read", "{x}@{y}@b", "a:{}@b:c:d", "a:b@c:{x}:{y}",
 		"vector_stores:{vs}@tags:{tag}:read", "vector_stores:*@tags:*:all",
 		"tenants:t1@vector_stores:vs_x@tags:a:read", "vector_stores:*@tags::read",
@@ -61,6 +63,39 @@ func parityCorpus() []string {
 		corpus = append(corpus, string(b))
 	}
 	return corpus
+}
+
+// A ?context= whose ctxName carries an '@' (users:alice@x.com) builds the
+// candidate users:alice@x.com@tags:<name>:<verb>. The library and the host's
+// parseShape both read it as ONE context, users / alice@x.com, leaf
+// tags:<name>:<verb>, because a context name is split at its LAST '@' and a
+// resource never contains '@'. So the names route may accept such a context
+// (#314 fix round 2, A1): the exactly-one-':' rule alone refuses chains.
+func TestContextNameWithAt_AgreesWithLibrary(t *testing.T) {
+	for _, ctxName := range []string{"alice@x.com", "a@", "@", "@b", "a@b@c"} {
+		require.True(t, entitlements.IsCanonicalResourceName(ctxName), ctxName)
+		cand := "users:" + ctxName + "@tags:n:read"
+		require.NoError(t, entitlements.ValidateEntitlement(cand), cand)
+		require.True(t, libContextual(cand), cand)
+
+		sh := parseShape(cand)
+		assert.Equal(t, entitlementShape{kind: shapeContextual, chain: "users:" + ctxName,
+			resource: "tags", name: "n", verb: "read"}, sh, cand)
+
+		covers := func(held string) bool {
+			_, ok := entitlements.VerifyAttenuation([]string{held}, []string{cand})
+			assert.Equal(t, ok, entitlements.Dominates(held, cand), "VerifyAttenuation agrees with Dominates for %q", held)
+			return ok
+		}
+		assert.True(t, covers("users:"+ctxName+"@tags:*:read"), "the same context, any tag")
+		assert.True(t, covers("users:"+ctxName+"@tags:n:all"), "the same context, verb all")
+		assert.True(t, covers("users:*@tags:*:read"), "any user")
+		assert.True(t, covers("tags:*:read"), "a context-less grant covers every context")
+		assert.False(t, covers("users:"+ctxName+"Z@tags:*:read"), "another user")
+		assert.False(t, covers("users:x.com@tags:*:read"), "a suffix of the name is another user")
+		assert.False(t, covers("tenants:*@users:"+ctxName+"@tags:*:read"), "a longer held chain never covers one link")
+		assert.False(t, covers("users:"+ctxName+"@tags:*:update"), "another verb")
+	}
 }
 
 // libContextual is the library's own verdict: a 4+ segment string is

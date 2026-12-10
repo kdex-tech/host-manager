@@ -2,6 +2,7 @@ package host
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -37,6 +38,17 @@ func (f *namesFixture) withListing(route string, ext any) {
 		w.WriteHeader(f.ownerStatus)
 		_, _ = w.Write([]byte(f.ownerBody))
 	})
+}
+
+// publish adds paths to the fixture's registered paths through
+// publishRegisteredPathsLocked, the one way they change in production.
+func (f *namesFixture) publish(paths map[string]ko.PathInfo) {
+	f.hh.mu.Lock()
+	defer f.hh.mu.Unlock()
+	next := map[string]ko.PathInfo{}
+	maps.Copy(next, f.hh.registeredPaths)
+	maps.Copy(next, paths)
+	f.hh.publishRegisteredPathsLocked(next)
 }
 
 // rawGet is get, returning the raw response.
@@ -183,7 +195,8 @@ func TestResourceNames_BadContextIs400(t *testing.T) {
 		{"wildcard name", "tags", "vector_stores:*", "wildcard"},
 		{"empty name", "tags", "vector_stores:", "wildcard"},
 		{"multi-level chain", "tags", "tenants:t1@vector_stores:vs_x", "chain"},
-		{"an '@' (a chain link)", "tags", "vector_stores:a@b", "chain"},
+		{"multi-level chain, '@' in a name", "tags", "tenants:t1@vector_stores:alice@x.com", "chain"},
+		{"an '@' in the ctxResource", "tags", "t1@vector_stores:vs_x", "resource token"},
 		{"no ':'", "tags", "vs_x", "<ctxResource>:<ctxName>"},
 		{"two ':'", "tags", "vector_stores:a:b", "<ctxResource>:<ctxName>"},
 		{"empty resource", "tags", ":vs_x", "resource token"},
@@ -218,6 +231,81 @@ func TestResourceNames_BadContextIs400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rr.Code, "context given twice")
 	assert.Contains(t, rr.Body.String(), "once")
 	assert.False(t, f.owner.hit)
+}
+
+// A canonical ctxName may carry an '@' (an email): the library reads
+// <ctxResource>:alice@x.com@tags:<name>:<verb> as one context, splitting at
+// the LAST '@' (TestContextNameWithAt_AgreesWithLibrary). It is forwarded and
+// judged like any other name; the catalog's contexts[].context for a held
+// vector_stores:alice@x.com@tags:... grant is accepted back as is.
+func TestResourceNames_ContextNameMayContainAt(t *testing.T) {
+	f := newNamesFixture(t)
+	f.withListing("/api/v1/tags", tagsListing)
+	f.ownerBody = `{"items":[{"name":"public"},{"name":"staff"}]}`
+	for ctx, want := range map[string]struct {
+		held  []string
+		names []string
+	}{
+		"vector_stores:alice@x.com": {[]string{"vector_stores:alice@x.com@tags:staff:read"}, []string{"staff"}},
+		"vector_stores:a@":          {[]string{"vector_stores:*@tags:*:read"}, []string{"public", "staff"}},
+		"vector_stores:bob@x.com":   {[]string{"vector_stores:alice@x.com@tags:staff:read", "vector_stores:x.com@tags:*:read"}, []string{}},
+	} {
+		code, body := f.get(t, "/-/entitlements/resources/tags/names?verb=read&context="+url.QueryEscape(ctx), want.held)
+		require.Equal(t, http.StatusOK, code, ctx)
+		assert.Equal(t, want.names, names(body), ctx)
+		got, _ := url.ParseQuery(f.owner.rawQuery)
+		assert.Equal(t, ctx, got.Get("context"), "forwarded verbatim")
+	}
+}
+
+// Two functions serving the SAME listing route for one resource with
+// different contexts would leave map order to decide whether its names are
+// context-scoped: a configuration fault, as two routes are (#314 quad, S3).
+// The same contexts, in any order, are one declaration.
+func TestResourceNames_SameRouteDifferentContextsIsAFault(t *testing.T) {
+	sameRoute := func(f *namesFixture, other any) {
+		f.publish(map[string]ko.PathInfo{"/api/v1/other": {
+			Type: ko.FunctionPathType,
+			API: ko.OpenAPI{Paths: map[string]ko.PathItem{
+				"/api/v1/tags": {Get: &openapi.Operation{Extensions: map[string]any{kdexResourceListingExtension: other}}},
+			}},
+		}})
+	}
+	for name, other := range map[string]any{
+		"one without contexts": map[string]any{"resource": "tags"},
+		"another context":      map[string]any{"resource": "tags", "contexts": []any{"tenants"}},
+		"one more context":     map[string]any{"resource": "tags", "contexts": []any{"vector_stores", "tenants"}},
+		"an empty contexts":    map[string]any{"resource": "tags", "contexts": []any{}},
+	} {
+		for _, target := range []string{
+			"/-/entitlements/resources/tags/names",
+			"/-/entitlements/resources/tags/names?context=vector_stores:vs_x",
+		} {
+			f := newNamesFixture(t)
+			f.withListing("/api/v1/tags", tagsListing)
+			sameRoute(f, other)
+			code, _ := f.get(t, target, []string{"tags:*:read"})
+			assert.Equal(t, http.StatusInternalServerError, code, "%s: %s", name, target)
+			assert.False(t, f.owner.hit, "%s: %s", name, target)
+		}
+	}
+
+	f := newNamesFixture(t)
+	f.withListing("/api/v1/tags", map[string]any{"resource": "tags", "contexts": []any{"vector_stores", "tenants"}})
+	sameRoute(f, map[string]any{"resource": "tags", "contexts": []string{"tenants", "vector_stores"}})
+	code, _ := f.get(t, "/-/entitlements/resources/tags/names?context=vector_stores:vs_x", []string{"tags:*:read"})
+	assert.Equal(t, http.StatusOK, code, "the same contexts in another order agree")
+	assert.True(t, f.owner.hit)
+}
+
+// The resource is resolved before ?context= is judged, so an unknown
+// resource is a 404 whether its context is well-formed or not (#314 quad).
+func TestResourceNames_UnknownResourceIs404BeforeABadContext(t *testing.T) {
+	for _, ctx := range []string{"vector_stores:vs_x", "vector_stores:*", "tenants:t1@vector_stores:vs_x", "nocolon"} {
+		f := newNamesFixture(t)
+		code, _ := f.get(t, "/-/entitlements/resources/invoices/names?context="+url.QueryEscape(ctx), []string{"x"})
+		assert.Equal(t, http.StatusNotFound, code, ctx)
+	}
 }
 
 // Under a context, ?verb= keeps the names the caller can grant IN that

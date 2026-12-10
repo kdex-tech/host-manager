@@ -541,6 +541,22 @@ func mixedFormPlaceholders(reqs []kdexv1alpha1.SecurityRequirement) []string {
 	return mixed
 }
 
+// bindingFault is why a route's binding was refused at build
+// (KDexFunctionHandler.invalidBindings): the reasons, joined, and the
+// placeholder keys involved, if any.
+type bindingFault struct {
+	reason string
+	keys   []string
+}
+
+// with adds one cause to f.
+func (f bindingFault) with(reason string, keys []string) bindingFault {
+	if f.reason != "" {
+		reason = f.reason + "; " + reason
+	}
+	return bindingFault{reason: reason, keys: append(slices.Clone(f.keys), keys...)}
+}
+
 // placeholderKey mirrors the entitlements library's unexported rule: the key
 // when name is "{key}", else "". "{}" is a literal name, not a placeholder.
 func placeholderKey(name string) string {

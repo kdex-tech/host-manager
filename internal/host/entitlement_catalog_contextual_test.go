@@ -113,6 +113,17 @@ func TestEntitlementCatalog_MarksContextOnlyResources(t *testing.T) {
 	})
 }
 
+// A response's contextual slice is its own: editing it never reaches the
+// per-publish cache other requests share (#314 quad, cache aliasing).
+func TestMarkContextual_CopiesTheCachedSlices(t *testing.T) {
+	cached := map[string][]string{"tags": {"vector_stores"}}
+	cat := markContextual(entitlementCatalog{Resources: []catalogResource{{Resource: "tags"}, {Resource: "roles"}}}, cached)
+	require.Equal(t, []string{"vector_stores"}, cat.Resources[0].Contextual)
+	assert.Nil(t, cat.Resources[1].Contextual, "absent stays nil, so omitempty keeps the bytes")
+	cat.Resources[0].Contextual[0] = "mutated"
+	assert.Equal(t, map[string][]string{"tags": {"vector_stores"}}, cached)
+}
+
 // The served description tells a builder what contextual means.
 func TestEntitlementCatalog_OpenAPIDescribesContextual(t *testing.T) {
 	hh := &HostHandler{log: logr.Discard()}
