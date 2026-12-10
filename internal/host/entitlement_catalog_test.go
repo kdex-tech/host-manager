@@ -121,14 +121,21 @@ type catalogBody struct {
 	Scopes []string `json:"scopes"`
 }
 
-func getCatalog(t *testing.T, mux *http.ServeMux, query string, held []string) (int, catalogBody) {
-	t.Helper()
-	req := httptest.NewRequest("GET", entitlementCatalogPath+query, nil)
+// authedGet serves GET target on h as an authenticated caller holding held;
+// nil held sends no auth context (an anonymous caller).
+func authedGet(h http.Handler, target string, held []string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("GET", target, nil)
 	if held != nil {
 		req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": held}))
 	}
 	rr := httptest.NewRecorder()
-	mux.ServeHTTP(rr, req)
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+func getCatalog(t *testing.T, mux *http.ServeMux, query string, held []string) (int, catalogBody) {
+	t.Helper()
+	rr := authedGet(mux, entitlementCatalogPath+query, held)
 	var body catalogBody
 	if rr.Code == http.StatusOK {
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body), rr.Body.String())

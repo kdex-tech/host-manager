@@ -14,12 +14,12 @@ import (
 
 // The entitlements library exposes no parse accessor (entitlements#11), so
 // host-manager mirrors its parse in several places:
-//   - binding.go: parseShape / contextualParts / contextName (the LAST-'@'
-//     split), splitContextualLeaf, contextualPlaceholders, placeholderKey,
-//     mixedFormPlaceholders;
+//   - binding.go: parseShape (its chain, immediate ctxResource and leaf) /
+//     contextualParts / contextName (the LAST-'@' split),
+//     contextualPlaceholders, placeholderKey, mixedFormPlaceholders;
 //   - check.go: hasWildcardContextOrName and isWildcardName;
-//   - entitlement_catalog.go: declaredEntitlements and the held index, both
-//     through parseShape;
+//   - entitlement_catalog.go: declaredEntitlements (leaf pairs and immediate
+//     context resources) and the held index, both through parseShape;
 //   - mint_token.go: hasDestructiveVerb's last-segment verb.
 //
 // This test pins every mirror to the library's observable behaviour, so a
@@ -79,7 +79,7 @@ func TestContextNameWithAt_AgreesWithLibrary(t *testing.T) {
 		require.True(t, libContextual(cand), cand)
 
 		sh := parseShape(cand)
-		assert.Equal(t, entitlementShape{kind: shapeContextual, chain: "users:" + ctxName,
+		assert.Equal(t, entitlementShape{kind: shapeContextual, chain: "users:" + ctxName, ctxResource: "users",
 			resource: "tags", name: "n", verb: "read"}, sh, cand)
 
 		covers := func(held string) bool {
@@ -148,10 +148,8 @@ func TestContextualParse_AgreesWithLibrary(t *testing.T) {
 		// Contextual or not, by every host mirror.
 		isCtx := libContextual(s)
 		_, ctxOK := contextualParts(s)
-		_, _, _, _, leafOK := splitContextualLeaf(s)
 		require.Equal(t, isCtx, sh.kind == shapeContextual, "parseShape(%q) contextual", s)
 		require.Equal(t, isCtx, ctxOK, "contextualParts(%q)", s)
-		require.Equal(t, isCtx, leafOK, "splitContextualLeaf(%q)", s)
 
 		switch {
 		case !strings.Contains(s, ":") || (len(parts) > 3 && !isCtx):
@@ -180,13 +178,20 @@ func TestContextualParse_AgreesWithLibrary(t *testing.T) {
 		default:
 			contextual++
 			require.Equal(t, shapeContextual, sh.kind, "%q", s)
-			chain, res, name, verb, _ := splitContextualLeaf(s)
-			assert.Equal(t, []string{sh.chain, sh.resource, sh.name, sh.verb}, []string{chain, res, name, verb}, "%q", s)
 			assert.Equal(t, sh.chain+"@"+sh.resource+":"+sh.name+":"+sh.verb, s, "%q rebuilds", s)
+
+			// The immediate context resource is the LAST link's: the chain
+			// ends with it and its name, and a one-link wildcard held on it
+			// covers s (a held link must be a link of the requested chain).
+			ctxParts, _ := contextualParts(s)
+			lastLink := sh.ctxResource + ":" + contextName(ctxParts[len(ctxParts)-3])
+			assert.True(t, sh.chain == lastLink || strings.HasSuffix(sh.chain, "@"+lastLink), "%q: ctxResource %q is the last link's", s, sh.ctxResource)
+			leaf := "@" + sh.resource + ":*:" + sh.verb
+			dominates(t, sh.ctxResource+":*"+leaf, s, true)
+			dominates(t, sh.ctxResource+"Z:*"+leaf, s, false)
 
 			// Each context link: widening its name to "*" still dominates,
 			// perturbing it does not, so the LAST-'@' split is the library's.
-			ctxParts, _ := contextualParts(s)
 			middles := ctxParts[1 : len(ctxParts)-2]
 			for i := range middles {
 				with := func(n string) string {

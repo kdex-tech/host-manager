@@ -17,9 +17,12 @@ import (
 )
 
 // legacyCatalogFrom is catalogFrom as of a25e34f, before the held set was
-// indexed once per call (#277 quad, perf P2 / DRY F5). It is kept verbatim as
-// the oracle for TestCatalogFrom_EquivalentToLegacy: the index is a pure
-// optimization and must not change a single offer.
+// indexed once per call (#277 quad, perf P2 / DRY F5), with its contextual
+// split read through parseShape (splitContextualLeaf, its old wrapper, is
+// gone). It is kept as the oracle for TestCatalogFrom_EquivalentToLegacy: the
+// index is a pure optimization and must not change a single offer. Remove it,
+// and that test, when entitlements#11's parse-once API lands and catalogFrom
+// is rebuilt on it.
 func legacyCatalogFrom(pairs map[string]map[string]struct{}, scopes map[string]struct{}, held []string) entitlementCatalog {
 	clamp := held != nil
 	cat := entitlementCatalog{Resources: []catalogResource{}, Scopes: []string{}}
@@ -91,10 +94,11 @@ func legacyGrantableContexts(held, contextless []string, resource, verb string) 
 		return c
 	}
 	for _, h := range held {
-		chain, leaf, name, _, ok := splitContextualLeaf(h)
-		if !ok || leaf != resource {
+		sh := parseShape(h)
+		if sh.kind != shapeContextual || sh.resource != resource {
 			continue
 		}
+		chain, name := sh.chain, sh.name
 		prefix := chain + "@" + resource + ":"
 		if entitlements.Dominates(h, prefix+"*:"+verb) {
 			at(chain).All = true

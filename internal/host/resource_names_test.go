@@ -3,7 +3,6 @@ package host
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
@@ -119,18 +118,30 @@ type namesBody struct {
 
 func (f *namesFixture) get(t *testing.T, target string, held []string) (int, namesBody) {
 	t.Helper()
-	req := httptest.NewRequest("GET", target, nil)
-	if held != nil {
-		req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": held}))
-	}
-	rr := httptest.NewRecorder()
-	f.mux.ServeHTTP(rr, req)
+	rr := authedGet(f.mux, target, held)
 	var body namesBody
 	if rr.Code == http.StatusOK {
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body), rr.Body.String())
 		assert.Contains(t, rr.Header().Get("Cache-Control"), "private")
 	}
 	return rr.Code, body
+}
+
+// isBareToken is the one rule for a single-segment token -- a ?verb=, a
+// contexts entry, a ?context= ctxResource: non-empty, no ':' or '@' (either
+// would re-shape the string it is placed in), and well-formed as the library
+// validates a segment. isBareVerb is exactly it; isResourceToken also refuses
+// the wildcard.
+func TestIsBareToken(t *testing.T) {
+	for tok, want := range map[string]bool{
+		"read": true, "vector_stores": true, "a-b.c_d": true, "café": true, "*": true, "%2A": true,
+		"": false, "a:b": false, "a@b": false, ":": false, "@": false, "a b": false, "a\tb": false,
+		"a\u00a0b": false, "\xff": false, "a\x00": false,
+	} {
+		assert.Equal(t, want, isBareToken(tok), "%q", tok)
+		assert.Equal(t, want, isBareVerb(tok), "isBareVerb(%q)", tok)
+		assert.Equal(t, want && tok != "*", isResourceToken(tok), "isResourceToken(%q)", tok)
+	}
 }
 
 // names returns the items' names (the resourceNames).
@@ -291,15 +302,16 @@ func TestResourceNames_InvalidVerbIs400(t *testing.T) {
 }
 
 // The served contract says what the handler does beyond the owner's answer:
-// non-canonical names are dropped, ?verb= judges context-less grants only, a
-// page may come back short while next is set, and a bad verb is a 400.
+// non-canonical names are dropped, a page may come back short while next is
+// set, and (on its parameter) ?verb= judges context-less grants only and a
+// bad verb is a 400.
 func TestResourceNames_OpenAPIDescribesTheFilters(t *testing.T) {
 	hh := &HostHandler{log: logr.Discard(), authChecker: auth.NewAuthorizationChecker(nil, logr.Discard())}
 	paths := map[string]ko.PathInfo{}
 	hh.resourceNamesHandler(http.NewServeMux(), paths)
 	op := paths[resourceNamesPath].API.Paths[resourceNamesPath].Get
 	require.NotNil(t, op)
-	for _, want := range []string{"canonical", "context-less", "short", "next"} {
+	for _, want := range []string{"canonical", "short", "next"} {
 		assert.Contains(t, op.Description, want)
 	}
 	var verb string
@@ -308,6 +320,7 @@ func TestResourceNames_OpenAPIDescribesTheFilters(t *testing.T) {
 			verb = p.Value.Description
 		}
 	}
+	assert.Contains(t, verb, "context-less")
 	assert.Contains(t, verb, "400")
 	assert.NotNil(t, op.Responses.Status(http.StatusBadRequest), "400 is a declared response")
 }

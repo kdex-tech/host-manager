@@ -2,7 +2,6 @@ package host
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
@@ -32,13 +31,10 @@ func rawCatalog(t *testing.T, paths map[string]ko.PathInfo, held []string) strin
 	mux := http.NewServeMux()
 	hh.entitlementCatalogHandler(mux, map[string]ko.PathInfo{})
 	target := entitlementCatalogPath
-	req := httptest.NewRequest("GET", target+"?all=true", nil)
-	if held != nil {
-		req = httptest.NewRequest("GET", target, nil)
-		req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": held}))
+	if held == nil {
+		target += "?all=true"
 	}
-	rr := httptest.NewRecorder()
-	mux.ServeHTTP(rr, req)
+	rr := authedGet(mux, target, held)
 	require.Equal(t, http.StatusOK, rr.Code)
 	return rr.Body.String()
 }
@@ -133,5 +129,6 @@ func TestEntitlementCatalog_OpenAPIDescribesContextual(t *testing.T) {
 	op := paths[entitlementCatalogPath].API.Paths[entitlementCatalogPath].Get
 	require.NotNil(t, op)
 	assert.Contains(t, op.Description, "contextual: the builder must pick a context (a Within) for this resource")
+	assert.Contains(t, op.Description, "names listing is empty without ?context=", "the cross-reference to the names route")
 	assert.Contains(t, *op.Responses.Status(http.StatusOK).Value.Description, "contextual?")
 }

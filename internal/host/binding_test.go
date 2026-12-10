@@ -280,25 +280,28 @@ func TestContextualPlaceholders(t *testing.T) {
 	})
 }
 
-// splitContextualLeaf mirrors the entitlements contextual split: the chain is
-// everything before the leaf triple, verbatim, and the leaf resource follows
-// the LAST '@' (a context name may carry one).
-func TestSplitContextualLeaf(t *testing.T) {
+// parseShape mirrors the entitlements contextual split: the chain is
+// everything before the leaf triple, verbatim, its immediate context resource
+// is the last link's, and the leaf resource follows the LAST '@' (a context
+// name may carry one).
+func TestParseShape_Contextual(t *testing.T) {
 	for _, tc := range []struct {
-		in, chain, resource, name, verb string
-		ok                              bool
+		in, chain, ctxResource, resource, name, verb string
+		ok                                           bool
 	}{
-		{"vector_stores:vs_x@tags:*:read", "vector_stores:vs_x", "tags", "*", "read", true},
-		{"tenants:t1@vector_stores:vs_x@tags:a:read", "tenants:t1@vector_stores:vs_x", "tags", "a", "read", true},
-		{"users:alice@x.com@docs:d1:all", "users:alice@x.com", "docs", "d1", "all", true},
-		{"vector_stores:*@tags::read", "vector_stores:*", "tags", "", "read", true},
-		{"a:b:c:d", "", "", "", "", false}, // a middle lacks '@': opaque
-		{"tags:*:read", "", "", "", "", false},
-		{"scope", "", "", "", "", false},
+		{"vector_stores:vs_x@tags:*:read", "vector_stores:vs_x", "vector_stores", "tags", "*", "read", true},
+		{"tenants:t1@vector_stores:vs_x@tags:a:read", "tenants:t1@vector_stores:vs_x", "vector_stores", "tags", "a", "read", true},
+		{"users:alice@x.com@docs:d1:all", "users:alice@x.com", "users", "docs", "d1", "all", true},
+		{"users:a@b@files:f@x.com@docs:d1:all", "users:a@b@files:f@x.com", "files", "docs", "d1", "all", true},
+		{"vector_stores:*@tags::read", "vector_stores:*", "vector_stores", "tags", "", "read", true},
+		{"a:b:c:d", "", "", "", "", "", false}, // a middle lacks '@': opaque
+		{"tags:*:read", "", "", "tags", "*", "read", false},
+		{"scope", "", "", "", "", "", false},
 	} {
-		chain, resource, name, verb, ok := splitContextualLeaf(tc.in)
-		assert.Equal(t, tc.ok, ok, tc.in)
-		assert.Equal(t, []string{tc.chain, tc.resource, tc.name, tc.verb}, []string{chain, resource, name, verb}, tc.in)
+		sh := parseShape(tc.in)
+		assert.Equal(t, tc.ok, sh.kind == shapeContextual, tc.in)
+		assert.Equal(t, []string{tc.chain, tc.ctxResource, tc.resource, tc.name, tc.verb},
+			[]string{sh.chain, sh.ctxResource, sh.resource, sh.name, sh.verb}, tc.in)
 	}
 }
 

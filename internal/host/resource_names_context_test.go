@@ -57,11 +57,7 @@ func (f *namesFixture) publish(paths map[string]ko.PathInfo) {
 // rawGet is get, returning the raw response.
 func (f *namesFixture) rawGet(t *testing.T, target string, held []string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest("GET", target, nil)
-	req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": held}))
-	rr := httptest.NewRecorder()
-	f.mux.ServeHTTP(rr, req)
-	return rr
+	return authedGet(f.mux, target, held)
 }
 
 // The declaration may list context resources, read from every form an
@@ -453,10 +449,7 @@ func BenchmarkResourceNamesContext(b *testing.B) {
 		b.Run(fmt.Sprintf("held=%d/page=%d", len(held), resourceNamesMaxLimit), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				req := httptest.NewRequest("GET", target, nil)
-				req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": held}))
-				rr := httptest.NewRecorder()
-				f.mux.ServeHTTP(rr, req)
+				rr := authedGet(f.mux, target, held)
 				if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"n7"`) || strings.Contains(rr.Body.String(), `"n8"`) {
 					b.Fatalf("unexpected answer %d %s", rr.Code, rr.Body.String())
 				}
@@ -473,15 +466,23 @@ func TestResourceNames_OpenAPIDescribesContext(t *testing.T) {
 	hh.resourceNamesHandler(http.NewServeMux(), paths)
 	op := paths[resourceNamesPath].API.Paths[resourceNamesPath].Get
 	require.NotNil(t, op)
-	for _, want := range []string{"contexts", "?context=", "{items: []}", "MUST"} {
+	for _, want := range []string{"contexts", "?context=", "{items: []}", "MUST",
+		"MUST authorize the caller for the context", "does not check", "cursor", "bound to the context"} {
 		assert.Contains(t, op.Description, want)
 	}
-	var ctx *openapi.Parameter
+	var ctx, verb *openapi.Parameter
 	for _, p := range op.Parameters {
-		if p.Value.Name == "context" {
+		switch p.Value.Name {
+		case "context":
 			ctx = p.Value
+		case "verb":
+			verb = p.Value
 		}
 	}
+	require.NotNil(t, verb)
+	assert.Contains(t, verb.Description, "context-less entitlements only", "?verb= is explained on its parameter")
+	assert.NotContains(t, op.Description, "context-less entitlements only", "and only there")
+	assert.NotContains(t, op.Description, "keeps only names the caller can grant", "and only there")
 	require.NotNil(t, ctx, "context is a declared parameter")
 	assert.Equal(t, "query", ctx.In)
 	for _, want := range []string{"<ctxResource>:<ctxName>", "400", "wildcard", "@", "canonical", "contexts"} {
@@ -517,29 +518,19 @@ func TestResourceNames_ContextReachesTheFunctionThroughItsGate(t *testing.T) {
 
 	target := "/-/entitlements/resources/tags/names?verb=read&context=vector_stores:vs_x"
 	held := heldWith("functions:/vector_store_names/v1:read", "vector_stores:vs_x@tags:staff:read")
-	req := httptest.NewRequest("GET", target, nil)
-	req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": held}))
-	rr := httptest.NewRecorder()
-	mux.ServeHTTP(rr, req)
+	rr := authedGet(mux, target, held)
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	assert.Equal(t, `{"items":[{"name":"staff"}]}`+"\n", rr.Body.String())
 	assert.Equal(t, "vector_stores:vs_x", upstreamQuery.Get("context"))
 
 	// The owner's own gate still decides: without its identity, 403.
 	upstreamQuery = nil
-	req = httptest.NewRequest("GET", target, nil)
-	req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester",
-		"entitlements": []string{"vector_stores:vs_x@tags:staff:read"}}))
-	rr = httptest.NewRecorder()
-	mux.ServeHTTP(rr, req)
+	rr = authedGet(mux, target, []string{"vector_stores:vs_x@tags:staff:read"})
 	assert.Equal(t, http.StatusForbidden, rr.Code)
 	assert.Nil(t, upstreamQuery, "the function was not reached")
 
 	// Without a context the function is never reached at all.
-	req = httptest.NewRequest("GET", "/-/entitlements/resources/tags/names", nil)
-	req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "tester", "entitlements": held}))
-	rr = httptest.NewRecorder()
-	mux.ServeHTTP(rr, req)
+	rr = authedGet(mux, "/-/entitlements/resources/tags/names", held)
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Equal(t, `{"items":[]}`+"\n", rr.Body.String())
 	assert.Nil(t, upstreamQuery)

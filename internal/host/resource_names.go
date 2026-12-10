@@ -47,7 +47,12 @@ const (
 	// answers {items: []} and never calls it: a context-less name would be
 	// granted as <resource>:<name>:<verb>, which applies in EVERY context.
 	// The provider MUST also answer no items when called without context
-	// (defense in depth). See kdex-tech/host-manager#314.
+	// (defense in depth). The host checks only the SHAPE of context and
+	// forwards it with the caller's credentials; it does not check that the
+	// caller holds anything in that context, so the provider MUST authorize
+	// the caller for the context itself. A provider's cursor MUST be bound to
+	// the context it was issued under, and a cursor presented under another
+	// context treated as invalid. See kdex-tech/host-manager#314.
 	kdexResourceListingExtension = "x-kdex-resource-listing"
 
 	resourceNamesDefaultLimit = 50
@@ -227,15 +232,17 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 						Description: "pages and functions are answered by the host; any other resource by the function " +
 							"declaring " + kdexResourceListingExtension + " for it, called with the caller's credentials. " +
 							"A name that is not a canonical resourceName (entitlements EncodeResourceName) is never listed. " +
-							"?verb= keeps only names the caller can grant for that verb, judged against the caller's " +
-							"context-less entitlements only (a contextual grant is offered by /-/entitlements/catalog, " +
-							"not here), or under ?context= against <ctx>@<resource>:<name>:<verb>, which a context-less " +
-							"grant on the resource also covers. Both filters apply to the page the owner returned, so a page " +
-							"may come back short, or empty, while next is set: keep following next. " +
+							"?verb= and ?context= are described on their parameters. Both the canonical-name and the ?verb= " +
+							"filters apply to the page the owner returned, so a page may come back short, or empty, while " +
+							"next is set: keep following next. " +
 							"A listing whose " + kdexResourceListingExtension + " declares contexts (e.g. {resource: tags, " +
 							"contexts: [vector_stores]}) has names that mean something only within a context: it answers " +
 							"{items: []} without ?context= and its function is not called; such a function MUST also return " +
-							"no items when called without context. A listing that declares no contexts refuses ?context=.",
+							"no items when called without context. A listing that declares no contexts refuses ?context=. " +
+							"The host checks only the shape of ?context= and forwards it with the caller's credentials: it " +
+							"does not check that the caller holds anything in that context, so the function MUST authorize " +
+							"the caller for the context itself. A function's cursor MUST be bound to the context it was " +
+							"issued under: a cursor presented under another context is invalid.",
 						OperationID: "entitlement-resource-names-get",
 						Parameters: openapi.Parameters{
 							&openapi.ParameterRef{Value: &openapi.Parameter{
@@ -256,9 +263,13 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 							}},
 							&openapi.ParameterRef{Value: &openapi.Parameter{
 								Name: "verb", In: "query",
-								Description: "Keep only names grantable for this verb, by context-less entitlements " +
-									"(under ?context=, by grants in that context too). " +
-									"Must be a bare verb: one containing ':' or '@', whitespace or a control character is a 400.",
+								Description: "Keep only names the caller can grant for this verb " +
+									"(entitlements VerifyAttenuation, as mint_token checks). Without ?context= the candidate is " +
+									"<resource>:<name>:<verb>, judged against the caller's context-less entitlements only (a " +
+									"contextual grant is offered by /-/entitlements/catalog, not here); under ?context= it is " +
+									"<ctx>@<resource>:<name>:<verb>, which a grant in that context or a context-less grant on the " +
+									"resource covers. Must be a bare verb: one containing ':' or '@', whitespace or a control " +
+									"character is a 400.",
 								Schema: openapi.NewSchemaRef("", openapi.NewStringSchema()),
 							}},
 							&openapi.ParameterRef{Value: &openapi.Parameter{
@@ -315,12 +326,20 @@ func isListableName(name string) bool {
 }
 
 // isBareVerb reports whether verb can be the verb of
-// <resource>:<name>:<verb>: no ':' or '@', so the candidate stays a plain
-// 3-segment string, and well-formed as the library validates a verb (no
-// whitespace, control characters or invalid UTF-8). An empty verb is "no
-// filter" to the handler and never reaches here.
+// <resource>:<name>:<verb>: a bare token, so the candidate stays a plain
+// 3-segment string. An empty verb is "no filter" to the handler and never
+// reaches here.
 func isBareVerb(verb string) bool {
-	return !strings.ContainsAny(verb, ":@") && entitlements.ValidateEntitlement("r:"+verb) == nil
+	return isBareToken(verb)
+}
+
+// isBareToken reports whether s can stand as ONE segment of an entitlement
+// string: non-empty, no ':' or '@' (either would re-shape the string it is
+// placed in), and well-formed as the library validates a segment (no
+// whitespace, control characters or invalid UTF-8). It is the shared rule of
+// isBareVerb, isResourceToken and parseListingContext's ctxResource.
+func isBareToken(s string) bool {
+	return s != "" && !strings.ContainsAny(s, ":@") && entitlements.ValidateEntitlement(s+":v") == nil
 }
 
 // heldForResource keeps, once per listing, only the held grants that could
@@ -623,11 +642,9 @@ func strictStrings(v any) ([]string, bool) {
 }
 
 // isResourceToken reports whether s can be the resource of an entitlement:
-// non-empty, not the wildcard, no ':' or '@' (either would re-shape the
-// string), and well-formed as the library validates one (no whitespace,
-// control characters or invalid UTF-8).
+// a bare token that is not the wildcard.
 func isResourceToken(s string) bool {
-	return s != "" && s != "*" && !strings.ContainsAny(s, ":@") && entitlements.ValidateEntitlement(s+":v") == nil
+	return s != "*" && isBareToken(s)
 }
 
 // errBadContext is a ?context= value the names route refuses with a 400; its

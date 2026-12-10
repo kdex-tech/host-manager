@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
-	"strings"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
 	entitlements "github.com/kdex-tech/entitlements/go"
@@ -74,7 +73,8 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 							"which names, and is omitted when empty. ?all=true returns it unclamped, with no contexts. " +
 							"contextual: the builder must pick a context (a Within) for this resource; it lists the " +
 							"immediate context resources (e.g. [\"vector_stores\"]) and is present, clamped or not, only " +
-							"when every declared requirement on the resource is contextual. A held context-less " +
+							"when every declared requirement on the resource is contextual; such a resource's names listing " +
+							"is empty without ?context= (/-/entitlements/resources/{resource}/names). A held context-less " +
 							"entitlement on such a resource is still offered (all/names) as authority in every context. " +
 							"Advice for a UI, not enforcement.",
 						OperationID: "entitlement-catalog-get",
@@ -177,7 +177,7 @@ func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]s
 			if contexts[sh.resource] == nil {
 				contexts[sh.resource] = map[string]struct{}{}
 			}
-			contexts[sh.resource][immediateContextResource(sh.chain)] = struct{}{}
+			contexts[sh.resource][sh.ctxResource] = struct{}{}
 		default:
 			addPair(sh.resource, sh.verb)
 			contextless[sh.resource] = struct{}{}
@@ -218,15 +218,6 @@ func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]s
 		}
 	}
 	return pairs, scopes, contextOnly
-}
-
-// immediateContextResource is the resource of the last context in a
-// contextual chain (entitlementShape.chain): vector_stores for both
-// "vector_stores:{vs}" and "tenants:{t}@vector_stores:{vs}". A context name
-// never contains ':', and a resource never contains '@'.
-func immediateContextResource(chain string) string {
-	head := chain[:strings.LastIndex(chain, ":")]
-	return head[strings.LastIndex(head, "@")+1:]
 }
 
 // markContextual sets each catalogued resource's Contextual from contextOnly,
