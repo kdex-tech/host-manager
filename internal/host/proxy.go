@@ -791,11 +791,12 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 			}
 			boundReqs, bindErr := authChecker.BindRequirements(reqs, binding)
 			if bindErr != nil {
-				// A bound value of "*", or one containing ':', came from the
-				// caller's own request: a client error, not a CR fault. As a
-				// 500 it let any anonymous caller drive error-logged 5xx by
-				// putting "*" in a path. Only a 3-segment-only placeholder
-				// can bind one: a contextual value is encoded above.
+				// A bound value of "*", one containing ':', or a {placeholder}
+				// came from the caller's own request: a client error, not a
+				// CR fault. As a 500 it let any anonymous caller drive
+				// error-logged 5xx by putting "*" in a path. Only a
+				// 3-segment-only placeholder can bind one: a contextual value
+				// is encoded above.
 				if errors.Is(bindErr, entitlements.ErrInvalidBoundValue) {
 					log.V(1).Info("requirement binding failed: invalid bound value",
 						"function", fn.Name, "route", key)
