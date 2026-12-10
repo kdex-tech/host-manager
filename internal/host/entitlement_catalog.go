@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
 	entitlements "github.com/kdex-tech/entitlements/go"
@@ -39,11 +40,11 @@ const (
 func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredPaths map[string]ko.PathInfo) {
 	mux.HandleFunc("GET "+entitlementCatalogPath, func(w http.ResponseWriter, r *http.Request) {
 		hh.mu.RLock()
-		pairs, scopes := hh.declaredEntitlementsLocked()
+		d := hh.declaredEntitlementsLocked()
 		hh.mu.RUnlock()
 
 		if r.URL.Query().Get("all") == "true" {
-			writeCatalog(w, catalogFrom(pairs, scopes, nil))
+			writeCatalog(w, markContextual(catalogFrom(d.pairs, d.scopes, nil), d.contextOnly))
 			return
 		}
 
@@ -53,7 +54,7 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 			return
 		}
 		held := stringSliceFromClaim(ac["entitlements"])
-		writeCatalog(w, catalogFrom(pairs, scopes, held))
+		writeCatalog(w, markContextual(catalogFrom(d.pairs, d.scopes, held), d.contextOnly))
 	})
 
 	hh.registerPath(entitlementCatalogPath, ko.PathInfo{
@@ -71,6 +72,10 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 							"the specific names held; \"contexts\" lists, per held context chain (verbatim, e.g. " +
 							"vector_stores:vs_x), whether a held contextual entitlement covers every name there (\"all\") or " +
 							"which names, and is omitted when empty. ?all=true returns it unclamped, with no contexts. " +
+							"contextual: the builder must pick a context (a Within) for this resource; it lists the " +
+							"immediate context resources (e.g. [\"vector_stores\"]) and is present, clamped or not, only " +
+							"when every declared requirement on the resource is contextual. A held context-less " +
+							"entitlement on such a resource is still offered (all/names) as authority in every context. " +
 							"Advice for a UI, not enforcement.",
 						OperationID: "entitlement-catalog-get",
 						Parameters: openapi.Parameters{
@@ -84,7 +89,7 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 						Responses: openapi.NewResponses(
 							openapi.WithName("200", &openapi.Response{
 								Content:     openapi.NewContentWithSchema(&openapi.Schema{Type: &openapi.Types{openapi.TypeObject}}, []string{"application/json"}),
-								Description: new("{resources: [{resource, verbs: [{verb, all?, names?, contexts?: [{context, all, names?}]}]}], scopes: [...]}"),
+								Description: new("{resources: [{resource, verbs: [{verb, all?, names?, contexts?: [{context, all, names?}]}], contextual?: [ctxResource]}], scopes: [...]}"),
 							}),
 							openapi.WithStatus(401, &openapi.ResponseRef{Ref: ko.RespRefUnauthorized}),
 						),
@@ -102,22 +107,24 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 // declaredSet is declaredEntitlements of one registeredPaths generation. Its
 // maps are shared by every request of that generation and never mutated.
 type declaredSet struct {
-	gen    uint64
-	pairs  map[string]map[string]struct{}
-	scopes map[string]struct{}
+	gen         uint64
+	pairs       map[string]map[string]struct{}
+	scopes      map[string]struct{}
+	contextOnly map[string][]string
 }
 
 // declaredEntitlementsLocked is declaredEntitlements(hh.registeredPaths),
 // computed once per published generation (publishRegisteredPathsLocked) and
 // then reused (#277 quad, perf P4). Concurrent first readers may each compute
 // it; they store equal values. Caller holds hh.mu (read or write).
-func (hh *HostHandler) declaredEntitlementsLocked() (map[string]map[string]struct{}, map[string]struct{}) {
+func (hh *HostHandler) declaredEntitlementsLocked() declaredSet {
 	if d := hh.declared.Load(); d != nil && d.gen == hh.registeredPathsGen {
-		return d.pairs, d.scopes
+		return *d
 	}
-	pairs, scopes := declaredEntitlements(hh.registeredPaths)
-	hh.declared.Store(&declaredSet{gen: hh.registeredPathsGen, pairs: pairs, scopes: scopes})
-	return pairs, scopes
+	pairs, scopes, contextOnly := declaredEntitlements(hh.registeredPaths)
+	d := declaredSet{gen: hh.registeredPathsGen, pairs: pairs, scopes: scopes, contextOnly: contextOnly}
+	hh.declared.Store(&d)
+	return d
 }
 
 // declaredEntitlements walks the registered paths and returns every declared
@@ -127,9 +134,17 @@ func (hh *HostHandler) declaredEntitlementsLocked() (map[string]map[string]struc
 // with a middle lacking '@' (e.g. "a:b:c:d") as an opaque scope. A contextual
 // requirement (e.g. "vector_stores:{vs}@tags:{tag}:read") declares its LEAF
 // pair, here (tags, read); its context resources are not declared by it.
-func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]struct{}, map[string]struct{}) {
+//
+// contextOnly maps each resource declared ONLY by contextual requirements to
+// the sorted immediate context resources (the resource of the last context
+// in the chain) it is declared under: tags -> [vector_stores] above. A
+// resource with any context-less declaration, the implicit identities
+// included, is absent (#314).
+func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]struct{}, map[string]struct{}, map[string][]string) {
 	pairs := map[string]map[string]struct{}{}
 	scopes := map[string]struct{}{}
+	contextless := map[string]struct{}{}
+	contexts := map[string]map[string]struct{}{}
 	addPair := func(resource, verb string) {
 		if pairs[resource] == nil {
 			pairs[resource] = map[string]struct{}{}
@@ -145,8 +160,15 @@ func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]s
 		switch sh := parseShape(req); sh.kind {
 		case shapeOpaque:
 			scopes[req] = struct{}{}
+		case shapeContextual:
+			addPair(sh.resource, sh.verb)
+			if contexts[sh.resource] == nil {
+				contexts[sh.resource] = map[string]struct{}{}
+			}
+			contexts[sh.resource][immediateContextResource(sh.chain)] = struct{}{}
 		default:
 			addPair(sh.resource, sh.verb)
+			contextless[sh.resource] = struct{}{}
 		}
 	}
 
@@ -155,8 +177,10 @@ func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]s
 		switch info.Type {
 		case ko.PagePathType:
 			addPair("pages", "read")
+			contextless["pages"] = struct{}{}
 		case ko.FunctionPathType:
 			addPair("functions", "read")
+			contextless["functions"] = struct{}{}
 		}
 		for _, item := range info.API.Paths {
 			for _, op := range pathItemOperations(item) {
@@ -175,7 +199,30 @@ func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]s
 			}
 		}
 	}
-	return pairs, scopes
+	contextOnly := map[string][]string{}
+	for resource, ctxs := range contexts {
+		if _, plain := contextless[resource]; !plain {
+			contextOnly[resource] = sortedKeys(ctxs)
+		}
+	}
+	return pairs, scopes, contextOnly
+}
+
+// immediateContextResource is the resource of the last context in a
+// contextual chain (entitlementShape.chain): vector_stores for both
+// "vector_stores:{vs}" and "tenants:{t}@vector_stores:{vs}". A context name
+// never contains ':', and a resource never contains '@'.
+func immediateContextResource(chain string) string {
+	head := chain[:strings.LastIndex(chain, ":")]
+	return head[strings.LastIndex(head, "@")+1:]
+}
+
+// markContextual sets each catalogued resource's Contextual from contextOnly.
+func markContextual(cat entitlementCatalog, contextOnly map[string][]string) entitlementCatalog {
+	for i := range cat.Resources {
+		cat.Resources[i].Contextual = contextOnly[cat.Resources[i].Resource]
+	}
+	return cat
 }
 
 func pathItemOperations(item ko.PathItem) []*openapi.Operation {
@@ -223,6 +270,13 @@ type entitlementCatalog struct {
 type catalogResource struct {
 	Resource string              `json:"resource"`
 	Verbs    []catalogVerbChoice `json:"verbs"`
+	// Contextual is set when every declared requirement on the resource is
+	// contextual: the sorted immediate context resources it is declared
+	// under (e.g. ["vector_stores"] for vector_stores:{vs}@tags:{tag}:read).
+	// A builder must have the user pick a context (a Within) for it; its
+	// names mean nothing outside one. Omitted otherwise, so a resource with
+	// a context-less declaration serves the same bytes as before (#314).
+	Contextual []string `json:"contextual,omitempty"`
 }
 
 type catalogVerbChoice struct {

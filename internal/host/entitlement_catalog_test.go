@@ -365,7 +365,7 @@ func TestEntitlementCatalog_WireGolden(t *testing.T) {
 			`{"resource":"tags","verbs":[{"verb":"read","all":false,"contexts":[`+
 			`{"context":"vector_stores:vs_x","all":true},`+
 			`{"context":"vector_stores:vs_y","all":false,"names":["alpha","staff"]}`+
-			`]}]}`+
+			`]}],"contextual":["vector_stores"]}`+
 			`],"scopes":[]}`+"\n", got)
 	})
 }
@@ -418,7 +418,7 @@ func TestEntitlementCatalog_RoleRoutes(t *testing.T) {
 	hh.kdexRolesHandler(mux, paths)
 	hh.roleBindingsHandler(mux, paths)
 
-	pairs, scopes := declaredEntitlements(paths)
+	pairs, scopes, _ := declaredEntitlements(paths)
 	require.Contains(t, pairs, rolesResource)
 	assert.Contains(t, pairs[rolesResource], rolesVerb)
 	assert.Contains(t, scopes, roleAssignmentsReadScope)
