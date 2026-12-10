@@ -70,7 +70,8 @@ type resourceNamesPage struct {
 // ?verb= narrows the answer to names the caller can grant for that verb
 // (entitlements.VerifyAttenuation against the token's entitlements, as
 // mint_token does). Two functions declaring the same resource is a
-// configuration fault: neither is chosen.
+// configuration fault: neither is chosen. A name that is not a canonical
+// resourceName, or that contains ':' or '@', is never listed.
 func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths map[string]ko.PathInfo) {
 	if hh.authChecker == nil {
 		return // auth disabled: no caller to list for
@@ -136,6 +137,9 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			result = *page
 		}
 
+		result.Items = slices.DeleteFunc(result.Items, func(n resourceName) bool {
+			return !isListableName(n.Name)
+		})
 		if verb != "" {
 			result.Items = slices.DeleteFunc(result.Items, func(n resourceName) bool {
 				_, ok := entitlements.VerifyAttenuation(held, []string{resource + ":" + n.Name + ":" + verb})
@@ -200,6 +204,16 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 		},
 		Type: ko.SystemPathType,
 	}, registeredPaths)
+}
+
+// isListableName reports whether name can be offered as a resourceName: it is
+// canonically encoded and carries no ':' or '@'. A raw owner name such as
+// "x@secrets:prod" placed into <resource>:<name>:<verb> would otherwise parse
+// as a contextual secrets:prod:<verb>, grantable by anyone holding
+// secrets:*:<verb>. A canonical name never contains ':'; '@' is refused as
+// defense in depth, so no listed name can ever start a context. See #277.
+func isListableName(name string) bool {
+	return entitlements.IsCanonicalResourceName(name) && !strings.ContainsAny(name, ":@")
 }
 
 // hostNativeNames returns the names of a host-native resource the caller

@@ -163,6 +163,31 @@ func TestResourceNames_VerbClampsToGrantableNames(t *testing.T) {
 	assert.Equal(t, []string{"analysts", "engineers"}, names(body))
 }
 
+// A raw name from an owner such as "x@secrets:prod", placed into
+// roles:<name>:read, would parse as the CONTEXTUAL secrets:prod:read under
+// context roles:x, which a held secrets:*:read dominates. Such a name is not a
+// resourceName: it is never listed, with or without ?verb=. See #277.
+func TestResourceNames_NonCanonicalOwnerNamesAreDropped(t *testing.T) {
+	f := newNamesFixture(t)
+	f.ownerBody = `{"items":[` +
+		`{"name":"x@secrets:prod"},` + // contextual smuggle
+		`{"name":"a:b"},` + // non-canonical (':' must be encoded)
+		`{"name":"café"},` + // non-canonical (non-ASCII must be encoded)
+		`{"name":"x@y"},` + // canonical but carries '@'
+		`{"name":"caf%C3%A9"},` + // canonical
+		`{"name":"analysts"}]}`
+
+	code, body := f.get(t, "/-/entitlements/resources/roles/names?verb=read", []string{"secrets:*:read"})
+	require.Equal(t, http.StatusOK, code)
+	assert.Empty(t, names(body), "a held secrets:*:read must not make any roles name grantable")
+
+	_, body = f.get(t, "/-/entitlements/resources/roles/names?verb=read", []string{"roles::read"})
+	assert.Equal(t, []string{"caf%C3%A9", "analysts"}, names(body))
+
+	_, body = f.get(t, "/-/entitlements/resources/roles/names", []string{"x"})
+	assert.Equal(t, []string{"caf%C3%A9", "analysts"}, names(body), "dropped from the unclamped listing too")
+}
+
 func TestResourceNames_OwnerDenialPassesThrough(t *testing.T) {
 	f := newNamesFixture(t)
 	f.ownerStatus = http.StatusForbidden
