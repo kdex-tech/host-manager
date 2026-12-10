@@ -231,26 +231,76 @@ func TestHeldForResource_SameAnswersAsTheWholeList(t *testing.T) {
 // A raw name from an owner such as "x@secrets:prod", placed into
 // roles:<name>:read, would parse as the CONTEXTUAL secrets:prod:read under
 // context roles:x, which a held secrets:*:read dominates. Such a name is not a
-// resourceName: it is never listed, with or without ?verb=. See #277.
+// resourceName: it is never listed, with or without ?verb=. The smuggle needs
+// a ':', which a canonical name never has, so a canonical name carrying '@'
+// (an email address, or the encoded x@secrets%3Aprod) is listed: in a
+// 3-segment string it is a plain name. See #277.
 func TestResourceNames_NonCanonicalOwnerNamesAreDropped(t *testing.T) {
 	f := newNamesFixture(t)
 	f.ownerBody = `{"items":[` +
 		`{"name":"x@secrets:prod"},` + // contextual smuggle
 		`{"name":"a:b"},` + // non-canonical (':' must be encoded)
 		`{"name":"café"},` + // non-canonical (non-ASCII must be encoded)
-		`{"name":"x@y"},` + // canonical but carries '@'
+		`{"name":"x@y"},` + // canonical, carries '@'
+		`{"name":"alice@example.com"},` + // canonical, an email address
+		`{"name":"x@secrets%3Aprod"},` + // canonical: the smuggle, encoded
 		`{"name":"caf%C3%A9"},` + // canonical
 		`{"name":"analysts"}]}`
+	listable := []string{"x@y", "alice@example.com", "x@secrets%3Aprod", "caf%C3%A9", "analysts"}
 
-	code, body := f.get(t, "/-/entitlements/resources/roles/names?verb=read", []string{"secrets:*:read"})
+	code, body := f.get(t, "/-/entitlements/resources/roles/names?verb=read", []string{"secrets:*:read", "example.com:*:read"})
 	require.Equal(t, http.StatusOK, code)
-	assert.Empty(t, names(body), "a held secrets:*:read must not make any roles name grantable")
+	assert.Empty(t, names(body), "neither secrets:*:read nor example.com:*:read makes any roles name grantable")
 
 	_, body = f.get(t, "/-/entitlements/resources/roles/names?verb=read", []string{"roles::read"})
-	assert.Equal(t, []string{"caf%C3%A9", "analysts"}, names(body))
+	assert.Equal(t, listable, names(body))
+
+	_, body = f.get(t, "/-/entitlements/resources/roles/names?verb=read", []string{"roles:alice@example.com:read"})
+	assert.Equal(t, []string{"alice@example.com"}, names(body), "an email-like name is a plain 3-segment grant")
 
 	_, body = f.get(t, "/-/entitlements/resources/roles/names", []string{"x"})
-	assert.Equal(t, []string{"caf%C3%A9", "analysts"}, names(body), "dropped from the unclamped listing too")
+	assert.Equal(t, listable, names(body), "dropped from the unclamped listing too")
+}
+
+// ?verb= must be a bare verb: one carrying ':' or '@', or failing the
+// library's own rule (empty after a ':', whitespace, control characters), is
+// refused with 400 before the owner is asked. Unchecked, verb=y:z turned the
+// candidate roles:n@r:y:z into a CONTEXTUAL string a held roles:*@r:*:z
+// dominates (#277 quad, integ F1).
+func TestResourceNames_InvalidVerbIs400(t *testing.T) {
+	f := newNamesFixture(t)
+	f.ownerBody = `{"items":[{"name":"n@r"},{"name":"analysts"}]}`
+	for _, verb := range []string{"y:z", "a@b", ":", "re%20ad", "re%09ad", "%FF"} {
+		f.owner.hit = false
+		code, _ := f.get(t, "/-/entitlements/resources/roles/names?verb="+verb, []string{"roles:*@r:*:z", "roles::all"})
+		assert.Equal(t, http.StatusBadRequest, code, "verb=%s", verb)
+		assert.False(t, f.owner.hit, "verb=%s: refused before the owner is asked", verb)
+	}
+	code, body := f.get(t, "/-/entitlements/resources/roles/names?verb=read", []string{"roles:*@r:*:z", "roles::read"})
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, []string{"n@r", "analysts"}, names(body), "a bare verb still filters")
+}
+
+// The served contract says what the handler does beyond the owner's answer:
+// non-canonical names are dropped, ?verb= judges context-less grants only, a
+// page may come back short while next is set, and a bad verb is a 400.
+func TestResourceNames_OpenAPIDescribesTheFilters(t *testing.T) {
+	hh := &HostHandler{log: logr.Discard(), authChecker: auth.NewAuthorizationChecker(nil, logr.Discard())}
+	paths := map[string]ko.PathInfo{}
+	hh.resourceNamesHandler(http.NewServeMux(), paths)
+	op := paths[resourceNamesPath].API.Paths[resourceNamesPath].Get
+	require.NotNil(t, op)
+	for _, want := range []string{"canonical", "context-less", "short", "next"} {
+		assert.Contains(t, op.Description, want)
+	}
+	var verb string
+	for _, p := range op.Parameters {
+		if p.Value.Name == "verb" {
+			verb = p.Value.Description
+		}
+	}
+	assert.Contains(t, verb, "400")
+	assert.NotNil(t, op.Responses.Status(http.StatusBadRequest), "400 is a declared response")
 }
 
 func TestResourceNames_OwnerDenialPassesThrough(t *testing.T) {

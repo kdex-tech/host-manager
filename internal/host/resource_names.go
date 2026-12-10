@@ -68,10 +68,12 @@ type resourceNamesPage struct {
 //     forwarded.
 //
 // ?verb= narrows the answer to names the caller can grant for that verb
-// (entitlements.VerifyAttenuation against the token's entitlements, as
-// mint_token does). Two functions declaring the same resource is a
-// configuration fault: neither is chosen. A name that is not a canonical
-// resourceName, or that contains ':' or '@', is never listed.
+// (entitlements.VerifyAttenuation against the token's context-less
+// entitlements, as mint_token does); a verb that is not bare is a 400. Two
+// functions declaring the same resource is a configuration fault: neither is
+// chosen. A name that is not a canonical resourceName is never listed. Both
+// filters run on the page the owner returned, so a page may be short, or
+// empty, while next is set.
 func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths map[string]ko.PathInfo) {
 	if hh.authChecker == nil {
 		return // auth disabled: no caller to list for
@@ -96,6 +98,10 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 				return
 			}
 			limit = n
+		}
+		if verb != "" && !isBareVerb(verb) {
+			http.Error(w, "verb must be a bare verb (no ':' or '@')", http.StatusBadRequest)
+			return
 		}
 
 		var result resourceNamesPage
@@ -164,7 +170,11 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 					Get: &openapi.Operation{
 						Description: "pages and functions are answered by the host; any other resource by the function " +
 							"declaring " + kdexResourceListingExtension + " for it, called with the caller's credentials. " +
-							"?verb= keeps only names the caller can grant for that verb.",
+							"A name that is not a canonical resourceName (entitlements EncodeResourceName) is never listed. " +
+							"?verb= keeps only names the caller can grant for that verb, judged against the caller's " +
+							"context-less entitlements only (a contextual grant is offered by /-/entitlements/catalog, " +
+							"not here). Both filters apply to the page the owner returned, so a page may come back short, " +
+							"or empty, while next is set: keep following next.",
 						OperationID: "entitlement-resource-names-get",
 						Parameters: openapi.Parameters{
 							&openapi.ParameterRef{Value: &openapi.Parameter{
@@ -184,7 +194,9 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 								Schema: openapi.NewSchemaRef("", openapi.NewIntegerSchema()),
 							}},
 							&openapi.ParameterRef{Value: &openapi.Parameter{
-								Name: "verb", In: "query", Description: "Keep only names grantable for this verb.",
+								Name: "verb", In: "query",
+								Description: "Keep only names grantable for this verb, by context-less entitlements. " +
+									"Must be a bare verb: one containing ':' or '@', whitespace or a control character is a 400.",
 								Schema: openapi.NewSchemaRef("", openapi.NewStringSchema()),
 							}},
 						},
@@ -193,6 +205,7 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 								Content:     openapi.NewContentWithSchema(&openapi.Schema{Type: &openapi.Types{openapi.TypeObject}}, []string{"application/json"}),
 								Description: new("{items: [{name, label?}], next?}"),
 							}),
+							openapi.WithStatus(400, &openapi.ResponseRef{Ref: ko.RespRefBadRequest}),
 							openapi.WithStatus(401, &openapi.ResponseRef{Ref: ko.RespRefUnauthorized}),
 							openapi.WithStatus(404, &openapi.ResponseRef{Ref: ko.RespRefNotFound}),
 						),
@@ -208,13 +221,23 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 }
 
 // isListableName reports whether name can be offered as a resourceName: it is
-// canonically encoded and carries no ':' or '@'. A raw owner name such as
-// "x@secrets:prod" placed into <resource>:<name>:<verb> would otherwise parse
-// as a contextual secrets:prod:<verb>, grantable by anyone holding
-// secrets:*:<verb>. A canonical name never contains ':'; '@' is refused as
-// defense in depth, so no listed name can ever start a context. See #277.
+// canonically encoded. A raw owner name such as "x@secrets:prod" placed into
+// <resource>:<name>:<verb> would otherwise parse as a contextual
+// secrets:prod:<verb>, grantable by anyone holding secrets:*:<verb>. The
+// smuggle needs a ':', which a canonical name never contains, so the name
+// stays one segment and the string a plain 3-segment one: an '@' in a
+// canonical name (alice@example.com) is just part of the name. See #277.
 func isListableName(name string) bool {
-	return entitlements.IsCanonicalResourceName(name) && !strings.ContainsAny(name, ":@")
+	return entitlements.IsCanonicalResourceName(name)
+}
+
+// isBareVerb reports whether verb can be the verb of
+// <resource>:<name>:<verb>: no ':' or '@', so the candidate stays a plain
+// 3-segment string, and well-formed as the library validates a verb (no
+// whitespace, control characters or invalid UTF-8). An empty verb is "no
+// filter" to the handler and never reaches here.
+func isBareVerb(verb string) bool {
+	return !strings.ContainsAny(verb, ":@") && entitlements.ValidateEntitlement("r:"+verb) == nil
 }
 
 // heldForResource keeps, once per listing, only the held grants that could
