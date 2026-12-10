@@ -566,7 +566,7 @@ func (hh *HostHandler) RebuildMux() {
 	defer hh.mu.Unlock()
 	hh.Translations = *snap.translations
 	hh.refreshRenderDigestsLocked()
-	hh.registeredPaths = snap.registeredPaths
+	hh.publishRegisteredPathsLocked(snap.registeredPaths)
 	hh.Mux = snap.mux
 	hh.routeCollisions = snap.routeCollisions
 	hh.pageSetDigest = snap.pageSetDigest
@@ -574,6 +574,14 @@ func (hh *HostHandler) RebuildMux() {
 	if snap.hasFunctionHandlers {
 		hh.functionHandlers = snap.functionHandlers
 	}
+}
+
+// publishRegisteredPathsLocked publishes a rebuild's registered paths. It is
+// the one place hh.registeredPaths is replaced in production, so it is where
+// anything derived from them is invalidated. Caller holds hh.mu.Lock.
+func (hh *HostHandler) publishRegisteredPathsLocked(paths map[string]ko.PathInfo) {
+	hh.registeredPaths = paths
+	hh.registeredPathsGen++
 }
 
 // routeOwner identifies the page that claimed a route pattern: name is the

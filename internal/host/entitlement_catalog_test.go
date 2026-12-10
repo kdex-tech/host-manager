@@ -94,6 +94,9 @@ func catalogFixture(t *testing.T) *http.ServeMux {
 	return mux
 }
 
+// catalogVerb and catalogContext re-declare the production wire types on
+// purpose: decoding into independent structs pins the JSON shape, so do not
+// replace them with catalogVerbChoice / catalogContextChoice.
 type catalogVerb struct {
 	Verb     string           `json:"verb"`
 	All      *bool            `json:"all,omitempty"`

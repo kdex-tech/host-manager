@@ -223,8 +223,9 @@ func TestHeldForResource_SameAnswersAsTheWholeList(t *testing.T) {
 			}
 		}
 	}
-	assert.Equal(t, []string{"roles:read", "roles:x@roles:*:read"},
-		heldForResource([]string{"secrets:*:read", "roles:read", "roles", "rolesx:read", "roles:x@roles:*:read"}, "roles"))
+	assert.Equal(t, []string{"roles:read"},
+		heldForResource([]string{"secrets:*:read", "roles:read", "roles", "rolesx:read", "roles:x@roles:*:read", "roles:a:b:c"}, "roles"),
+		"other resources, opaque scopes and contextual grants are dropped (#277 quad, perf P6)")
 }
 
 // A raw name from an owner such as "x@secrets:prod", placed into

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -141,11 +142,18 @@ type HostHandler struct {
 	legacyRoleGrantLogged     map[string]struct{}
 	legacyRoleGrantSuppressed bool
 	registeredPaths           map[string]ko.PathInfo
-	registerLimiter           *registerLimiter
-	registerLimiterOnce       sync.Once
-	scheme                    string
-	scripts                   []kdexv1alpha1.ScriptDef
-	sniffer                   interface {
+	// registeredPathsGen counts publishRegisteredPathsLocked calls, and
+	// declared caches declaredEntitlements for one generation, so the
+	// catalog walks the spec once per rebuild rather than per request.
+	// registeredPathsGen is guarded by hh.mu; declared is atomic because
+	// readers holding only hh.mu.RLock fill it.
+	registeredPathsGen  uint64
+	declared            atomic.Pointer[declaredSet]
+	registerLimiter     *registerLimiter
+	registerLimiterOnce sync.Once
+	scheme              string
+	scripts             []kdexv1alpha1.ScriptDef
+	sniffer             interface {
 		Analyze(*http.Request) (*sniffer.AnalysisResult, error)
 		DocsHandler(http.ResponseWriter, *http.Request)
 	}

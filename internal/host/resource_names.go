@@ -218,17 +218,17 @@ func isListableName(name string) bool {
 }
 
 // heldForResource keeps, once per listing, only the held grants that could
-// dominate a context-less <resource>:<name>:<verb>: those starting with
-// resource+":". Any other grant names another resource, is opaque, or is
-// contextual with a chain that does not start at resource; and a contextual
-// grant never covers a context-less requirement (SPEC, Contexts), so the
-// ones kept here only cost a Dominates call. Dropping the rest keeps the
-// per-name check off the caller's whole entitlement list. See #277.
+// dominate a context-less <resource>:<name>:<verb>: the 2- and 3-segment
+// grants on resource. Any other grant names another resource or is opaque,
+// and a contextual grant never covers a context-less requirement (SPEC,
+// Contexts), so each would only cost a Dominates call that is always false.
+// Dropping them keeps the per-name check off the caller's whole entitlement
+// list. See #277.
 func heldForResource(held []string, resource string) []string {
 	prefix := resource + ":"
 	var out []string
 	for _, h := range held {
-		if strings.HasPrefix(h, prefix) {
+		if strings.HasPrefix(h, prefix) && strings.Count(h, ":") <= 2 {
 			out = append(out, h)
 		}
 	}
