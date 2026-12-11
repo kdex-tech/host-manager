@@ -149,8 +149,8 @@ func main() {
 
 	flag.DurationVar(&readinessTimeout, "readiness-timeout", 2*time.Minute,
 		"How long a starting pod reports not-ready while its host loads. It turns ready as soon as "+
-			"the host has loaded, or once this has passed regardless, so a host that cannot load "+
-			"never holds a rollout. 0 reports ready at once.")
+			"the host has loaded and its routes have settled (no rebuild pending), or once this has "+
+			"passed regardless, so a host that cannot load never holds a rollout. 0 reports ready at once.")
 
 	flag.DurationVar(&shutdownDrain, "shutdown-drain", 5*time.Second,
 		"On SIGTERM, keep serving this long before closing the web listener, so the load balancer "+
@@ -663,8 +663,9 @@ const managerStopTimeout = 10 * time.Second
 // addProbes registers the liveness and readiness checks.
 //
 // Liveness is a ping. Readiness is the host's bounded load gate
-// (HostHandler.ReadinessCheck): not ready until the host has loaded, or until
-// --readiness-timeout has passed regardless. An ungated probe moved traffic to
+// (HostHandler.ReadinessCheck): not ready until the host has loaded and no mux
+// rebuild is pending (#325), or until --readiness-timeout has passed
+// regardless. An ungated probe moved traffic to
 // a pod that 404ed every route until its first reconcile; an unbounded gate
 // on a host that cannot load (one broken page, a reference the new
 // referenceNamespaces refuses) would leave the old and new pods reconciling

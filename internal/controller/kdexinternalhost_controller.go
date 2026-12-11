@@ -99,6 +99,13 @@ type KDexInternalHostReconciler struct {
 	// See internalHostWakePredicate and updateStatus (#323).
 	ownStatusWrites ownStatusWrites
 
+	// warmup tracks this process's wait for the host handler to warm up
+	// before the host first loads; see warmupRequeue (#325).
+	warmup struct {
+		mu    sync.Mutex
+		since time.Time
+	}
+
 	// now is the reconciler's clock; nil means time.Now. Tests inject one.
 	now func() time.Time
 }
@@ -130,9 +137,17 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// conditional on an actual change.
 	observedStatus := internalHost.Status.DeepCopy()
 
+	// hostSet: this reconcile reached SetHost. SetHost takes a copy of the
+	// status as it was then (Progressing), so the deferred publish below
+	// hands the handler the status this reconcile settled on (#325).
+	hostSet := false
+
 	// Defer status update
 	defer func() {
 		internalHost.Status.ObservedGeneration = internalHost.Generation
+		if hostSet {
+			r.HostHandler.SetStatus(&internalHost.Status)
+		}
 		logDegradedTransition(log, observedStatus.Conditions, internalHost.Status.Conditions)
 		// Only write status when it actually changed. An unconditional
 		// Status().Update() bumps resourceVersion on every reconcile, and
@@ -291,7 +306,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 				continue
 			}
 			log.V(2).Info("waiting for host handler to warm up (utility page missing)", "type", utilityPageType)
-			return ctrl.Result{RequeueAfter: r.RequeueDelay}, nil
+			return ctrl.Result{RequeueAfter: r.warmupRequeue()}, nil
 		}
 
 		packageRefs = append(packageRefs, pageHandler.PackageReferences...)
@@ -323,7 +338,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	pageHandlers := r.HostHandler.Pages.List()
 	if len(bindings.Items) != len(pageHandlers) {
 		log.V(2).Info("waiting for host handler to warm up (page count mismatch)", "clusterCount", len(bindings.Items), "handlerCount", len(pageHandlers))
-		return ctrl.Result{RequeueAfter: r.RequeueDelay}, nil
+		return ctrl.Result{RequeueAfter: r.warmupRequeue()}, nil
 	}
 
 	for _, pageHandler := range pageHandlers {
@@ -744,6 +759,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		snif,
 		reconcileTime,
 	)
+	hostSet = true
 	r.adoptStrandedRevocationsInBackground(ctx, authConfig.TokenManager) // LEGACY(#259)
 
 	log.V(3).Info("host has been set")
@@ -2287,6 +2303,47 @@ type resolvedBackend struct {
 	Kind      string
 	Name      string
 	Namespace string
+}
+
+// warmupRequeueDelay is how soon a host reconcile that found the host
+// handler still warming up (a listed utility page or page not registered
+// yet) tries again, before the host has first loaded. warmupWindow bounds
+// that fast retry.
+//
+// On a cold start the host reconcile usually runs before the utility page
+// reconciles register their handlers, and it used to wait out the full
+// RequeueDelay (15 s): most of the 15-20 s before a restarted pod went
+// ready (#325). A shorter requeue is the smaller of the two fixes: the
+// other, enqueueing the host when a handler registers, needs a channel
+// source from the host handler into this controller. The fast retry only
+// applies until the host first loads (a later missing page is a change to
+// wait out, as before), and only for warmupWindow, so a utility page that
+// never registers (a broken reference) does not keep the host reconciling
+// every second for good. Each retry reads only the informer cache, and an
+// unchanged status is not written.
+const (
+	warmupRequeueDelay = time.Second
+	warmupWindow       = 2 * time.Minute
+)
+
+// warmupRequeue returns the requeue for a reconcile that found the host
+// handler warming up: warmupRequeueDelay while the host has not loaded and
+// this process has been waiting for less than warmupWindow, RequeueDelay
+// otherwise.
+func (r *KDexInternalHostReconciler) warmupRequeue() time.Duration {
+	if r.HostHandler.HasHost() {
+		return r.RequeueDelay
+	}
+	now := r.clock()
+	r.warmup.mu.Lock()
+	defer r.warmup.mu.Unlock()
+	if r.warmup.since.IsZero() {
+		r.warmup.since = now
+	}
+	if now.Sub(r.warmup.since) >= warmupWindow {
+		return r.RequeueDelay
+	}
+	return min(warmupRequeueDelay, r.RequeueDelay)
 }
 
 // listedUtilityPage returns the listed internal utility page of the given

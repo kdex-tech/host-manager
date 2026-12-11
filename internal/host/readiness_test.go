@@ -78,3 +78,94 @@ func TestReadinessCheck_ZeroTimeoutDisablesTheGate(t *testing.T) {
 	hh := newTestHostHandler(t, "en", []string{"en"})
 	assert.NoError(t, hh.ReadinessCheck(time.Now(), 0, nil)(nil))
 }
+
+// A host that has loaded is not ready while a mux rebuild is still pending:
+// the status write that marks it Ready fans out into every page, utility
+// page and translation reconcile, and a pod that took traffic then served
+// from a CPU-starved, half-built mux (#325). Once the rebuild has run it is.
+func TestReadinessCheck_WaitsForThePendingRebuild(t *testing.T) {
+	hh := renderHost(t, nil)
+	hh.useRebuildClock(newFakeRebuildClock())
+	setHostCondition(hh, kdexv1alpha1.ConditionTypeReady)
+	hh.Pages.Set(newPage("late", "Late", "/late"))
+	check := hh.ReadinessCheck(time.Now(), 2*time.Minute, nil)
+
+	require.ErrorIs(t, check(nil), errHostSettling, "loaded, but a rebuild is pending: not ready")
+
+	hh.FlushRebuild()
+	assert.NoError(t, check(nil), "the rebuild has run: ready")
+}
+
+// The --readiness-timeout bound (#290) holds while a rebuild stays pending.
+func TestReadinessCheck_TimeoutBoundsAPendingRebuild(t *testing.T) {
+	start := time.Unix(1_000, 0)
+	clock := start
+	hh := renderHost(t, nil)
+	hh.useRebuildClock(newFakeRebuildClock()) // the pending rebuild never fires
+	setHostCondition(hh, kdexv1alpha1.ConditionTypeReady)
+	hh.Pages.Set(newPage("late", "Late", "/late"))
+	check := hh.ReadinessCheck(start, 2*time.Minute, func() time.Time { return clock })
+
+	clock = start.Add(119 * time.Second)
+	require.Error(t, check(nil))
+	clock = start.Add(2 * time.Minute)
+	assert.NoError(t, check(nil))
+}
+
+// SetHost keeps its own copy of the host status. It used to keep the
+// reconciler's &internalHost.Status, which the reconcile goes on to set
+// Ready outside hh.mu: a data race, and the reason the pod was "loaded"
+// the moment the first SetHost returned (#325). The reconcile publishes its
+// final status with SetStatus, which copies too.
+func TestSetHost_CopiesTheStatus(t *testing.T) {
+	hh := newTestHostHandler(t, "en", []string{"en"})
+	status := &kdexv1alpha1.KDexObjectStatus{}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: string(kdexv1alpha1.ConditionTypeProgressing), Status: metav1.ConditionTrue, Reason: "Reconciling",
+	})
+	hh.SetHost(t.Context(), &kdexv1alpha1.KDexHostSpec{DefaultLang: "en"}, status,
+		nil, nil, nil, "", nil, nil, nil, nil, "http", nil, time.Now())
+
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: string(kdexv1alpha1.ConditionTypeProgressing), Status: metav1.ConditionFalse, Reason: "Done",
+	})
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: string(kdexv1alpha1.ConditionTypeReady), Status: metav1.ConditionTrue, Reason: "Done",
+	})
+	assert.Equal(t, HostStatusProgressing, hh.GetStatus(), "the caller's later edit must not reach the handler")
+
+	hh.SetStatus(status)
+	assert.Equal(t, HostStatusReady, hh.GetStatus())
+	status.Conditions = nil
+	assert.Equal(t, HostStatusReady, hh.GetStatus(), "SetStatus keeps a copy too")
+}
+
+// The reconcile edits its status while the readiness probe reads the
+// handler's. Run with -race: the handler must never read the caller's
+// status (#325).
+func TestSetHost_StatusIsNotSharedWithTheCaller(t *testing.T) {
+	hh := newTestHostHandler(t, "en", []string{"en"})
+	status := &kdexv1alpha1.KDexObjectStatus{}
+	hh.SetHost(t.Context(), &kdexv1alpha1.KDexHostSpec{DefaultLang: "en"}, status,
+		nil, nil, nil, "", nil, nil, nil, nil, "http", nil, time.Now())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 500 {
+			_ = hh.GetStatus()
+			_ = hh.Loaded()
+		}
+	}()
+	for i := range 500 {
+		s := metav1.ConditionFalse
+		if i%2 == 0 {
+			s = metav1.ConditionTrue
+		}
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type: string(kdexv1alpha1.ConditionTypeReady), Status: s, Reason: "Flip",
+		})
+		status.Attributes = map[string]string{"n": "x"}
+	}
+	<-done
+}

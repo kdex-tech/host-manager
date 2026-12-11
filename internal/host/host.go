@@ -1306,7 +1306,10 @@ func (hh *HostHandler) SetHost(
 	hh.scheme = scheme
 	hh.hstsValue = hstsHeaderValue(scheme, host.Routing.HSTS)
 	hh.scripts = scripts
-	hh.status = status
+	// A copy, never the caller's pointer: the reconcile goes on editing its
+	// internalHost.Status outside hh.mu, and publishes the status it settles
+	// on with SetStatus (#325).
+	hh.status = status.DeepCopy()
 	hh.themeAssets = themeAssets
 	hh.refreshRenderDigestsLocked()
 	// Parse the functions' OpenAPI here, once, now that hh.functions,
