@@ -84,8 +84,8 @@ func newNamesFixture(t testing.TB) *namesFixture {
 	hh.Pages.Set(gated("public", "Welcome", "/public"))
 	hh.Pages.Set(gated("gated", "Members Area", "/gated"))
 	hh.Pages.Set(gated("hidden", "Back Office", "/hidden"))
-	// Pages.Set rebuilds the mux, which replaces registeredPaths: set them
-	// afterwards.
+	// The rebuild replaces registeredPaths: flush it, then set them.
+	hh.FlushRebuild()
 	publishPaths(hh, map[string]ko.PathInfo{"/api/v1/roles": listingPath("roles")})
 
 	f := &namesFixture{hh: hh, owner: &ownerCall{}, ownerStatus: http.StatusOK,

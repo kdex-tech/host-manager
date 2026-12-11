@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -40,12 +41,15 @@ func (hh *HostHandler) AddOrUpdateTranslation(name string, translation *kdexv1al
 	hh.log.V(3).Info("add or update translation", "translation", name)
 
 	hh.mu.Lock()
-	defer func() {
+	// A reconcile woken by a KDexInternalHost status write hands back the
+	// spec already stored: nothing to rebuild (#325).
+	if old, ok := hh.translationResources[name]; ok && reflect.DeepEqual(old, *translation) {
 		hh.mu.Unlock()
-		hh.RebuildMux()
-	}()
-
+		return
+	}
 	hh.translationResources[name] = *translation
+	hh.mu.Unlock()
+	hh.requestRebuild()
 }
 
 // SetTranslationOrder records the catalog write order nexus publishes in
@@ -63,12 +67,15 @@ func (hh *HostHandler) AddOrUpdateUtilityPage(ph page.PageHandler) {
 	}
 	hh.log.V(3).Info("add or update utility page", "name", ph.Name, "type", ph.UtilityPage.Type)
 	hh.mu.Lock()
-	defer func() {
+	// Unchanged (see PageHandler.SameInput): keep the stored handler and
+	// skip the rebuild (#325).
+	if old, ok := hh.utilityPages[ph.UtilityPage.Type]; ok && old.SameInput(ph) {
 		hh.mu.Unlock()
-		hh.RebuildMux()
-	}()
-
+		return
+	}
 	hh.utilityPages[ph.UtilityPage.Type] = ph
+	hh.mu.Unlock()
+	hh.requestRebuild()
 }
 
 func (hh *HostHandler) FootScriptToHTML(handler page.PageHandler) string {
@@ -554,7 +561,56 @@ func newPageIndex(pages []page.PageHandler) pageIndex {
 	return idx
 }
 
+// requestRebuild asks for a debounced mux rebuild (rebuildScheduler, #325).
+// It is what every store setter calls: a page, utility page or translation
+// change reaches the mux within rebuildQuiet of the last change, at most
+// rebuildMaxWait after the first, instead of each change running its own
+// full rebuild. A HostHandler not built by NewHostHandler (a test fixture
+// literal) has no scheduler and rebuilds synchronously.
+func (hh *HostHandler) requestRebuild() {
+	if hh.rebuilds == nil {
+		hh.rebuildMuxNow()
+		return
+	}
+	hh.rebuilds.Request()
+}
+
+// FlushRebuild runs a pending debounced rebuild now, so the mux reflects
+// every store change made so far. Tests use it where they used to rely on
+// a store setter rebuilding synchronously.
+func (hh *HostHandler) FlushRebuild() {
+	if hh.rebuilds != nil {
+		hh.rebuilds.Flush()
+	}
+}
+
+// rebuildSettled reports that no mux rebuild is pending or running.
+func (hh *HostHandler) rebuildSettled() bool {
+	return hh.rebuilds == nil || hh.rebuilds.Settled()
+}
+
+// useRebuildClock replaces the rebuild scheduler with one on clock. Tests
+// only, before the handler is shared.
+func (hh *HostHandler) useRebuildClock(clock rebuildClock) {
+	hh.rebuilds = newRebuildScheduler(clock, hh.rebuildMuxNow)
+}
+
+// RebuildMux rebuilds the mux now, synchronously, covering any pending
+// debounced request and waiting for a rebuild already running. SetHost
+// calls it: the host-level publish must be on the mux when SetHost returns,
+// because the reconcile reads RouteCollisions right after and readiness
+// (#290, #325) and #323 depend on it.
 func (hh *HostHandler) RebuildMux() {
+	if hh.rebuilds == nil {
+		hh.rebuildMuxNow()
+		return
+	}
+	hh.rebuilds.RunNow()
+}
+
+// rebuildMuxNow is the rebuild itself. Only the scheduler, and RebuildMux /
+// requestRebuild on a handler without one, call it.
+func (hh *HostHandler) rebuildMuxNow() {
 	hh.log.V(3).Info("rebuilding mux")
 
 	snap, ok := hh.rebuildMuxSnapshot()
@@ -1021,41 +1077,39 @@ func (hh *HostHandler) computePageSetDigest(tree pageIndex) string {
 	return hex.EncodeToString(h[:8])
 }
 
+// RemovePage drops a page. PageStore.Delete asks for the rebuild, and only
+// when the page was there. It must not run under hh.mu: the store's
+// rebuild request may run a rebuild, which takes hh.mu.RLock.
 func (hh *HostHandler) RemovePage(name string) {
-	hh.mu.Lock()
-	defer func() {
-		hh.mu.Unlock()
-		hh.RebuildMux()
-	}()
-
 	hh.log.V(1).Info("delete page", "name", name)
 	hh.Pages.Delete(name)
 }
 
 func (hh *HostHandler) RemoveTranslation(name string) {
-	hh.mu.Lock()
-	defer func() {
-		hh.mu.Unlock()
-		hh.RebuildMux()
-	}()
-
 	hh.log.V(1).Info("delete translation", "translation", name)
+	hh.mu.Lock()
+	_, ok := hh.translationResources[name]
 	delete(hh.translationResources, name)
+	hh.mu.Unlock()
+	if ok {
+		hh.requestRebuild()
+	}
 }
 
 func (hh *HostHandler) RemoveUtilityPage(name string) {
-	hh.mu.Lock()
-	defer func() {
-		hh.mu.Unlock()
-		hh.RebuildMux()
-	}()
-
 	hh.log.V(1).Info("delete utility page", "name", name)
+	hh.mu.Lock()
+	removed := false
 	for t, ph := range hh.utilityPages {
 		if ph.Name == name {
 			delete(hh.utilityPages, t)
+			removed = true
 			break
 		}
+	}
+	hh.mu.Unlock()
+	if removed {
+		hh.requestRebuild()
 	}
 }
 

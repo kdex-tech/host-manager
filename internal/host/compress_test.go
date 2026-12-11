@@ -150,6 +150,7 @@ func TestCompress_TranslationAndNavigation(t *testing.T) {
 	hh.AddOrUpdateTranslation("tr-en", &kdexv1alpha1.KDexTranslationSpec{
 		Translations: []kdexv1alpha1.Translation{{Lang: "en", KeysAndValues: kv}},
 	})
+	hh.FlushRebuild()
 
 	for _, path := range []string{"/-/translation/en", "/-/navigation/main/en/doc"} {
 		plain := compressGet(t, hh, path, nil)

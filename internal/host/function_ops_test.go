@@ -172,6 +172,7 @@ func TestFunctionOps_SetHostRefreshesOnlyWhatChanged(t *testing.T) {
 	hh.mu.RUnlock()
 	hh.RebuildMux()
 	hh.AddOrUpdateTranslation("tr", &kdexv1alpha1.KDexTranslationSpec{})
+	hh.FlushRebuild()
 	hh.mu.RLock()
 	after := hh.fnCache
 	hh.mu.RUnlock()

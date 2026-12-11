@@ -22,6 +22,7 @@ func TestTranslation_RevalidatesAndSeesAppliedChange(t *testing.T) {
 		hh.AddOrUpdateTranslation("tr-en", &kdexv1alpha1.KDexTranslationSpec{
 			Translations: []kdexv1alpha1.Translation{{Lang: "en", KeysAndValues: map[string]string{"greeting": v}}},
 		})
+		hh.FlushRebuild()
 	}
 	apply("hello")
 

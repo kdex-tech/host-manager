@@ -196,6 +196,7 @@ func TestHostHandler_BuildMenuEntries(t *testing.T) {
 			for _, it := range *tt.items {
 				hh.Pages.Set(it)
 			}
+			hh.FlushRebuild()
 			tag := language.English
 			catalogBuilder := catalog.NewBuilder()
 			catalogBuilder.SetString(language.English, "Foo", "Foo Translated")
@@ -228,6 +229,7 @@ func TestFirstAuthorizedPage_IsDeterministicWhenWeightsTie(t *testing.T) {
 			},
 		})
 	}
+	hh.FlushRebuild()
 
 	first := hh.firstAuthorizedPage(nil)
 
@@ -257,6 +259,7 @@ func (hh *HostHandler) registerNavigationForTest(t *testing.T, basePath string) 
 		},
 		Navigations: map[string]string{"main": "<ul></ul>"},
 	})
+	hh.FlushRebuild()
 
 	mux := http.NewServeMux()
 	hh.navigationHandler(mux, map[string]ko.PathInfo{})

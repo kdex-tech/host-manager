@@ -75,6 +75,7 @@ func gatedHostFixture(pages ...page.PageHandler) *HostHandler {
 	for _, p := range pages {
 		hh.Pages.Set(p)
 	}
+	hh.FlushRebuild()
 	hh.utilityPages[kdexv1alpha1.LoginUtilityPageType] = page.PageHandler{Name: "login"}
 	return hh
 }
@@ -167,6 +168,7 @@ func TestPageHandlerFunc_Redirection(t *testing.T) {
 	}
 	hh.Pages.Set(page1)
 	hh.Pages.Set(page2)
+	hh.FlushRebuild()
 
 	// Mock AuthChecker
 	mock := &pageMockAuthChecker{

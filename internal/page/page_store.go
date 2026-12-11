@@ -65,6 +65,14 @@ func (s *PageStore) List() []PageHandler {
 func (s *PageStore) Set(handler PageHandler) {
 	s.log.V(3).Info("set", "name", handler.Name)
 	s.mu.Lock()
+	// A reconcile woken by a KDexInternalHost status write hands back the
+	// handler already stored. Keep the stored one (it carries the
+	// ParsedRequirements the last rebuild set) and do not ask for a rebuild
+	// (kdex-tech/host-manager#325).
+	if old, ok := s.handlers[handler.Name]; ok && old.SameInput(handler) {
+		s.mu.Unlock()
+		return
+	}
 	s.handlers[handler.Name] = handler
 	s.mu.Unlock()
 	if s.onUpdate != nil {

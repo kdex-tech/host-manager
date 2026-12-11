@@ -113,6 +113,7 @@ func newConsentPageHost(t *testing.T, mainTemplate, content string) (*HostHandle
 			{Lang: "fr", KeysAndValues: map[string]string{"consent.title": "Autoriser l'accès à votre compte ?"}},
 		},
 	})
+	hh.FlushRebuild()
 	if mainTemplate == "" {
 		return hh, logs
 	}
@@ -133,6 +134,7 @@ func newConsentPageHost(t *testing.T, mainTemplate, content string) (*HostHandle
 		},
 		UtilityPage: &kdexv1alpha1.KDexUtilityPageSpec{Type: kdexv1alpha1.ConsentUtilityPageType},
 	})
+	hh.FlushRebuild()
 	return hh, logs
 }
 

@@ -121,9 +121,11 @@ func TestKDexInternalTranslation_DeletionDoesNotReAddTranslation(t *testing.T) {
 }
 
 // hasLanguage returns true if the HostHandler's compiled Translations
-// catalog includes the given BCP-47 tag. After AddOrUpdateTranslation
-// fires RebuildMux, the catalog is the publicly observable side effect.
+// catalog includes the given BCP-47 tag. The catalog is the publicly
+// observable side effect of a translation change, once the debounced mux
+// rebuild it asks for has run: flush it first (#325).
 func hasLanguage(hh *host.HostHandler, tag string) bool {
+	hh.FlushRebuild()
 	for _, l := range hh.Translations.Languages() {
 		if l.String() == tag {
 			return true

@@ -131,7 +131,10 @@ type HostHandler struct {
 	pageDenialMode             PageDenialMode
 	pathsCollectedInReconcile  map[string]ko.PathInfo
 	proxyTimeouts              ProxyTimeouts
-	reconcileTime              time.Time
+	// rebuilds debounces the store setters' mux rebuilds (#325). nil on a
+	// HostHandler not built by NewHostHandler, which rebuilds synchronously.
+	rebuilds      *rebuildScheduler
+	reconcileTime time.Time
 	// roleBindingsMu guards roleBindingsDigest and roleBindingsSince: the
 	// binding table digest /-/rolebindings last served and when it first did
 	// (roleBindingsLastModified).
@@ -286,9 +289,10 @@ func NewHostHandler(c client.Client, name string, namespace string, log logr.Log
 	}
 
 	hh.Translations = *translations
+	hh.rebuilds = newRebuildScheduler(realRebuildClock{}, hh.rebuildMuxNow)
 	hh.Pages = page.NewPageStore(
 		name,
-		hh.RebuildMux,
+		hh.requestRebuild,
 		hh.log.WithName("pages"),
 	)
 	hh.RebuildMux()

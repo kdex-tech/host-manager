@@ -3,6 +3,7 @@ package page
 import (
 	"crypto/sha256"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,27 @@ fetch('/-/navigation/%s/[[ .Language ]]%s')
 
 func (p *PageHandler) CacheKey(l language.Tag) string {
 	return fmt.Sprintf("%s:%s:%s", p.Name, p.Checksum(), l.String())
+}
+
+// SameInput reports whether o would build the same routes and render the
+// same pages as p, so a store holding p need not take o, nor rebuild the
+// host's mux for it (kdex-tech/host-manager#325).
+//
+// Every field is compared except:
+//   - ParsedRequirements, which the mux rebuild derives and writes back
+//     (PageStore.UpdateParsedRequirements);
+//   - Status, of which only what Checksum reads (observedGeneration and the
+//     reference generations in attributes) is compared. Its conditions and
+//     their timestamps change on every reconcile and feed no route or
+//     render.
+func (p PageHandler) SameInput(o PageHandler) bool {
+	if (p.Status == nil) != (o.Status == nil) || p.Checksum() != o.Checksum() {
+		return false
+	}
+	p.ParsedRequirements, o.ParsedRequirements = nil, nil
+	p.Status, o.Status = nil, nil
+	p.checksum, o.checksum = "", ""
+	return reflect.DeepEqual(p, o)
 }
 
 func (p *PageHandler) Checksum() string {

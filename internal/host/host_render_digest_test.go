@@ -183,6 +183,7 @@ func TestHostWideRenderInputsInvalidatePages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hh := newDigestHost(t)
 			hh.AddOrUpdateTranslation("french", digestTranslation("fr", "Bonjour"))
+			hh.FlushRebuild()
 			// One reconcile time for every apply: the second-granular
 			// Last-Modified must not be what tells the renders apart.
 			reconcileTime := time.Now()
@@ -195,6 +196,7 @@ func TestHostWideRenderInputsInvalidatePages(t *testing.T) {
 			require.NotEmpty(t, etagBefore)
 
 			tc.change(hh, reconcileTime)
+			hh.FlushRebuild()
 
 			fresh := getPage(hh, tc.after, "")
 			require.Equal(t, http.StatusOK, fresh.Code)

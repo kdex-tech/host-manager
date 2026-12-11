@@ -297,6 +297,7 @@ func TestHostHandler_L10nRender(t *testing.T) {
 			th := NewHostHandler(nil, tt.host.name, "default", logr.Discard(), cacheManager)
 			th.SetHost(context.Background(), &tt.host.host, nil, nil, nil, nil, "", map[string]ko.PathInfo{}, nil, nil, nil, "http", nil, time.Now())
 			th.AddOrUpdateTranslation(tt.translationName, tt.translation)
+			th.FlushRebuild()
 
 			got, gotErr := th.L10nRender(tt.pageHandler, map[string]any{}, language.Make(tt.lang), tt.extraTemplateData, &th.Translations)
 
@@ -393,6 +394,7 @@ func TestHostHandler_L10nRenderPerLanguage(t *testing.T) {
 			th := NewHostHandler(nil, tt.host.name, "default", logr.Discard(), cacheManager)
 			th.SetHost(context.Background(), &tt.host.host, nil, nil, nil, nil, "", map[string]ko.PathInfo{}, nil, nil, nil, "http", nil, time.Now())
 			th.AddOrUpdateTranslation(tt.translationName, tt.translation)
+			th.FlushRebuild()
 
 			for key, values := range tt.want {
 				l10nRender, err := th.L10nRender(tt.pageHandler, nil, language.Make(key), map[string]any{}, &th.Translations)
@@ -478,6 +480,7 @@ func TestHostHandler_AddOrUpdateTranslation(t *testing.T) {
 			th := NewHostHandler(nil, tt.host.name, "default", logr.Discard(), cacheManager)
 			th.SetHost(context.Background(), &tt.host.host, nil, nil, nil, nil, "", map[string]ko.PathInfo{}, nil, nil, nil, "http", nil, time.Now())
 			th.AddOrUpdateTranslation(tt.translationName, tt.translation)
+			th.FlushRebuild()
 
 			for lang, expected := range tt.langTests {
 				messagePrinter := message.NewPrinter(

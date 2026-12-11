@@ -72,6 +72,7 @@ func TestHostHandler_BadTranslationValueDoesNotFreezeRebuild(t *testing.T) {
 		{Lang: "en", KeysAndValues: map[string]string{"price": "Price: ${", "cart": "Cart"}},
 	}})
 	hh.AddOrUpdateTranslation("web-later", new(brand("later")))
+	hh.FlushRebuild()
 
 	g.Expect(liveRender(hh, "brand")).To(Equal("later"), "a later change must reach the live catalog")
 	g.Expect(liveRender(hh, "cart")).To(Equal("Cart"))

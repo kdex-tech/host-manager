@@ -268,12 +268,14 @@ func TestTextPage_PageMapCacheFollowsOtherPages(t *testing.T) {
 	require.NotContains(t, serveSitemap(t, hh, anon(), "en"), "/pricing")
 
 	hh.Pages.Set(newPage("pricing", "Pricing", "/pricing"))
+	hh.FlushRebuild()
 	require.Contains(t, serveSitemap(t, hh, anon(), "en"), "<loc>https://example.com/pricing</loc>",
 		"a page added after the first render must appear")
 
 	gated := newPage("pricing", "Pricing", "/pricing")
 	gated.Page.Security = &[]kdexv1alpha1.SecurityRequirement{{"bearer": {"admin"}}}
 	hh.Pages.Set(gated)
+	hh.FlushRebuild()
 	require.NotContains(t, serveSitemap(t, hh, anon(), "en"), "/pricing",
 		"a page gated after the first render must drop out")
 }
