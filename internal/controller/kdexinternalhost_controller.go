@@ -93,6 +93,11 @@ type KDexInternalHostReconciler struct {
 		// adopted is the legacy class generation last swept successfully.
 		adopted string
 	}
+
+	// ownStatusWrites lets the For(KIH) predicate ignore this process's own
+	// status writes but wake on anyone else's. See
+	// internalHostWakePredicate (#323).
+	ownStatusWrites ownStatusWrites
 }
 
 // nolint:gocyclo
@@ -135,7 +140,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			log.V(3).Info("status unchanged, skipping update", "res", res)
 			return
 		}
-		updateErr := r.Status().Update(ctx, &internalHost)
+		updateErr := r.updateStatus(ctx, &internalHost)
 		if updateErr != nil {
 			if kerrors.IsConflict(updateErr) {
 				err = nil
@@ -874,12 +879,13 @@ func (r *KDexInternalHostReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	b := ctrl.NewControllerManagedBy(mgr).
-		// Filter status-only updates on the KIH itself so the reconciler's
-		// own Status().Update doesn't requeue itself. Generation changes on
-		// real user edits; status bumps don't. See kdex-tech/host-manager#34.
+		// The reconciler's own Status().Update must not requeue it (#34),
+		// but a status write by anyone else must: with LeaderElection off
+		// (#290), the outgoing replica of a roll can write a stale status
+		// that otherwise sticks. See internalHostWakePredicate (#323).
 		For(
 			&kdexv1alpha1.KDexInternalHost{},
-			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+			builder.WithPredicates(r.internalHostWakePredicate()),
 		).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
