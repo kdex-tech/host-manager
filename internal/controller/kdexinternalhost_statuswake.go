@@ -19,8 +19,11 @@ package controller
 import (
 	"context"
 	"sync"
+	"time"
 
+	"k8s.io/apimachinery/pkg/types"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
@@ -29,9 +32,14 @@ import (
 // KDexInternalHost reconciler remembers. See ownStatusWrites.
 const ownStatusWritesKept = 16
 
+// ownStatusWriteInterval is the least time between two status writes this
+// process makes to one host. See updateStatus.
+const ownStatusWriteInterval = time.Second
+
 // ownStatusWrites remembers the resourceVersions that this process's
 // KDexInternalHost status writes returned, so the For(KIH) predicate can tell
-// them from a status write by anyone else. See internalHostWakePredicate.
+// them from a status write by anyone else, and when it last wrote each host,
+// so updateStatus can space its writes out. See internalHostWakePredicate.
 //
 // It keeps the last few, not only the last one: the informer delivers each
 // write as its own update event, but the reconciler can write again (woken by
@@ -47,6 +55,9 @@ type ownStatusWrites struct {
 	mu   sync.Mutex
 	rvs  [ownStatusWritesKept]string
 	next int
+	// last is when this process last wrote each host's status. A process
+	// serves one focal host, so it stays tiny.
+	last map[types.NamespacedName]time.Time
 }
 
 func (w *ownStatusWrites) record(rv string) {
@@ -73,15 +84,59 @@ func (w *ownStatusWrites) contains(rv string) bool {
 	return false
 }
 
+// wrote records that this process wrote host's status at t.
+func (w *ownStatusWrites) wrote(host types.NamespacedName, t time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.last == nil {
+		w.last = make(map[types.NamespacedName]time.Time)
+	}
+	w.last[host] = t
+}
+
+// wait reports how long until this process may write host's status again: 0
+// once ownStatusWriteInterval has passed since its last write there.
+func (w *ownStatusWrites) wait(host types.NamespacedName, now time.Time) time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	last, ok := w.last[host]
+	if !ok {
+		return 0
+	}
+	return max(ownStatusWriteInterval-now.Sub(last), 0)
+}
+
 // updateStatus writes the host's status and records the resourceVersion the
 // write returned as this process's own, so its watch event does not wake the
 // reconcile (#34). See internalHostWakePredicate.
-func (r *KDexInternalHostReconciler) updateStatus(ctx context.Context, internalHost *kdexv1alpha1.KDexInternalHost) error {
+//
+// It writes a host at most once per ownStatusWriteInterval. A foreign status
+// write wakes the reconcile (#323), so two replicas that compute different
+// statuses wake each other on every write; the workqueue rate-limits only
+// failures, so nothing else bounds that loop, and it can outlive a roll (a
+// later roll, or replicas > 1). Within the interval the write is skipped and
+// the remaining wait returned, for the caller to requeue after: the loop is
+// at most one write a second per replica, and the latest status still lands.
+// Only this process's own writes open the window. The caller writes only a
+// changed status, so a skipped write is always a differing one.
+func (r *KDexInternalHostReconciler) updateStatus(ctx context.Context, internalHost *kdexv1alpha1.KDexInternalHost) (time.Duration, error) {
+	key := client.ObjectKeyFromObject(internalHost)
+	if wait := r.ownStatusWrites.wait(key, r.clock()); wait > 0 {
+		return wait, nil
+	}
 	if err := r.Status().Update(ctx, internalHost); err != nil {
-		return err
+		return 0, err
 	}
 	r.ownStatusWrites.record(internalHost.ResourceVersion)
-	return nil
+	r.ownStatusWrites.wrote(key, r.clock())
+	return 0, nil
+}
+
+func (r *KDexInternalHostReconciler) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 // internalHostWakePredicate filters the For(KIH) watch. An update wakes the
@@ -105,9 +160,10 @@ func (r *KDexInternalHostReconciler) updateStatus(ctx context.Context, internalH
 // travel separately; then the reconcile runs once more, computes the same
 // status, writes nothing and so raises no further event. Two replicas that
 // compute the SAME status never loop either: neither writes. Two that compute
-// DIFFERENT statuses wake each other on every write, but only while both are
-// alive, which is bounded by the roll's overlap; the survivor's write is
-// last. A metadata-only change (an annotation) wakes nothing, as before.
+// DIFFERENT statuses wake each other on every write for as long as both are
+// alive, which is not bounded by a roll's overlap (a later roll, or
+// replicas > 1); updateStatus damps that to one write a second per replica.
+// A metadata-only change (an annotation) wakes nothing, as before.
 func (r *KDexInternalHostReconciler) internalHostWakePredicate() predicate.Predicate {
 	generationChanged := predicate.GenerationChangedPredicate{}
 	return predicate.Funcs{

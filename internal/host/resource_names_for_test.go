@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"testing"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
@@ -336,6 +337,25 @@ func TestEntitlementCatalog_ContextFilters(t *testing.T) {
 	t.Run("no listing at all: omitted, byte-identical", func(t *testing.T) {
 		assert.Equal(t, byteIdentical, rawCatalog(t, forPaths, nil))
 	})
+}
+
+// The catalog advertises a context filter exactly when the names route
+// accepts that for: both ask acceptsFor, so they cannot drift (#324).
+func TestContextFilters_AgreeWithForRefusal(t *testing.T) {
+	contextOnly := map[string][]string{"tags": {"tenants", "vector_stores"}, "notes": {"tenants"}}
+	listings := map[string]listingEntry{
+		"vector_stores": {route: "/api/v1/vector_stores", forResources: []string{"tags", "notes"}},
+		"tenants":       {route: "/api/v1/tenants", forResources: []string{"notes"}},
+	}
+	filters := contextFiltersOf(contextOnly, listings)
+	for listed, l := range listings {
+		for _, forRes := range []string{"tags", "notes", "files"} {
+			advertised := slices.Contains(filters[forRes], listed)
+			accepted := forRefusal(listed, forRes, l, contextOnly) == ""
+			assert.Equal(t, advertised, accepted, "listing %s, for=%s", listed, forRes)
+		}
+	}
+	assert.Equal(t, map[string][]string{"tags": {"vector_stores"}, "notes": {"tenants"}}, filters)
 }
 
 // A response's contextFilters slice is its own: editing it never reaches the

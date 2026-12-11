@@ -30,6 +30,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -57,6 +58,10 @@ type KDexInternalPackageReferencesReconciler struct {
 	FocalHost           string
 	RequeueDelay        time.Duration
 	Scheme              *runtime.Scheme
+
+	// verifyImage stands in for verifyBuiltImage in tests, which have no
+	// registry to pull from; nil means verifyBuiltImage.
+	verifyImage func(ctx context.Context, ipr *kdexv1alpha1.KDexInternalPackageReferences, imageRef string, secrets kdexv1alpha1.Secrets) ([]VersionMismatch, error)
 }
 
 //nolint:gocyclo
@@ -243,7 +248,7 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 	// just GC superseded prior-gen Jobs and report Ready. See
 	// kdex-tech/host-manager#111.
 	if job == nil {
-		return ctrl.Result{}, r.alreadyBuilt(ctx, &ipr)
+		return ctrl.Result{}, r.reportAlreadyBuilt(ctx, &ipr, observedStatus.Conditions)
 	}
 
 	state, terminalMsg := classifyPackRefJob(job)
@@ -255,12 +260,25 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 	// flipping the IPR Degraded/Ready=False for one pass on every controller
 	// restart; the next pass found no Job and went Ready again. That blip
 	// was enough for the outgoing replica's KDexInternalHost reconcile to
-	// write a stale PackagesReady=False that stuck. The recorded image
-	// already passed the #161 pin verification, so it is not re-verified. A
-	// real generation bump changes the recorded tag, so a genuine new build
-	// still harvests. See kdex-tech/host-manager#323.
+	// write a stale PackagesReady=False that stuck. A real generation bump
+	// changes the recorded tag, so a genuine new build still harvests. See
+	// kdex-tech/host-manager#323.
+	//
+	// Skipping the harvest must not skip the #161 pin verification it
+	// retries: an image published while the registry was unreachable is
+	// recorded verified=unknown, so anything not yet verified=pins is
+	// re-verified here from its recorded ref, which needs no pod.
 	if state == packRefJobSucceeded && packref.ImageBuiltForCurrentGeneration(&ipr) {
-		return ctrl.Result{}, r.alreadyBuilt(ctx, &ipr)
+		if ipr.Status.Attributes["verified"] != verifiedPins {
+			result, err := r.reverifyRecordedImage(ctx, &ipr, job, secrets)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if result != nil {
+				return *result, nil
+			}
+		}
+		return ctrl.Result{}, r.reportAlreadyBuilt(ctx, &ipr, observedStatus.Conditions)
 	}
 
 	switch state {
@@ -328,22 +346,15 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 		// See kdex-tech/host-manager#161.
 		if alreadyVerified(&ipr, builtImage) {
 			log.V(3).Info("packages image already verified against its pins", "image", builtImage)
-		} else if mismatches, verifyErr := r.verifyBuiltImage(ctx, &ipr, builtImage, secrets); verifyErr != nil {
+		} else if mismatches, verifyErr := r.verifyPins(ctx, &ipr, builtImage, secrets); verifyErr != nil {
 			// Could not verify (registry unreachable, unfamiliar image shape).
 			// Do NOT treat unverifiable as poisoned — that would fail every
 			// build on a registry blip. Publish and record the gap.
 			log.V(1).Info("could not verify pinned versions in packages image; publishing unverified",
 				"image", builtImage, "error", verifyErr.Error())
-			ipr.Status.Attributes["verified"] = "unknown"
+			ipr.Status.Attributes["verified"] = verifiedUnknown
 		} else if len(mismatches) > 0 {
-			msgs := make([]string, 0, len(mismatches))
-			for _, m := range mismatches {
-				msgs = append(msgs, m.String())
-			}
-			err := fmt.Errorf(
-				"packages image %s does not match its pins: %s — refusing to publish (likely an npm propagation-window aggregation)",
-				builtImage, strings.Join(msgs, "; "),
-			)
+			err := pinMismatchError(builtImage, mismatches)
 			log.Error(err, "stale packages image rejected", "image", builtImage)
 
 			// Rebuild rather than reuse this build, within the bad-output
@@ -358,7 +369,7 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 			}
 			return *h.result, nil
 		} else {
-			ipr.Status.Attributes["verified"] = "pins"
+			ipr.Status.Attributes["verified"] = verifiedPins
 		}
 
 		ipr.Status.Attributes["image"] = builtImage
@@ -386,15 +397,29 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 	return ctrl.Result{}, nil
 }
 
-// alreadyBuilt reports the IPR Ready when the image for its current
-// generation is already recorded in status: either the Job object is gone
-// (#111) or it was already harvested (#323). Nothing is rebuilt; only
-// superseded prior-generation Jobs are GC'd. cleanupJobs keeps the current
+// reportAlreadyBuilt reports the IPR Ready when the image for its current
+// generation is already recorded in status: the Job object is gone (#111) or
+// was already harvested (#323). Nothing is rebuilt; only superseded
+// prior-generation Jobs are GC'd, and cleanupJobs keeps the current
 // generation's Job, as after any good harvest.
-func (r *KDexInternalPackageReferencesReconciler) alreadyBuilt(ctx context.Context, ipr *kdexv1alpha1.KDexInternalPackageReferences) error {
+//
+// observed holds the conditions the reconcile started from. When Ready was
+// already True with ReconcileSuccess, its message is kept: rewriting the
+// harvest's "package image ready" cost a status write, and a
+// KDexInternalHost wake, per build that carried no news.
+func (r *KDexInternalPackageReferencesReconciler) reportAlreadyBuilt(
+	ctx context.Context,
+	ipr *kdexv1alpha1.KDexInternalPackageReferences,
+	observed []metav1.Condition,
+) error {
 	resetBadOutputRebuilds(ipr.Status.Attributes)
 	if err := r.cleanupJobs(ctx, ipr); err != nil {
 		return err
+	}
+	message := "Reconciliation successful, package image already built for current generation"
+	if ready := meta.FindStatusCondition(observed, string(kdexv1alpha1.ConditionTypeReady)); ready != nil &&
+		ready.Status == metav1.ConditionTrue && ready.Reason == string(kdexv1alpha1.ConditionReasonReconcileSuccess) {
+		message = ready.Message
 	}
 	kdexv1alpha1.SetConditions(
 		&ipr.Status.Conditions,
@@ -404,10 +429,59 @@ func (r *KDexInternalPackageReferencesReconciler) alreadyBuilt(ctx context.Conte
 			Ready:       metav1.ConditionTrue,
 		},
 		kdexv1alpha1.ConditionReasonReconcileSuccess,
-		"Reconciliation successful, package image already built for current generation",
+		message,
 	)
 	logf.FromContext(ctx).V(2).Info("package image already built for current generation, skipping rebuild", "image", ipr.Status.Attributes["image"])
 	return nil
+}
+
+// reverifyRecordedImage retries the #161 pin verification of the image
+// recorded for the current generation, for the #323 short-circuit. It needs
+// no pod: the recorded ref is pulled from the registry. Verified, it records
+// verified=pins. Still unverifiable, it keeps verified=unknown and the image
+// stays published, as at harvest. A mismatch takes the bad-output path
+// (bounded rebuild) and returns its result; status.image is left alone so
+// the last known-good image keeps serving.
+func (r *KDexInternalPackageReferencesReconciler) reverifyRecordedImage(
+	ctx context.Context,
+	ipr *kdexv1alpha1.KDexInternalPackageReferences,
+	job *batchv1.Job,
+	secrets kdexv1alpha1.Secrets,
+) (*ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	image := ipr.Status.Attributes["image"]
+	mismatches, verifyErr := r.verifyPins(ctx, ipr, image, secrets)
+	switch {
+	case verifyErr != nil:
+		log.V(1).Info("could not re-verify pinned versions in recorded packages image; it stays published unverified",
+			"image", image, "error", verifyErr.Error())
+		ipr.Status.Attributes["verified"] = verifiedUnknown
+		return nil, nil
+	case len(mismatches) > 0:
+		err := pinMismatchError(image, mismatches)
+		log.Error(err, "recorded packages image rejected on re-verify", "image", image)
+		h, delErr := r.badPackagesOutput(ctx, ipr, job, err.Error())
+		if delErr != nil {
+			return nil, delErr
+		}
+		return h.result, nil
+	default:
+		ipr.Status.Attributes["verified"] = verifiedPins
+		return nil, nil
+	}
+}
+
+// pinMismatchError is the #161 refusal for an image that does not carry
+// its pinned versions.
+func pinMismatchError(image string, mismatches []VersionMismatch) error {
+	msgs := make([]string, 0, len(mismatches))
+	for _, m := range mismatches {
+		msgs = append(msgs, m.String())
+	}
+	return fmt.Errorf(
+		"packages image %s does not match its pins: %s — refusing to publish (likely an npm propagation-window aggregation)",
+		image, strings.Join(msgs, "; "),
+	)
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -504,12 +578,20 @@ func npmSecretChanged(oldSecret, newSecret *corev1.Secret) bool {
 		isNPMSecret(*oldSecret) != isNPMSecret(*newSecret)
 }
 
+// The values of status.attributes.verified (#161): the published image was
+// verified against its pins, or could not be (the registry was unreachable)
+// and was published anyway.
+const (
+	verifiedPins    = "pins"
+	verifiedUnknown = "unknown"
+)
+
 // alreadyVerified reports whether builtImage is the image status already
 // published as verified against its pins. A digest cannot change, so pulling
 // and parsing it again would only repeat work (#161 verification, made more
 // frequent by the #239 Secret watch).
 func alreadyVerified(ipr *kdexv1alpha1.KDexInternalPackageReferences, builtImage string) bool {
-	return ipr.Status.Attributes["image"] == builtImage && ipr.Status.Attributes["verified"] == "pins"
+	return ipr.Status.Attributes["image"] == builtImage && ipr.Status.Attributes["verified"] == verifiedPins
 }
 
 // isNPMSecret reports whether a host-selected Secret contributes to the
@@ -656,6 +738,19 @@ func (r *KDexInternalPackageReferencesReconciler) verifyBuiltImage(
 		return nil, fmt.Errorf("open packages image %s: %w", imageRef, err)
 	}
 	return VerifyPinnedVersions(ctx, layers, pins, fetch)
+}
+
+// verifyPins runs verifyBuiltImage, or the test stand-in when one is set.
+func (r *KDexInternalPackageReferencesReconciler) verifyPins(
+	ctx context.Context,
+	ipr *kdexv1alpha1.KDexInternalPackageReferences,
+	imageRef string,
+	secrets kdexv1alpha1.Secrets,
+) ([]VersionMismatch, error) {
+	if r.verifyImage != nil {
+		return r.verifyImage(ctx, ipr, imageRef, secrets)
+	}
+	return r.verifyBuiltImage(ctx, ipr, imageRef, secrets)
 }
 
 func (r *KDexInternalPackageReferencesReconciler) createOrUpdateJobSecret(

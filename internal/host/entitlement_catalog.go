@@ -138,17 +138,18 @@ func derivePublished(paths map[string]ko.PathInfo, gen uint64) *publishedSet {
 }
 
 // contextFiltersOf maps each contextual resource to the context resources R
-// among its contextOnly marks whose listing declares for: [<resource>], in
-// contextOnly's (sorted) order: the catalog's contextFilters, telling a
-// builder to send ?for=<resource> when it lists R's names for a Within on
-// resource. A faulty listing (err) answers 500, so it is never advertised.
-// Fresh slices: nothing here aliases contextOnly. See #324.
+// among its contextOnly marks whose listing accepts for=<resource>
+// (acceptsFor, the rule the names route applies), in contextOnly's (sorted)
+// order: the catalog's contextFilters, telling a builder to send
+// ?for=<resource> when it lists R's names for a Within on resource. A faulty
+// listing (err) answers 500, so it is never advertised. Fresh slices:
+// nothing here aliases contextOnly. See #324.
 func contextFiltersOf(contextOnly map[string][]string, listings map[string]listingEntry) map[string][]string {
 	out := map[string][]string{}
 	for resource, ctxs := range contextOnly {
 		var filters []string
 		for _, ctx := range ctxs {
-			if l := listings[ctx]; l.err == nil && l.route != "" && slices.Contains(l.forResources, resource) {
+			if l := listings[ctx]; l.err == nil && l.route != "" && l.acceptsFor(ctx, resource, contextOnly) {
 				filters = append(filters, ctx)
 			}
 		}

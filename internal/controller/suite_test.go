@@ -56,12 +56,15 @@ import (
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
 
 var (
-	ctx             context.Context
-	cancel          context.CancelFunc
-	testEnv         *envtest.Environment
-	cfg             *rest.Config
-	hostHandler     *host.HostHandler
-	k8sClient       client.Client
+	ctx         context.Context
+	cancel      context.CancelFunc
+	testEnv     *envtest.Environment
+	cfg         *rest.Config
+	hostHandler *host.HostHandler
+	k8sClient   client.Client
+	// managerClient is the manager's cached client, with the field indexes
+	// the reconcilers list by, for a test that drives a reconciler directly.
+	managerClient   client.Client
 	focalHost       string
 	namespace       string
 	secondNamespace string
@@ -172,6 +175,7 @@ var _ = BeforeSuite(func() {
 
 	configuration := configuration.LoadConfiguration("/config.yaml", scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
+	managerClient = k8sManager.GetClient()
 
 	cacheManager, _ := cache.NewCacheManager("", "", nil)
 	hostHandler = host.NewHostHandler(k8sClient, focalHost, namespace, logger, cacheManager)

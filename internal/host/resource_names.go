@@ -150,18 +150,16 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			http.Error(w, "verb must be a bare verb (no ':' or '@')", http.StatusBadRequest)
 			return
 		}
-		// An empty context is no context, as an empty q or verb is.
-		listingCtx, ctxResource, ctxName := query.Get("context"), "", ""
-		if len(query["context"]) > 1 {
-			http.Error(w, "context must be given once", http.StatusBadRequest)
+		// An empty context or for is no context or for (#314, #324).
+		listingCtx, ok := singleParam(w, query, "context")
+		if !ok {
 			return
 		}
-		// An empty for is no for, as an empty context is (#324).
-		forRes := query.Get("for")
-		if len(query["for"]) > 1 {
-			http.Error(w, "for must be given once", http.StatusBadRequest)
+		forRes, ok := singleParam(w, query, "for")
+		if !ok {
 			return
 		}
+		ctxResource, ctxName := "", ""
 
 		var result resourceNamesPage
 		if slices.Contains(hostNativeResources, resource) {
@@ -173,7 +171,11 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 				http.Error(w, fmt.Sprintf("%s is host-native: its listing takes no context", resource), http.StatusBadRequest)
 				return
 			}
-			if msg := forRefusal(resource, forRes, true, listingEntry{}, nil); msg != "" {
+			if forRes != "" {
+				msg := fmt.Sprintf("%s is host-native: its listing takes no for", resource)
+				if !isResourceToken(forRes) {
+					msg = errBadFor
+				}
 				http.Error(w, msg, http.StatusBadRequest)
 				return
 			}
@@ -214,7 +216,7 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			// ?for= is judged on the same published generation as the
 			// listing, so the declaration and the catalog's contextual
 			// marks it is checked against agree (#324).
-			if msg := forRefusal(resource, forRes, false, listing, published.contextOnly); msg != "" {
+			if msg := forRefusal(resource, forRes, listing, published.contextOnly); msg != "" {
 				http.Error(w, msg, http.StatusBadRequest)
 				return
 			}
@@ -225,7 +227,7 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 				return
 			}
 			page, status, header := dispatchListing(mux, r, route, listingQuery{
-				q: q, cursor: cursor, context: listingCtx, forResource: forRes, limit: limit,
+				q: q, cursor: cursor, listingCtx: listingCtx, forRes: forRes, limit: limit,
 			})
 			if status != http.StatusOK {
 				// The owner's own gate decided (401/403/...): pass its
@@ -736,27 +738,43 @@ func (e errBadContext) Error() string { return string(e) }
 // errBadFor is the 400 for a ?for= that is not a single resource token.
 const errBadFor = "for must be a single resource (a bare resource token, not a wildcard)"
 
+// acceptsFor reports whether l, the listing of resource listed, accepts
+// ?for=forRes: l declares for: [forRes], and the published catalog marks
+// forRes contextual within listed (contextOnly). The names route accepts
+// exactly these (forRefusal) and the catalog advertises exactly these as
+// contextFilters (contextFiltersOf), so the two cannot drift (#324).
+func (l listingEntry) acceptsFor(listed, forRes string, contextOnly map[string][]string) bool {
+	return slices.Contains(l.forResources, forRes) && slices.Contains(contextOnly[forRes], listed)
+}
+
 // forRefusal returns why the names route refuses ?for=forRes on resource's
 // listing, or "" when it accepts it (an empty forRes is no for). Its shape is
-// judged first: it must be a resource token. Then a host-native resource
-// takes no for; a function's listing takes only a for it declares, and only
-// for a resource contextOnly (the published catalog's contextual marks)
-// declares within resource. Pure, so every refusal is decided before any
-// I/O (#324).
-func forRefusal(resource, forRes string, hostNative bool, listing listingEntry, contextOnly map[string][]string) string {
+// judged first: it must be a resource token. Then the listing must accept it
+// (acceptsFor). A host-native resource takes no for; its caller refuses that
+// itself. Pure, so every refusal is decided before any I/O (#324).
+func forRefusal(resource, forRes string, listing listingEntry, contextOnly map[string][]string) string {
 	switch {
 	case forRes == "":
 		return ""
 	case !isResourceToken(forRes):
 		return errBadFor
-	case hostNative:
-		return fmt.Sprintf("%s is host-native: its listing takes no for", resource)
+	case listing.acceptsFor(resource, forRes, contextOnly):
+		return ""
 	case !slices.Contains(listing.forResources, forRes):
 		return fmt.Sprintf("the %s listing does not accept for=%q", resource, forRes)
-	case !slices.Contains(contextOnly[forRes], resource):
+	default:
 		return fmt.Sprintf("%s is not contextual within %s in the catalog", forRes, resource)
 	}
-	return ""
+}
+
+// singleParam returns query's name parameter, refusing it with a 400 when it
+// is given more than once. An empty value is no value, as an empty q is.
+func singleParam(w http.ResponseWriter, query url.Values, name string) (string, bool) {
+	if len(query[name]) > 1 {
+		http.Error(w, name+" must be given once", http.StatusBadRequest)
+		return "", false
+	}
+	return query.Get(name), true
 }
 
 // parseListingContext checks a ?context= value against the v1 form, a single
@@ -823,10 +841,11 @@ func heldForContext(held []string, resource, ctxResource, ctxName, verb string) 
 }
 
 // listingQuery is what the names route forwards to a listing: q, cursor,
-// context (#314) and for (#324), each only when set, and limit, always.
+// listingCtx as context (#314) and forRes as for (#324), each only when set,
+// and limit, always.
 type listingQuery struct {
-	q, cursor, context, forResource string
-	limit                           int
+	q, cursor, listingCtx, forRes string
+	limit                         int
 }
 
 // dispatchListing re-dispatches a clone of r -- the caller's context and
@@ -839,7 +858,7 @@ type listingQuery struct {
 func dispatchListing(mux *http.ServeMux, r *http.Request, route string, lq listingQuery) (*resourceNamesPage, int, http.Header) {
 	limit := lq.limit
 	vals := url.Values{"limit": {strconv.Itoa(limit)}}
-	for _, kv := range [...][2]string{{"q", lq.q}, {"cursor", lq.cursor}, {"context", lq.context}, {"for", lq.forResource}} {
+	for _, kv := range [...][2]string{{"q", lq.q}, {"cursor", lq.cursor}, {"context", lq.listingCtx}, {"for", lq.forRes}} {
 		if kv[1] != "" {
 			vals.Set(kv[0], kv[1])
 		}

@@ -33,21 +33,10 @@ type PackRef struct {
 }
 
 // ImageBuiltForCurrentGeneration reports whether status already records a
-// packages image (and importmap) for the IPR's current generation. The
-// recorded image is written by the controller as
-// "<registry>/<name>/packages:<generation>@<digest>" on a successful build, so
-// a "/<name>/packages:<generation>@" tag followed by a well-formed digest (and
-// nothing else) means this exact generation has already produced an image —
-// no rebuild is required. See kdex-tech/host-manager#111.
-//
-// The digest must be well-formed: pre-#301 a Failed pod's runc error was
-// recorded as the digest, and a bare tag-prefix check counted that as built
-// forever. Treating it as unbuilt makes the corrupt value self-heal by
-// rebuilding. See kdex-tech/host-manager#301.
-//
-// The IPR reconciler asks it too, before harvesting a Succeeded Job of the
-// current generation: a recorded image means the Job was already harvested,
-// even when its pods are gone. See kdex-tech/host-manager#323.
+// packages image and importmap for the IPR's current generation: an image
+// ref carrying the tag "/<name>/packages:<generation>@" followed by nothing
+// but a well-formed digest, and a non-empty importmap. See
+// kdex-tech/host-manager#111, #301 and #323.
 func ImageBuiltForCurrentGeneration(ipr *kdexv1alpha1.KDexInternalPackageReferences) bool {
 	if ipr.Status.Attributes == nil {
 		return false
@@ -199,7 +188,12 @@ func (p *PackRef) GetOrCreatePackRefJob(ctx context.Context, ipr *kdexv1alpha1.K
 		})
 	}
 
-	imageURL := fmt.Sprintf("%s/%s/packages:%d", p.ImageRegistry, ipr.Name, p.InternalHost.Generation)
+	// Tag with the IPR's generation, the one the Job name, the harvested
+	// status ref and ImageBuiltForCurrentGeneration all use. The host's
+	// generation pushed to a tag status never names, and an IPR bump without
+	// a host bump re-pushed an existing tag (immutable-tag registries refuse
+	// it; tag-retention GC can collect the earlier digest).
+	imageURL := fmt.Sprintf("%s/%s/packages:%d", p.ImageRegistry, ipr.Name, ipr.Generation)
 
 	env := []corev1.EnvVar{
 		{

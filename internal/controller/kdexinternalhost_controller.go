@@ -95,9 +95,12 @@ type KDexInternalHostReconciler struct {
 	}
 
 	// ownStatusWrites lets the For(KIH) predicate ignore this process's own
-	// status writes but wake on anyone else's. See
-	// internalHostWakePredicate (#323).
+	// status writes but wake on anyone else's, and spaces those writes out.
+	// See internalHostWakePredicate and updateStatus (#323).
 	ownStatusWrites ownStatusWrites
+
+	// now is the reconciler's clock; nil means time.Now. Tests inject one.
+	now func() time.Time
 }
 
 // nolint:gocyclo
@@ -140,7 +143,15 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			log.V(3).Info("status unchanged, skipping update", "res", res)
 			return
 		}
-		updateErr := r.updateStatus(ctx, &internalHost)
+		wait, updateErr := r.updateStatus(ctx, &internalHost)
+		if wait > 0 {
+			// Damped (see updateStatus): write once the window has passed.
+			log.V(2).Info("status changed again within a second of this process's last write; deferring it", "after", wait)
+			if err == nil && (res.RequeueAfter == 0 || res.RequeueAfter > wait) {
+				res.RequeueAfter = wait
+			}
+			return
+		}
 		if updateErr != nil {
 			if kerrors.IsConflict(updateErr) {
 				err = nil
