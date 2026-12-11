@@ -43,7 +43,7 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 		hh.mu.RUnlock()
 
 		if r.URL.Query().Get("all") == "true" {
-			writeCatalog(w, markContextual(catalogFrom(d.pairs, d.scopes, nil), d.contextOnly))
+			writeCatalog(w, markContextual(catalogFrom(d.pairs, d.scopes, nil), d.contextOnly, d.contextFilters))
 			return
 		}
 
@@ -53,7 +53,7 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 			return
 		}
 		held := stringSliceFromClaim(ac["entitlements"])
-		writeCatalog(w, markContextual(catalogFrom(d.pairs, d.scopes, held), d.contextOnly))
+		writeCatalog(w, markContextual(catalogFrom(d.pairs, d.scopes, held), d.contextOnly, d.contextFilters))
 	})
 
 	hh.registerPath(entitlementCatalogPath, ko.PathInfo{
@@ -76,6 +76,10 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 							"when every declared requirement on the resource is contextual; such a resource's names listing " +
 							"is empty without ?context= (/-/entitlements/resources/{resource}/names). A held context-less " +
 							"entitlement on such a resource is still offered (all/names) as authority in every context. " +
+							"contextFilters: on a contextual resource, the context resources (a subset of contextual) whose " +
+							"names listing declares for it; when listing one of them for a Within on this resource, send " +
+							"?for=<this resource> to list only the useful contexts (/-/entitlements/resources/{resource}/names). " +
+							"Omitted when empty. " +
 							"Advice for a UI, not enforcement.",
 						OperationID: "entitlement-catalog-get",
 						Parameters: openapi.Parameters{
@@ -89,7 +93,7 @@ func (hh *HostHandler) entitlementCatalogHandler(mux *http.ServeMux, registeredP
 						Responses: openapi.NewResponses(
 							openapi.WithName("200", &openapi.Response{
 								Content:     openapi.NewContentWithSchema(&openapi.Schema{Type: &openapi.Types{openapi.TypeObject}}, []string{"application/json"}),
-								Description: new("{resources: [{resource, verbs: [{verb, all?, names?, contexts?: [{context, all, names?}]}], contextual?: [ctxResource]}], scopes: [...]}"),
+								Description: new("{resources: [{resource, verbs: [{verb, all?, names?, contexts?: [{context, all, names?}]}], contextual?: [ctxResource], contextFilters?: [ctxResource]}], scopes: [...]}"),
 							}),
 							openapi.WithStatus(401, &openapi.ResponseRef{Ref: ko.RespRefUnauthorized}),
 						),
@@ -119,12 +123,40 @@ type publishedSet struct {
 	scopes      map[string]struct{}
 	contextOnly map[string][]string
 	listings    map[string]listingEntry
+	// contextFilters maps a contextual resource to the sorted context
+	// resources in its contextOnly whose (sound) listing declares for it:
+	// the catalog's contextFilters (#324).
+	contextFilters map[string][]string
 }
 
 // derivePublished computes the publishedSet of paths, generation gen.
 func derivePublished(paths map[string]ko.PathInfo, gen uint64) *publishedSet {
 	pairs, scopes, contextOnly := declaredEntitlements(paths)
-	return &publishedSet{gen: gen, pairs: pairs, scopes: scopes, contextOnly: contextOnly, listings: listingIndex(paths)}
+	listings := listingIndex(paths)
+	return &publishedSet{gen: gen, pairs: pairs, scopes: scopes, contextOnly: contextOnly, listings: listings,
+		contextFilters: contextFiltersOf(contextOnly, listings)}
+}
+
+// contextFiltersOf maps each contextual resource to the context resources R
+// among its contextOnly marks whose listing declares for: [<resource>], in
+// contextOnly's (sorted) order: the catalog's contextFilters, telling a
+// builder to send ?for=<resource> when it lists R's names for a Within on
+// resource. A faulty listing (err) answers 500, so it is never advertised.
+// Fresh slices: nothing here aliases contextOnly. See #324.
+func contextFiltersOf(contextOnly map[string][]string, listings map[string]listingEntry) map[string][]string {
+	out := map[string][]string{}
+	for resource, ctxs := range contextOnly {
+		var filters []string
+		for _, ctx := range ctxs {
+			if l := listings[ctx]; l.err == nil && l.route != "" && slices.Contains(l.forResources, resource) {
+				filters = append(filters, ctx)
+			}
+		}
+		if len(filters) > 0 {
+			out[resource] = filters
+		}
+	}
+	return out
 }
 
 // noPaths is the publishedSet of a handler that has published nothing yet.
@@ -220,12 +252,13 @@ func declaredEntitlements(paths map[string]ko.PathInfo) (map[string]map[string]s
 	return pairs, scopes, contextOnly
 }
 
-// markContextual sets each catalogued resource's Contextual from contextOnly,
-// a copy: contextOnly is the per-publish cache every request shares, so a
-// response must never alias it.
-func markContextual(cat entitlementCatalog, contextOnly map[string][]string) entitlementCatalog {
+// markContextual sets each catalogued resource's Contextual from contextOnly
+// and its ContextFilters from contextFilters, copies: both are per-publish
+// caches every request shares, so a response must never alias them.
+func markContextual(cat entitlementCatalog, contextOnly, contextFilters map[string][]string) entitlementCatalog {
 	for i := range cat.Resources {
 		cat.Resources[i].Contextual = slices.Clone(contextOnly[cat.Resources[i].Resource])
+		cat.Resources[i].ContextFilters = slices.Clone(contextFilters[cat.Resources[i].Resource])
 	}
 	return cat
 }
@@ -282,6 +315,14 @@ type catalogResource struct {
 	// names mean nothing outside one. Omitted otherwise, so a resource with
 	// a context-less declaration serves the same bytes as before (#314).
 	Contextual []string `json:"contextual,omitempty"`
+	// ContextFilters are the sorted context resources R in Contextual whose
+	// names listing declares for: [<this resource>] (e.g. ["vector_stores"]
+	// for tags when the vector_stores listing declares for: [tags]). It
+	// tells a builder: when you list R's names for a Within on this
+	// resource, send ?for=<this resource>, and get only the Rs a grant on
+	// it means something in. Omitted when empty, so a catalog with no such
+	// listing serves the same bytes as before (#324).
+	ContextFilters []string `json:"contextFilters,omitempty"`
 }
 
 type catalogVerbChoice struct {

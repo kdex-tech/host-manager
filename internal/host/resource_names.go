@@ -53,6 +53,20 @@ const (
 	// the caller for the context itself. A provider's cursor MUST be bound to
 	// the context it was issued under, and a cursor presented under another
 	// context treated as invalid. See kdex-tech/host-manager#314.
+	//
+	// A listing whose names can be narrowed to the useful contexts of a
+	// contextual resource declares the resources it can be filtered for:
+	//   x-kdex-resource-listing: {resource: vector_stores, for: [tags]}
+	// Each entry must be a resource token; a malformed for makes the
+	// declaration a configuration fault (500, logged), as for contexts. Such
+	// a listing also takes
+	//   ?for=    <resource>, one of for, catalogued contextual within this
+	//            listing's resource; forwarded verbatim
+	// and lists only the names that are a useful context for a grant on
+	// <resource> (the stores that declare protected tags). for combines with
+	// context. The provider MUST bind its cursor to for, as to context, and
+	// for only narrows: the provider still returns only names the caller may
+	// see. See kdex-tech/host-manager#324.
 	kdexResourceListingExtension = "x-kdex-resource-listing"
 
 	resourceNamesDefaultLimit = 50
@@ -84,13 +98,19 @@ type resourceNamesPage struct {
 //     x-kdex-resource-listing for it. The request is re-dispatched into the
 //     host's own mux to that function's route, so the function's own gate,
 //     FAT and binding run with the caller's credentials, and the owner
-//     returns only instances the caller may see. Only q, cursor, limit and
-//     context are forwarded.
+//     returns only instances the caller may see. Only q, cursor, limit,
+//     context and for are forwarded.
 //
 // ?context=<ctxResource>:<ctxName> scopes the listing to one context (#314):
 // it is accepted only by a listing that declares ctxResource in contexts,
 // and is otherwise, or when malformed, a 400. A listing that declares
 // contexts answers no names without one, and is not called.
+//
+// ?for=<resource> narrows the listing to the names that are a useful context
+// for a grant on resource (#324): it is accepted only by a listing that
+// declares resource in for, when the published catalog marks resource
+// contextual within the listed resource, and is otherwise, or when not a
+// resource token or given twice, a 400, decided before the owner is asked.
 //
 // ?verb= narrows the answer to names the caller can grant for that verb
 // (entitlements.VerifyAttenuation against the token's entitlements, as
@@ -136,6 +156,12 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			http.Error(w, "context must be given once", http.StatusBadRequest)
 			return
 		}
+		// An empty for is no for, as an empty context is (#324).
+		forRes := query.Get("for")
+		if len(query["for"]) > 1 {
+			http.Error(w, "for must be given once", http.StatusBadRequest)
+			return
+		}
 
 		var result resourceNamesPage
 		if slices.Contains(hostNativeResources, resource) {
@@ -147,6 +173,10 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 				http.Error(w, fmt.Sprintf("%s is host-native: its listing takes no context", resource), http.StatusBadRequest)
 				return
 			}
+			if msg := forRefusal(resource, forRes, true, listingEntry{}, nil); msg != "" {
+				http.Error(w, msg, http.StatusBadRequest)
+				return
+			}
 			page, err := pageOfNames(hh.hostNativeNames(r, resource), q, cursor, limit)
 			if err != nil {
 				http.Error(w, "invalid cursor", http.StatusBadRequest)
@@ -155,8 +185,9 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 			result = page
 		} else {
 			hh.mu.RLock()
-			listing := hh.publishedLocked().listings[resource]
+			published := hh.publishedLocked()
 			hh.mu.RUnlock()
+			listing := published.listings[resource]
 			route, contexts := listing.route, listing.contexts
 			if listing.err != nil {
 				log.Error(listing.err, "resource listing is misconfigured", "resource", resource)
@@ -180,13 +211,22 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 					return
 				}
 			}
+			// ?for= is judged on the same published generation as the
+			// listing, so the declaration and the catalog's contextual
+			// marks it is checked against agree (#324).
+			if msg := forRefusal(resource, forRes, false, listing, published.contextOnly); msg != "" {
+				http.Error(w, msg, http.StatusBadRequest)
+				return
+			}
 			if listingCtx == "" && len(contexts) > 0 {
 				// Context-scoped names are never listed without their
 				// context: the provider is not asked (#314).
 				writeNames(w, resourceNamesPage{})
 				return
 			}
-			page, status, header := dispatchListing(mux, r, route, q, cursor, listingCtx, limit)
+			page, status, header := dispatchListing(mux, r, route, listingQuery{
+				q: q, cursor: cursor, context: listingCtx, forResource: forRes, limit: limit,
+			})
 			if status != http.StatusOK {
 				// The owner's own gate decided (401/403/...): pass its
 				// verdict through, keeping its challenge.
@@ -242,7 +282,13 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 							"The host checks only the shape of ?context= and forwards it with the caller's credentials: it " +
 							"does not check that the caller holds anything in that context, so the function MUST authorize " +
 							"the caller for the context itself. A function's cursor MUST be bound to the context it was " +
-							"issued under: a cursor presented under another context is invalid.",
+							"issued under: a cursor presented under another context is invalid. " +
+							"A listing whose " + kdexResourceListingExtension + " declares for (e.g. {resource: vector_stores, " +
+							"for: [tags]}) takes ?for=<resource>: the names that are a useful context for a grant on that " +
+							"contextual resource (the stores that declare protected tags). for is forwarded verbatim and " +
+							"combines with ?context=; ?verb= and the response shape are unchanged. A function declaring for " +
+							"MUST bind its cursor to for as it does to context, and for only narrows: the function still " +
+							"returns only names the caller may see.",
 						OperationID: "entitlement-resource-names-get",
 						Parameters: openapi.Parameters{
 							&openapi.ParameterRef{Value: &openapi.Parameter{
@@ -281,6 +327,17 @@ func (hh *HostHandler) resourceNamesHandler(mux *http.ServeMux, registeredPaths 
 									"a wildcard or empty ctxName, a chain (an '@' then another ':'), not exactly one ':', a ctxName that " +
 									"is not canonical, a host-native resource (pages, functions), or a listing that does not declare " +
 									"ctxResource in its contexts; an unknown resource is a 404 first.",
+								Schema: openapi.NewSchemaRef("", openapi.NewStringSchema()),
+							}},
+							&openapi.ParameterRef{Value: &openapi.Parameter{
+								Name: "for", In: "query",
+								Description: "List only the names that are a useful context for <resource>, a resource the catalog " +
+									"marks contextual within this one (e.g. vector_stores/names?for=tags lists the stores a tags " +
+									"grant means something in). Send it when the catalog's contextFilters on <resource> names this " +
+									"resource. Forwarded verbatim to a listing that declares <resource> in its for. A 400 when: " +
+									"given more than once, not a single resource token, a host-native resource (pages, functions), " +
+									"a listing that does not declare <resource> in its for, or <resource> not contextual within this " +
+									"resource in the catalog; an unknown resource is a 404 first. Empty means none.",
 								Schema: openapi.NewSchemaRef("", openapi.NewStringSchema()),
 							}},
 						},
@@ -486,26 +543,28 @@ func decodeNamesCursor(cursor string) (*resourceName, error) {
 }
 
 // listingEntry is one resource's x-kdex-resource-listing declaration in the
-// listing index: the concrete route of the declaring function operation and
-// the context resources it declares, or err when the declaration is a
-// configuration fault.
+// listing index: the concrete route of the declaring function operation, the
+// context resources it declares and the resources it accepts in ?for=, or
+// err when the declaration is a configuration fault.
 type listingEntry struct {
-	route    string
-	contexts []string
-	err      error
+	route        string
+	contexts     []string
+	forResources []string
+	err          error
 }
 
 // listingIndex indexes, once per publish, every function operation declaring
 // x-kdex-resource-listing, by the resource it lists. A resource is a fault
-// (err) when a declaration's contexts are malformed (never guess whether its
-// names are context-scoped), when two declarations of the SAME route disagree
-// on contexts (never let map order decide), or when more than one route
-// declares it (never pick one silently). Host-native resources cannot be
-// claimed, a route with a {param} is not a listing, and a resource absent
-// from the index has no listing.
+// (err) when a declaration's contexts or for are malformed (never guess
+// whether its names are context-scoped, or what it may be filtered for), when
+// two declarations of the SAME route disagree on contexts or on for (never
+// let map order decide), or when more than one route declares it (never pick
+// one silently). Host-native resources cannot be claimed, a route with a
+// {param} is not a listing, and a resource absent from the index has no
+// listing.
 func listingIndex(paths map[string]ko.PathInfo) map[string]listingEntry {
 	type declared struct {
-		routes map[string][]string // route -> contexts
+		routes map[string]listingDecl
 		faults []string
 	}
 	byResource := map[string]*declared{}
@@ -523,7 +582,7 @@ func listingIndex(paths map[string]ko.PathInfo) map[string]listingEntry {
 			}
 			d := byResource[decl.resource]
 			if d == nil {
-				d = &declared{routes: map[string][]string{}}
+				d = &declared{routes: map[string]listingDecl{}}
 				byResource[decl.resource] = d
 			}
 			if err != nil {
@@ -531,12 +590,15 @@ func listingIndex(paths map[string]ko.PathInfo) map[string]listingEntry {
 				continue
 			}
 			if prev, seen := d.routes[route]; seen {
-				if !sameContexts(prev, decl.contexts) {
+				if !sameResources(prev.contexts, decl.contexts) {
 					d.faults = append(d.faults, fmt.Sprintf("route %s: two declarations of the %s listing disagree on contexts", route, decl.resource))
+				}
+				if !sameResources(prev.forResources, decl.forResources) {
+					d.faults = append(d.faults, fmt.Sprintf("route %s: two declarations of the %s listing disagree on for", route, decl.resource))
 				}
 				continue
 			}
-			d.routes[route] = decl.contexts
+			d.routes[route] = decl
 		}
 	}
 	index := make(map[string]listingEntry, len(byResource))
@@ -549,15 +611,16 @@ func listingIndex(paths map[string]ko.PathInfo) map[string]listingEntry {
 		case len(routes) > 1:
 			index[resource] = listingEntry{err: fmt.Errorf("%d functions declare %s for resource %q: %v", len(routes), kdexResourceListingExtension, resource, routes)}
 		case len(routes) == 1:
-			index[resource] = listingEntry{route: routes[0], contexts: d.routes[routes[0]]}
+			decl := d.routes[routes[0]]
+			index[resource] = listingEntry{route: routes[0], contexts: decl.contexts, forResources: decl.forResources}
 		}
 	}
 	return index
 }
 
-// sameContexts reports whether a and b declare the same context resources,
-// in any order.
-func sameContexts(a, b []string) bool {
+// sameResources reports whether a and b declare the same resources, in any
+// order.
+func sameResources(a, b []string) bool {
 	norm := func(s []string) []string {
 		s = slices.Clone(s)
 		slices.Sort(s)
@@ -574,14 +637,17 @@ type listingDecl struct {
 	// Non-empty means its names are context-scoped: they are listed only
 	// under a context.
 	contexts []string
+	// forResources are the resources the listing accepts in ?for=: those
+	// whose useful contexts it can narrow its names to (#324).
+	forResources []string
 }
 
 // parseListingDecl reads the extension value, whether built in code (map),
 // decoded from a CR (map[string]any) or left raw (json.RawMessage). Anything
-// else declares nothing. contexts may be absent or null (none), or a list of
-// resource tokens ([]string, []any or raw); anything else, or an entry that is
-// not a resource token, is an error, with resource still read so the fault is
-// charged to its own listing.
+// else declares nothing. contexts and for may each be absent or null (none),
+// or a list of resource tokens ([]string, []any or raw); anything else, or an
+// entry that is not a resource token, is an error, with resource still read
+// so the fault is charged to its own listing.
 func parseListingDecl(v any) (listingDecl, error) {
 	var m map[string]any
 	switch t := v.(type) {
@@ -596,23 +662,37 @@ func parseListingDecl(v any) (listingDecl, error) {
 	}
 	d := listingDecl{}
 	d.resource, _ = m["resource"].(string)
-	raw, present := m["contexts"]
-	if !present || raw == nil {
-		return d, nil
+	var err error
+	if d.contexts, err = declaredResources(m, "contexts"); err != nil {
+		return d, err
 	}
-	contexts, ok := strictStrings(raw)
-	if !ok {
-		return d, fmt.Errorf("%s contexts must be a list of resources, got %T", kdexResourceListingExtension, raw)
-	}
-	for _, c := range contexts {
-		if !isResourceToken(c) {
-			return d, fmt.Errorf("%s contexts entry %q is not a resource", kdexResourceListingExtension, c)
-		}
-	}
-	if len(contexts) > 0 {
-		d.contexts = contexts
+	if d.forResources, err = declaredResources(m, "for"); err != nil {
+		return d, err
 	}
 	return d, nil
+}
+
+// declaredResources reads the list of resource tokens under key of a listing
+// declaration: nil when absent, null or empty, an error when it is not a list
+// of strings or an entry is not a resource token.
+func declaredResources(m map[string]any, key string) ([]string, error) {
+	raw, present := m[key]
+	if !present || raw == nil {
+		return nil, nil
+	}
+	list, ok := strictStrings(raw)
+	if !ok {
+		return nil, fmt.Errorf("%s %s must be a list of resources, got %T", kdexResourceListingExtension, key, raw)
+	}
+	for _, c := range list {
+		if !isResourceToken(c) {
+			return nil, fmt.Errorf("%s %s entry %q is not a resource", kdexResourceListingExtension, key, c)
+		}
+	}
+	if len(list) == 0 {
+		return nil, nil
+	}
+	return list, nil
 }
 
 // strictStrings is extensionStrings that refuses, rather than skips, what is
@@ -652,6 +732,32 @@ func isResourceToken(s string) bool {
 type errBadContext string
 
 func (e errBadContext) Error() string { return string(e) }
+
+// errBadFor is the 400 for a ?for= that is not a single resource token.
+const errBadFor = "for must be a single resource (a bare resource token, not a wildcard)"
+
+// forRefusal returns why the names route refuses ?for=forRes on resource's
+// listing, or "" when it accepts it (an empty forRes is no for). Its shape is
+// judged first: it must be a resource token. Then a host-native resource
+// takes no for; a function's listing takes only a for it declares, and only
+// for a resource contextOnly (the published catalog's contextual marks)
+// declares within resource. Pure, so every refusal is decided before any
+// I/O (#324).
+func forRefusal(resource, forRes string, hostNative bool, listing listingEntry, contextOnly map[string][]string) string {
+	switch {
+	case forRes == "":
+		return ""
+	case !isResourceToken(forRes):
+		return errBadFor
+	case hostNative:
+		return fmt.Sprintf("%s is host-native: its listing takes no for", resource)
+	case !slices.Contains(listing.forResources, forRes):
+		return fmt.Sprintf("the %s listing does not accept for=%q", resource, forRes)
+	case !slices.Contains(contextOnly[forRes], resource):
+		return fmt.Sprintf("%s is not contextual within %s in the catalog", forRes, resource)
+	}
+	return ""
+}
 
 // parseListingContext checks a ?context= value against the v1 form, a single
 // concrete <ctxResource>:<ctxName>, and returns ctxResource. The value is the
@@ -716,23 +822,27 @@ func heldForContext(held []string, resource, ctxResource, ctxName, verb string) 
 	return out
 }
 
+// listingQuery is what the names route forwards to a listing: q, cursor,
+// context (#314) and for (#324), each only when set, and limit, always.
+type listingQuery struct {
+	q, cursor, context, forResource string
+	limit                           int
+}
+
 // dispatchListing re-dispatches a clone of r -- the caller's context and
-// credentials -- as GET route?q=&cursor=&limit=&context= into mux, the
+// credentials -- as GET route?q=&cursor=&limit=&context=&for= into mux, the
 // snapshot this handler was registered into (as rewrite mode does), and
-// buffers the answer. Only those four are forwarded, each only when set
-// (limit always), and context verbatim. It returns the parsed page on a 200
-// with a well-formed body, nil on a malformed one (an item without a name, or
-// more items than limit), and always the owner's status and headers.
-func dispatchListing(mux *http.ServeMux, r *http.Request, route, q, cursor, listingCtx string, limit int) (*resourceNamesPage, int, http.Header) {
+// buffers the answer. Only those five are forwarded, each only when set
+// (limit always), and context and for verbatim. It returns the parsed page
+// on a 200 with a well-formed body, nil on a malformed one (an item without a
+// name, or more items than limit), and always the owner's status and headers.
+func dispatchListing(mux *http.ServeMux, r *http.Request, route string, lq listingQuery) (*resourceNamesPage, int, http.Header) {
+	limit := lq.limit
 	vals := url.Values{"limit": {strconv.Itoa(limit)}}
-	if q != "" {
-		vals.Set("q", q)
-	}
-	if cursor != "" {
-		vals.Set("cursor", cursor)
-	}
-	if listingCtx != "" {
-		vals.Set("context", listingCtx)
+	for _, kv := range [...][2]string{{"q", lq.q}, {"cursor", lq.cursor}, {"context", lq.context}, {"for", lq.forResource}} {
+		if kv[1] != "" {
+			vals.Set(kv[0], kv[1])
+		}
 	}
 	r2 := r.Clone(r.Context())
 	r2.Method = http.MethodGet
