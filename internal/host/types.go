@@ -133,13 +133,6 @@ type HostHandler struct {
 	roleBindingsMu     sync.Mutex
 	roleBindingsDigest string
 	roleBindingsSince  time.Time
-	// legacyRoleGrantMu guards legacyRoleGrantLogged, the callers already told
-	// their kdexroles grant is deprecated, and legacyRoleGrantSuppressed
-	// (noteLegacyRoleGrant).
-	// TODO(#304, v0.36.0): remove with the kdexroles alias.
-	legacyRoleGrantMu         sync.Mutex
-	legacyRoleGrantLogged     map[string]struct{}
-	legacyRoleGrantSuppressed bool
 	// registeredPaths is what /-/openapi, the catalog and the names route
 	// serve. Replace it ONLY via publishRegisteredPathsLocked and never
 	// mutate it in place: published is derived from it there, once per

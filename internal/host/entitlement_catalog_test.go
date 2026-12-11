@@ -414,7 +414,7 @@ func TestEntitlementCatalog_ClampedNeedsACaller(t *testing.T) {
 
 // The catalog is derived from the real role routes: /-/roles declares the
 // contract's roles/read, /-/rolebindings the opaque role_assignments_read,
-// and the deprecated kdexroles alias is never advertised (#303 quad).
+// and the removed kdexroles alias is never advertised (#303 quad, #304).
 func TestEntitlementCatalog_RoleRoutes(t *testing.T) {
 	ex, err := auth.NewExchanger(context.Background(), auth.Config{}, nil, roleListingProvider{roles: testRoles}, nil)
 	require.NoError(t, err)
@@ -432,5 +432,5 @@ func TestEntitlementCatalog_RoleRoutes(t *testing.T) {
 	require.Contains(t, pairs, rolesResource)
 	assert.Contains(t, pairs[rolesResource], rolesVerb)
 	assert.Contains(t, scopes, roleAssignmentsReadScope)
-	assert.NotContains(t, pairs, legacyRolesResource, "the deprecated alias is accepted, never declared")
+	assert.NotContains(t, pairs, "kdexroles", "the removed alias is never declared")
 }
