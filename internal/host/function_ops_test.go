@@ -13,6 +13,9 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -243,4 +246,51 @@ func keysOf(m map[string]OAuth2Resource) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// SetHost's parsed operations are shared by every rebuild's
+// reverseProxyHandler and every request it serves. GetOp used to hand each
+// caller a fresh decode, so an edit to an operation now would leak into
+// every later request and rebuild. Pin that nothing edits them: the ops
+// encode the same after rebuilds and served requests (#325 quad, security
+// M4).
+func TestFunctionOps_ParsedOpsAreNotMutatedAcrossRebuilds(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "upstream")
+	}))
+	t.Cleanup(upstream.Close)
+
+	hh := newTestHostHandler(t, "en", []string{"en"})
+	fns := threeFunctions()
+	for i := range fns {
+		fns[i].Status.URL = upstream.URL
+	}
+	setHostWithFunctions(t, hh, fns)
+
+	encodeOps := func() string {
+		hh.mu.RLock()
+		defer hh.mu.RUnlock()
+		out, err := json.Marshal(map[string]functionOps{
+			"a": hh.fnCache.byName["default/fn-a"].ops,
+			"b": hh.fnCache.byName["default/fn-b"].ops,
+			"c": hh.fnCache.byName["default/fn-c"].ops,
+		})
+		require.NoError(t, err)
+		return string(out)
+	}
+	before := encodeOps()
+
+	for range 3 {
+		hh.RebuildMux()
+		for _, fn := range fns {
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				w := httptest.NewRecorder()
+				hh.mu.RLock()
+				mux := hh.Mux
+				hh.mu.RUnlock()
+				mux.ServeHTTP(w, httptest.NewRequest(method, fn.Spec.API.BasePath, nil))
+			}
+		}
+	}
+	assert.Equal(t, before, encodeOps(), "no rebuild or request edits the shared parsed operations")
 }

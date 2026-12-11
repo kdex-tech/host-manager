@@ -117,11 +117,7 @@ type HostHandler struct {
 	textDigest   string
 	// migrationStarted, when set (tests only), runs at the start of each
 	// migrateInBackground goroutine, before it takes hh.mu.RLock.
-	migrationStarted func()
-	// onParseFunctionOps, when set (tests only), runs on every
-	// parseFunctionOps call, so a test can count how often a function's
-	// OpenAPI is decoded (#325).
-	onParseFunctionOps         func(*kdexv1alpha1.KDexFunction)
+	migrationStarted           func()
 	hostScopePackageReferences []kdexv1alpha1.PackageReference
 	hstsValue                  string
 	importmap                  string
@@ -131,10 +127,7 @@ type HostHandler struct {
 	pageDenialMode             PageDenialMode
 	pathsCollectedInReconcile  map[string]ko.PathInfo
 	proxyTimeouts              ProxyTimeouts
-	// rebuilds debounces the store setters' mux rebuilds (#325). nil on a
-	// HostHandler not built by NewHostHandler, which rebuilds synchronously.
-	rebuilds      *rebuildScheduler
-	reconcileTime time.Time
+	reconcileTime              time.Time
 	// roleBindingsMu guards roleBindingsDigest and roleBindingsSince: the
 	// binding table digest /-/rolebindings last served and when it first did
 	// (roleBindingsLastModified).
@@ -181,6 +174,26 @@ type HostHandler struct {
 	translationResources map[string]kdexv1alpha1.KDexTranslationSpec
 	translationOrder     []string
 	utilityPages         map[kdexv1alpha1.KDexUtilityPageType]page.PageHandler
+
+	// Mux rebuild state (#325).
+	//
+	// rebuilds debounces the store setters' mux rebuilds and retries a
+	// failed one. NewHostHandler always sets it; a HostHandler literal in a
+	// test has none, and its nil-safe methods then do nothing.
+	rebuilds *rebuildScheduler
+	// translationsVersion counts changes to translationResources; with the
+	// default language and translationOrder it keys builtTranslations, the
+	// catalog the last rebuild built. pageRequirementsCache is each page's
+	// parse from the last rebuild. Both are read by the rebuild snapshot
+	// and replaced only by its publish (rebuildMuxNow).
+	translationsVersion   uint64
+	builtTranslations     *builtTranslations
+	pageRequirementsCache map[string]pageRequirementsEntry
+	// onParseFunctionOps and onNewTranslations, when set (tests only), run
+	// on every parseFunctionOps call and every translation catalog build,
+	// so a test can count them.
+	onParseFunctionOps func(*kdexv1alpha1.KDexFunction)
+	onNewTranslations  func()
 }
 
 // FunctionRouteOwnerPrefix prefixes a KDexFunction's name when it is a
@@ -253,6 +266,12 @@ const (
 )
 
 func NewHostHandler(c client.Client, name string, namespace string, log logr.Logger, cacheManager cache.CacheManager) *HostHandler {
+	return newHostHandler(c, name, namespace, log, cacheManager, realRebuildClock{})
+}
+
+// newHostHandler is NewHostHandler with the rebuild scheduler on clock;
+// tests pass a fake one.
+func newHostHandler(c client.Client, name string, namespace string, log logr.Logger, cacheManager cache.CacheManager, clock rebuildClock) *HostHandler {
 	hh := &HostHandler{
 		Mux:          nil,
 		Name:         name,
@@ -289,10 +308,10 @@ func NewHostHandler(c client.Client, name string, namespace string, log logr.Log
 	}
 
 	hh.Translations = *translations
-	hh.rebuilds = hh.newRebuildScheduler(realRebuildClock{})
+	hh.rebuilds = hh.schedulerOn(clock)
 	hh.Pages = page.NewPageStore(
 		name,
-		hh.requestRebuild,
+		hh.storeChanged,
 		hh.log.WithName("pages"),
 	)
 	hh.RebuildMux()

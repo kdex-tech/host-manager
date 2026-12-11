@@ -10,9 +10,23 @@ import (
 // rebuild runs once the setters have been quiet for rebuildQuiet, and never
 // later than rebuildMaxWait after the first request it covers, so steady
 // churn cannot starve it.
+//
+// The debounce is for changes that add or re-render. A change that can
+// narrow access (a removal, a tightened security block, a moved basePath, a
+// new mode) does not wait out this window: its setter rebuilds at once
+// through RebuildMux, so a removed page or an old gate is never served for
+// up to rebuildMaxWait (#325 quad).
 const (
 	rebuildQuiet   = 250 * time.Millisecond
 	rebuildMaxWait = 2 * time.Second
+)
+
+// Failed-rebuild retry backoff (#325 quad): rebuildRetryBase after the first
+// failure, doubling per consecutive failure, capped at rebuildRetryMax, so a
+// rebuild that fails every time (a deterministic panic) cannot spin.
+const (
+	rebuildRetryBase = time.Second
+	rebuildRetryMax  = 30 * time.Second
 )
 
 // rebuildClock is the scheduler's clock; tests inject a fake one.
@@ -40,11 +54,22 @@ func (realRebuildClock) AfterFunc(d time.Duration, f func()) rebuildTimer {
 // translation reconcile, and each of those used to run a synchronous full
 // RebuildMux: about 33 back-to-back rebuilds per host status write, 38 per
 // restart on spike2 (#325). A burst of requests now costs one rebuild.
+//
+// A failed rebuild (a panic, or rebuild returning false) is retried with
+// backoff. The reconciles that asked for it have all returned success, so
+// nothing else would ask again, and the mux would keep its old routes and
+// gates until some unrelated change. While a rebuild has failed the
+// scheduler is not Settled, so readiness waits for the retry (bounded by
+// --readiness-timeout).
+//
+// Every method is nil-safe: a nil scheduler (a HostHandler literal in a
+// test, which never rebuilds) does nothing and is always settled.
 type rebuildScheduler struct {
 	clock   rebuildClock
 	quiet   time.Duration
 	maxWait time.Duration
-	rebuild func()
+	// rebuild runs one rebuild and reports whether it succeeded.
+	rebuild func() bool
 
 	mu   sync.Mutex
 	idle *sync.Cond // signalled when running goes false
@@ -57,11 +82,22 @@ type rebuildScheduler struct {
 	// replaced or stopped finds a different token and does nothing.
 	token   uint64
 	running bool
+	// failed: the last rebuild failed, and a retry is pending no earlier
+	// than retryAt. consecutive counts the failures since the last success;
+	// failures counts them all.
+	failed      bool
+	retryAt     time.Time
+	consecutive int
+	failures    uint64
+	stopped     bool
 	// onPanic reports a panic recovered from a debounced rebuild.
 	onPanic func(recovered any)
+	// onFailure reports a failed rebuild: the running total, and when the
+	// retry runs.
+	onFailure func(failures uint64, retryIn time.Duration)
 }
 
-func newRebuildScheduler(clock rebuildClock, rebuild func()) *rebuildScheduler {
+func newRebuildScheduler(clock rebuildClock, rebuild func() bool) *rebuildScheduler {
 	s := &rebuildScheduler{clock: clock, quiet: rebuildQuiet, maxWait: rebuildMaxWait, rebuild: rebuild}
 	s.idle = sync.NewCond(&s.mu)
 	return s
@@ -69,10 +105,16 @@ func newRebuildScheduler(clock rebuildClock, rebuild func()) *rebuildScheduler {
 
 // Request asks for a rebuild: one runs after quiet has passed with no
 // further request, or maxWait after the first request it covers, whichever
-// is sooner.
+// is sooner (and no sooner than a failed rebuild's retry).
 func (s *rebuildScheduler) Request() {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
 	now := s.clock.Now()
 	if !s.pending {
 		s.pending = true
@@ -88,6 +130,9 @@ func (s *rebuildScheduler) armLocked() {
 	deadline := s.last.Add(s.quiet)
 	if limit := s.first.Add(s.maxWait); deadline.After(limit) {
 		deadline = limit
+	}
+	if s.failed && deadline.Before(s.retryAt) {
+		deadline = s.retryAt
 	}
 	d := max(deadline.Sub(s.clock.Now()), 0)
 	s.stopTimerLocked()
@@ -112,10 +157,10 @@ func (s *rebuildScheduler) stopTimerLocked() {
 // take the whole process down, where the synchronous rebuild it replaces
 // panicked inside a reconcile that controller-runtime recovers. So it is
 // recovered here and reported through onPanic; the mux keeps its previous
-// snapshot, as it did then.
+// snapshot, and runLocked has already armed the retry.
 func (s *rebuildScheduler) fire(token uint64) {
 	s.mu.Lock()
-	if token != s.token || !s.pending || s.running {
+	if token != s.token || !s.pending || s.running || s.stopped {
 		s.mu.Unlock()
 		return
 	}
@@ -127,13 +172,22 @@ func (s *rebuildScheduler) fire(token uint64) {
 	s.runLocked()
 }
 
-// RunNow runs a rebuild now, covering any pending request, after waiting
-// for a running one to finish.
-func (s *rebuildScheduler) RunNow() {
-	s.mu.Lock()
+// waitIdleLocked waits until no rebuild is running. Caller holds s.mu.
+func (s *rebuildScheduler) waitIdleLocked() {
 	for s.running {
 		s.idle.Wait()
 	}
+}
+
+// RunNow runs a rebuild now, covering any pending request, after waiting
+// for a running one to finish. A panic in the rebuild propagates to the
+// caller.
+func (s *rebuildScheduler) RunNow() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.waitIdleLocked()
 	s.runLocked()
 }
 
@@ -141,10 +195,11 @@ func (s *rebuildScheduler) RunNow() {
 // running one to finish. Tests use it to make the debounced mux
 // deterministic.
 func (s *rebuildScheduler) Flush() {
-	s.mu.Lock()
-	for s.running {
-		s.idle.Wait()
+	if s == nil {
+		return
 	}
+	s.mu.Lock()
+	s.waitIdleLocked()
 	if !s.pending {
 		s.mu.Unlock()
 		return
@@ -153,30 +208,89 @@ func (s *rebuildScheduler) Flush() {
 }
 
 // runLocked runs one rebuild covering every request so far. Called with s.mu
-// held and running false; returns with s.mu released. The deferred reset
+// held and running false; returns with s.mu released. The deferred finish
 // runs even when the rebuild panics, so a panic never leaves the scheduler
-// believing a rebuild is still running.
+// believing a rebuild is still running, and counts as a failure.
 func (s *rebuildScheduler) runLocked() {
 	s.pending = false
 	s.stopTimerLocked()
 	s.token++
 	s.running = true
 	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.running = false
-		if s.pending {
-			s.armLocked()
-		}
-		s.idle.Broadcast()
-		s.mu.Unlock()
-	}()
-	s.rebuild()
+	ok := false
+	defer func() { s.finish(ok) }()
+	ok = s.rebuild()
 }
 
-// Settled reports that no rebuild is pending or running.
+// finish records a rebuild's outcome. A failure re-requests the rebuild,
+// due no sooner than the backoff; a success clears the failure. Either way
+// a request that arrived meanwhile is re-armed.
+func (s *rebuildScheduler) finish(ok bool) {
+	s.mu.Lock()
+	s.running = false
+	var report func()
+	if ok {
+		s.failed = false
+		s.consecutive = 0
+	} else {
+		s.failed = true
+		s.consecutive++
+		s.failures++
+		retryIn := min(rebuildRetryBase<<min(s.consecutive-1, 5), rebuildRetryMax)
+		now := s.clock.Now()
+		s.retryAt = now.Add(retryIn)
+		if !s.pending {
+			s.pending = true
+			s.first = now
+		}
+		s.last = now
+		if s.onFailure != nil {
+			failures, onFailure := s.failures, s.onFailure
+			report = func() { onFailure(failures, retryIn) }
+		}
+	}
+	if s.pending && !s.stopped {
+		s.armLocked()
+	}
+	s.idle.Broadcast()
+	s.mu.Unlock()
+	if report != nil {
+		report()
+	}
+}
+
+// Settled reports that no rebuild is pending or running, and the last one
+// did not fail.
 func (s *rebuildScheduler) Settled() bool {
+	if s == nil {
+		return true
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.pending && !s.running
+	return !s.pending && !s.running && !s.failed
+}
+
+// Failures counts the failed rebuilds so far.
+func (s *rebuildScheduler) Failures() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failures
+}
+
+// Stop drops the pending rebuild and refuses later requests, so no timer
+// rebuilds after the manager has stopped. A rebuild already running
+// finishes. RunNow still runs: its caller asked for it explicitly.
+func (s *rebuildScheduler) Stop() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopped = true
+	s.pending = false
+	s.stopTimerLocked()
+	s.token++
 }

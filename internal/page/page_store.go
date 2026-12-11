@@ -11,10 +11,13 @@ type PageStore struct {
 	handlers map[string]PageHandler
 	log      logr.Logger
 	mu       sync.RWMutex
-	onUpdate func()
+	// onUpdate is called, with mu released, after a change to what the
+	// store holds. immediate: the change can narrow access, so the host
+	// must rebuild before the caller returns.
+	onUpdate func(immediate bool)
 }
 
-func NewPageStore(host string, onUpdate func(), log logr.Logger) *PageStore {
+func NewPageStore(host string, onUpdate func(immediate bool), log logr.Logger) *PageStore {
 	return &PageStore{
 		handlers: map[string]PageHandler{},
 		onUpdate: onUpdate,
@@ -39,7 +42,8 @@ func (s *PageStore) Delete(name string) {
 	delete(s.handlers, name)
 	s.mu.Unlock()
 	if s.onUpdate != nil {
-		s.onUpdate()
+		// A removed page must stop serving at once (#325 quad).
+		s.onUpdate(true)
 	}
 }
 
@@ -68,24 +72,35 @@ func (s *PageStore) Set(handler PageHandler) {
 	// A reconcile woken by a KDexInternalHost status write hands back the
 	// handler already stored. Keep the stored one (it carries the
 	// ParsedRequirements the last rebuild set) and do not ask for a rebuild
-	// (kdex-tech/host-manager#325).
-	if old, ok := s.handlers[handler.Name]; ok && old.SameInput(handler) {
+	// (#325).
+	old, ok := s.handlers[handler.Name]
+	if ok && old.SameInput(handler) {
 		s.mu.Unlock()
 		return
 	}
 	s.handlers[handler.Name] = handler
 	s.mu.Unlock()
 	if s.onUpdate != nil {
-		s.onUpdate()
+		// A change that can narrow access asks for an immediate rebuild
+		// (#325 quad); an addition or a content change for a debounced one.
+		s.onUpdate(ok && old.NarrowsAccess(handler))
 	}
 }
 
-func (s *PageStore) UpdateParsedRequirements(name string, parsed entitlements.ParsedRequirements) {
-	s.log.V(3).Info("update parsed requirements", "name", name)
+// UpdateParsedRequirementsBatch writes back the parses a mux rebuild made,
+// by page name, in one lock hold. A page the store no longer holds is
+// skipped.
+func (s *PageStore) UpdateParsedRequirementsBatch(parsed map[string]*entitlements.ParsedRequirements) {
+	if len(parsed) == 0 {
+		return
+	}
+	s.log.V(3).Info("update parsed requirements", "pages", len(parsed))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if handler, ok := s.handlers[name]; ok {
-		handler.ParsedRequirements = &parsed
-		s.handlers[name] = handler
+	for name, p := range parsed {
+		if handler, ok := s.handlers[name]; ok {
+			handler.ParsedRequirements = p
+			s.handlers[name] = handler
+		}
 	}
 }

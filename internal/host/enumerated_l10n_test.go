@@ -31,10 +31,17 @@ import (
 // registration directly via registerPageForTest.
 func newTestHostHandler(t *testing.T, defaultLang string, langs []string) *HostHandler {
 	t.Helper()
+	return newTestHostHandlerOn(t, defaultLang, langs, realRebuildClock{})
+}
+
+// newTestHostHandlerOn is newTestHostHandler with its rebuild scheduler on
+// clock.
+func newTestHostHandlerOn(t *testing.T, defaultLang string, langs []string, clock rebuildClock) *HostHandler {
+	t.Helper()
 
 	cacheManager, err := cache.NewCacheManager("", "test-host", nil)
 	require.NoError(t, err)
-	hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
+	hh := newHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager, clock)
 	// Canonicalize defaultLang the same way SetHost does (see Fix 1 in
 	// host.go), since this helper is a stand-in for SetHost's assignment of
 	// hh.defaultLanguage -- a raw, non-canonical defaultLang here (e.g.

@@ -82,9 +82,9 @@ func (hh *HostHandler) computeOAuth2ProtectedResources(c *functionCache) map[str
 		} else {
 			fnOps = hh.functionOpsLocked(fn)
 		}
-		for p := range fn.Spec.API.Paths {
+		for _, ops := range fnOps {
 			for _, m := range httpMethods {
-				op := fnOps[p][m]
+				op := ops[m]
 				if op == nil || op.Security == nil {
 					continue
 				}

@@ -92,6 +92,12 @@ type functionCache struct {
 
 // pathsIdentity returns the identity of a spec.api.paths map: copies of a
 // KDexFunction share it, an informer's fresh copy does not.
+//
+// The address is only a sound identity while the map is alive: a freed
+// map's address can be reused by a new one. It is, for as long as it is
+// compared: functionCache.functions holds the very KDexFunctions the cache
+// was built from, and so their paths maps, until a SetHost replaces the
+// whole cache.
 func pathsIdentity(paths map[string]kdexv1alpha1.PathItem) uintptr {
 	if paths == nil {
 		return 0
@@ -126,7 +132,7 @@ func (hh *HostHandler) buildFunctionCacheLocked(prev *functionCache) *functionCa
 		fn := &hh.functions[i]
 		key := functionKey(fn)
 		pf := &parsedFunction{uid: fn.UID, generation: fn.Generation, paths: pathsIdentity(fn.Spec.API.Paths)}
-		if old := prev.lookupByName(key); old != nil && fn.Generation != 0 && old.uid == fn.UID && old.generation == fn.Generation {
+		if old := prev.lookupByName(key); old != nil && fn.Generation != 0 && old.sameGeneration(fn) {
 			pf.ops = old.ops
 		} else {
 			pf.ops = hh.parseFunctionOps(fn)
@@ -135,6 +141,14 @@ func (hh *HostHandler) buildFunctionCacheLocked(prev *functionCache) *functionCa
 	}
 	c.oauth2 = hh.computeOAuth2ProtectedResources(c)
 	return c
+}
+
+// sameGeneration reports whether pf was parsed from the object and spec
+// generation fn is: the same uid and metadata.generation. SetHost reuses a
+// parse on that alone when the generation is non-zero; a lookup also
+// requires the same paths map.
+func (pf *parsedFunction) sameGeneration(fn *kdexv1alpha1.KDexFunction) bool {
+	return pf.uid == fn.UID && pf.generation == fn.Generation
 }
 
 func (c *functionCache) lookupByName(key string) *parsedFunction {
@@ -155,7 +169,7 @@ func (c *functionCache) validForLocked(hh *HostHandler) bool {
 // function the cache was not built for). Caller must hold hh.mu.
 func (hh *HostHandler) functionOpsLocked(fn *kdexv1alpha1.KDexFunction) functionOps {
 	if pf := hh.fnCache.lookupByName(functionKey(fn)); pf != nil &&
-		pf.paths == pathsIdentity(fn.Spec.API.Paths) && pf.uid == fn.UID && pf.generation == fn.Generation {
+		pf.paths == pathsIdentity(fn.Spec.API.Paths) && pf.sameGeneration(fn) {
 		return pf.ops
 	}
 	return hh.parseFunctionOps(fn)

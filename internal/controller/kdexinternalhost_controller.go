@@ -2312,12 +2312,13 @@ type resolvedBackend struct {
 //
 // On a cold start the host reconcile usually runs before the utility page
 // reconciles register their handlers, and it used to wait out the full
-// RequeueDelay (15 s): most of the 15-20 s before a restarted pod went
-// ready (#325). A shorter requeue is the smaller of the two fixes: the
-// other, enqueueing the host when a handler registers, needs a channel
-// source from the host handler into this controller. The fast retry only
-// applies until the host first loads (a later missing page is a change to
-// wait out, as before), and only for warmupWindow, so a utility page that
+// RequeueDelay (--requeue-delay-seconds, 15 s by default): most of the
+// 15-20 s before a restarted pod went ready (#325). A shorter requeue is the
+// smaller of the two fixes: the other, enqueueing the host when a handler
+// registers, needs a channel source from the host handler into this
+// controller. The fast retry only applies until the host first loads (a
+// later missing page is a change to wait out, as before), and only for
+// warmupWindow since the first warm-up reconcile, so a utility page that
 // never registers (a broken reference) does not keep the host reconciling
 // every second for good. Each retry reads only the informer cache, and an
 // unchanged status is not written.
@@ -2328,8 +2329,8 @@ const (
 
 // warmupRequeue returns the requeue for a reconcile that found the host
 // handler warming up: warmupRequeueDelay while the host has not loaded and
-// this process has been waiting for less than warmupWindow, RequeueDelay
-// otherwise.
+// less than warmupWindow has passed since this process's first warm-up
+// reconcile, RequeueDelay otherwise.
 func (r *KDexInternalHostReconciler) warmupRequeue() time.Duration {
 	if r.HostHandler.HasHost() {
 		return r.RequeueDelay

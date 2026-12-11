@@ -31,15 +31,19 @@ func (p *PageHandler) CacheKey(l language.Tag) string {
 
 // SameInput reports whether o would build the same routes and render the
 // same pages as p, so a store holding p need not take o, nor rebuild the
-// host's mux for it (kdex-tech/host-manager#325).
+// host's mux for it (#325).
 //
 // Every field is compared except:
 //   - ParsedRequirements, which the mux rebuild derives and writes back
-//     (PageStore.UpdateParsedRequirements);
+//     (PageStore.UpdateParsedRequirementsBatch);
 //   - Status, of which only what Checksum reads (observedGeneration and the
 //     reference generations in attributes) is compared. Its conditions and
 //     their timestamps change on every reconcile and feed no route or
-//     render.
+//     render. A reader of the stored handler's conditions would see the
+//     ones it was stored with; nothing reads them today.
+//
+// TestPageHandler_FieldsAreAccountedFor trips when a field is added, so a
+// new field is weighed here and in NarrowsAccess.
 func (p PageHandler) SameInput(o PageHandler) bool {
 	if (p.Status == nil) != (o.Status == nil) || p.Checksum() != o.Checksum() {
 		return false
@@ -48,6 +52,24 @@ func (p PageHandler) SameInput(o PageHandler) bool {
 	p.Status, o.Status = nil, nil
 	p.checksum, o.checksum = "", ""
 	return reflect.DeepEqual(p, o)
+}
+
+// NarrowsAccess reports whether replacing p with o can narrow who reaches
+// what: its security, its basePath or patternPath, or its mode (a rewrite
+// target, a mime type) moved, or its spec appeared or vanished. Such a
+// change must reach the mux before the reconcile returns, not after the
+// rebuild debounce: until then the old route and gate keep serving (#325
+// quad). It errs towards true; an addition or a content-only change is
+// false.
+func (p PageHandler) NarrowsAccess(o PageHandler) bool {
+	if p.Page == nil || o.Page == nil {
+		return p.Page != o.Page
+	}
+	a, b := p.Page, o.Page
+	return !reflect.DeepEqual(a.Security, b.Security) ||
+		a.Paths != b.Paths ||
+		a.MimeType != b.MimeType ||
+		!reflect.DeepEqual(a.Rewrite, b.Rewrite)
 }
 
 func (p *PageHandler) Checksum() string {

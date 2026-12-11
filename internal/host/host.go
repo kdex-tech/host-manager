@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -48,6 +49,7 @@ func (hh *HostHandler) AddOrUpdateTranslation(name string, translation *kdexv1al
 		return
 	}
 	hh.translationResources[name] = *translation
+	hh.translationsVersion++
 	hh.mu.Unlock()
 	hh.requestRebuild()
 }
@@ -69,13 +71,14 @@ func (hh *HostHandler) AddOrUpdateUtilityPage(ph page.PageHandler) {
 	hh.mu.Lock()
 	// Unchanged (see PageHandler.SameInput): keep the stored handler and
 	// skip the rebuild (#325).
-	if old, ok := hh.utilityPages[ph.UtilityPage.Type]; ok && old.SameInput(ph) {
+	old, ok := hh.utilityPages[ph.UtilityPage.Type]
+	if ok && old.SameInput(ph) {
 		hh.mu.Unlock()
 		return
 	}
 	hh.utilityPages[ph.UtilityPage.Type] = ph
 	hh.mu.Unlock()
-	hh.requestRebuild()
+	hh.storeChanged(ok && old.NarrowsAccess(ph))
 }
 
 func (hh *HostHandler) FootScriptToHTML(handler page.PageHandler) string {
@@ -242,15 +245,22 @@ func (in hostRenderInputs) digests() (text, html string) {
 }
 
 // refreshRenderDigestsLocked recomputes hh.textDigest and hh.renderDigest
-// from the current hh.* state. SetHost (host inputs) and RebuildMux (the
-// translations) each call it after publishing their inputs. Caller holds
+// from the current hh.* state. SetHost calls it after publishing its inputs;
+// RebuildMux computes the same digests for its new translations
+// (renderInputsLocked) before it publishes anything. Caller holds
 // hh.mu.Lock.
 func (hh *HostHandler) refreshRenderDigestsLocked() {
+	hh.textDigest, hh.renderDigest = hh.renderInputsLocked(&hh.Translations).digests()
+}
+
+// renderInputsLocked is hostRenderInputs for the current hh.* state with
+// translations as the catalog. Caller holds hh.mu.
+func (hh *HostHandler) renderInputsLocked(translations *Translations) hostRenderInputs {
 	in := hostRenderInputs{
 		BrandName:                  hh.getBrandName(),
 		Organization:               hh.getOrganization(),
 		DefaultLanguage:            hh.defaultLanguage,
-		Translations:               hh.Translations.Digest(),
+		Translations:               translations.Digest(),
 		Importmap:                  hh.importmap,
 		HostScopePackageReferences: hh.hostScopePackageReferences,
 		Scripts:                    hh.scripts,
@@ -259,7 +269,7 @@ func (hh *HostHandler) refreshRenderDigestsLocked() {
 	if hh.host != nil {
 		in.HostAssets = hh.host.Assets
 	}
-	hh.textDigest, hh.renderDigest = in.digests()
+	return in
 }
 
 func (hh *HostHandler) GetStatus() HostStatus {
@@ -283,6 +293,28 @@ func (hh *HostHandler) GetStatus() HostStatus {
 	}
 
 	return HostStatusInitializing
+}
+
+// SetStatus publishes the host status the reconcile settled on. It keeps a
+// copy, as SetHost does: the reconciler goes on editing its own
+// internalHost.Status, and the handler reads its status under hh.mu from
+// the readiness probe and every request. Sharing the pointer was a data
+// race, and let GetStatus see Ready before the reconcile had finished
+// (#325).
+func (hh *HostHandler) SetStatus(status *kdexv1alpha1.KDexObjectStatus) {
+	copied := status.DeepCopy()
+	hh.mu.Lock()
+	defer hh.mu.Unlock()
+	hh.status = copied
+}
+
+// HasHost reports whether SetHost has installed a host yet. The
+// KDexInternalHost reconciler's warmupRequeue retries fast only until it
+// does.
+func (hh *HostHandler) HasHost() bool {
+	hh.mu.RLock()
+	defer hh.mu.RUnlock()
+	return hh.host != nil
 }
 
 func (hh *HostHandler) GetUtilityPageHandler(name kdexv1alpha1.KDexUtilityPageType) page.PageHandler {
@@ -519,10 +551,15 @@ func (hh *HostHandler) MetaToString(handler page.PageHandler, l language.Tag) st
 // kdex-tech/host-manager#26) auto-releases the lock instead of orphaning
 // it and deadlocking subsequent reconciles.
 type rebuildSnapshot struct {
-	translations     *Translations
-	registeredPaths  map[string]ko.PathInfo
-	mux              *http.ServeMux
-	functionHandlers map[string]*KDexFunctionHandler
+	translations *Translations
+	// builtTranslations and pageRequirements are what the next rebuild
+	// reuses: the catalog with the inputs it was built from, and each
+	// page's parse with its inputs. Published with everything else.
+	builtTranslations *builtTranslations
+	pageRequirements  map[string]pageRequirementsEntry
+	registeredPaths   map[string]ko.PathInfo
+	mux               *http.ServeMux
+	functionHandlers  map[string]*KDexFunctionHandler
 	// hasFunctionHandlers distinguishes the empty-set case (overwrite
 	// hh.functionHandlers with the empty map) from the not-ready case
 	// (don't touch hh.functionHandlers at all).
@@ -561,46 +598,66 @@ func newPageIndex(pages []page.PageHandler) pageIndex {
 	return idx
 }
 
+// errNoHostYet is rebuildMuxSnapshot's answer before the first SetHost:
+// nothing to build, which is not a failed rebuild.
+var errNoHostYet = errors.New("no host set yet")
+
 // requestRebuild asks for a debounced mux rebuild (rebuildScheduler, #325).
-// It is what every store setter calls: a page, utility page or translation
-// change reaches the mux within rebuildQuiet of the last change, at most
-// rebuildMaxWait after the first, instead of each change running its own
-// full rebuild. A HostHandler not built by NewHostHandler (a test fixture
-// literal) has no scheduler and rebuilds synchronously.
+// It is what a store setter calls for a change that adds or re-renders: a
+// page, utility page or translation change reaches the mux within
+// rebuildQuiet of the last change, at most rebuildMaxWait after the first,
+// instead of each change running its own full rebuild. A change that can
+// narrow access calls RebuildMux instead (storeChanged).
 func (hh *HostHandler) requestRebuild() {
-	if hh.rebuilds == nil {
-		hh.rebuildMuxNow()
-		return
-	}
 	hh.rebuilds.Request()
 }
 
-// FlushRebuild runs a pending debounced rebuild now, so the mux reflects
-// every store change made so far. Tests use it where they used to rely on
-// a store setter rebuilding synchronously.
-func (hh *HostHandler) FlushRebuild() {
-	if hh.rebuilds != nil {
-		hh.rebuilds.Flush()
+// storeChanged is what a store setter calls once it has changed what it
+// stores, with hh.mu released. A change that can narrow access (immediate)
+// publishes before the setter returns: a removed page, utility page or
+// translation, or a page whose security, basePath or mode moved, must not
+// keep serving its old route or gate for the debounce window (#325 quad).
+// Anything else is debounced.
+func (hh *HostHandler) storeChanged(immediate bool) {
+	if immediate {
+		hh.RebuildMux()
+		return
 	}
+	hh.requestRebuild()
 }
 
-// rebuildSettled reports that no mux rebuild is pending or running.
+// FlushRebuild runs a pending debounced rebuild now, so the mux reflects
+// every store change made so far. Tests use it after a store setter, where
+// they used to rely on the setter rebuilding synchronously. A test that
+// assigns hh fields directly has nothing pending: it uses RebuildMux, which
+// always rebuilds.
+func (hh *HostHandler) FlushRebuild() {
+	hh.rebuilds.Flush()
+}
+
+// rebuildSettled reports that no mux rebuild is pending or running, and the
+// last one did not fail.
 func (hh *HostHandler) rebuildSettled() bool {
-	return hh.rebuilds == nil || hh.rebuilds.Settled()
+	return hh.rebuilds.Settled()
 }
 
-// useRebuildClock replaces the rebuild scheduler with one on clock. Tests
-// only, before the handler is shared.
-func (hh *HostHandler) useRebuildClock(clock rebuildClock) {
-	hh.rebuilds = hh.newRebuildScheduler(clock)
+// StopRebuilds stops the rebuild scheduler: a pending debounced rebuild is
+// dropped, and none runs after the manager has stopped.
+func (hh *HostHandler) StopRebuilds() {
+	hh.rebuilds.Stop()
 }
 
-// newRebuildScheduler builds hh's rebuild scheduler on clock, reporting a
-// panic recovered from a debounced rebuild in hh's log.
-func (hh *HostHandler) newRebuildScheduler(clock rebuildClock) *rebuildScheduler {
+// schedulerOn builds hh's rebuild scheduler on clock. A panic recovered from
+// a debounced rebuild and every failed rebuild are logged at Error, the
+// latter with the running failure count; the scheduler retries it.
+func (hh *HostHandler) schedulerOn(clock rebuildClock) *rebuildScheduler {
 	s := newRebuildScheduler(clock, hh.rebuildMuxNow)
 	s.onPanic = func(r any) {
 		hh.log.Error(fmt.Errorf("%v", r), "debounced mux rebuild panicked; the mux keeps its previous routes")
+	}
+	s.onFailure = func(failures uint64, retryIn time.Duration) {
+		hh.log.Error(nil, "mux rebuild failed; the mux keeps its previous routes until a retry succeeds",
+			"failures", failures, "retryIn", retryIn.String())
 	}
 	return s
 }
@@ -609,30 +666,38 @@ func (hh *HostHandler) newRebuildScheduler(clock rebuildClock) *rebuildScheduler
 // debounced request and waiting for a rebuild already running. SetHost
 // calls it: the host-level publish must be on the mux when SetHost returns,
 // because the reconcile reads RouteCollisions right after and readiness
-// (#290, #325) and #323 depend on it.
+// (#290, #325) and #323 depend on it. So does every store change that can
+// narrow access (storeChanged).
 func (hh *HostHandler) RebuildMux() {
-	if hh.rebuilds == nil {
-		hh.rebuildMuxNow()
-		return
-	}
 	hh.rebuilds.RunNow()
 }
 
-// rebuildMuxNow is the rebuild itself. Only the scheduler, and RebuildMux /
-// requestRebuild on a handler without one, call it.
-func (hh *HostHandler) rebuildMuxNow() {
+// rebuildMuxNow is the rebuild itself; only the scheduler calls it. It
+// reports false when it could not build a snapshot although a host is set,
+// so the scheduler retries. Before the first SetHost there is nothing to
+// build, which is not a failure.
+//
+// Everything is computed before anything is assigned (#325 quad): a panic
+// part-way through the publish would otherwise leave, say, new translations
+// paired with the old mux.
+func (hh *HostHandler) rebuildMuxNow() bool {
 	hh.log.V(3).Info("rebuilding mux")
 
-	snap, ok := hh.rebuildMuxSnapshot()
-	if !ok {
-		return
+	snap, err := hh.rebuildMuxSnapshot()
+	if err != nil {
+		return errors.Is(err, errNoHostYet)
 	}
 
 	hh.mu.Lock()
 	defer hh.mu.Unlock()
+	textDigest, renderDigest := hh.renderInputsLocked(snap.translations).digests()
+	paths := hh.prepareRegisteredPathsLocked(snap.registeredPaths)
+
 	hh.Translations = *snap.translations
-	hh.refreshRenderDigestsLocked()
-	hh.publishRegisteredPathsLocked(snap.registeredPaths)
+	hh.builtTranslations = snap.builtTranslations
+	hh.pageRequirementsCache = snap.pageRequirements
+	hh.textDigest, hh.renderDigest = textDigest, renderDigest
+	hh.applyRegisteredPathsLocked(paths)
 	hh.Mux = snap.mux
 	hh.routeCollisions = snap.routeCollisions
 	hh.pageSetDigest = snap.pageSetDigest
@@ -640,17 +705,40 @@ func (hh *HostHandler) rebuildMuxNow() {
 	if snap.hasFunctionHandlers {
 		hh.functionHandlers = snap.functionHandlers
 	}
+	return true
 }
 
-// publishRegisteredPathsLocked publishes a rebuild's registered paths. It is
-// the one place hh.registeredPaths is replaced in production, so it is where
+// publishRegisteredPathsLocked publishes a rebuild's registered paths. It and
+// rebuildMuxNow (through prepare and apply) are the only places
+// hh.registeredPaths is replaced in production, so prepare is where
 // everything derived from them (publishedSet: the catalog's declared set and
 // the listing index) is computed, once, for the new generation. Caller holds
 // hh.mu.Lock.
 func (hh *HostHandler) publishRegisteredPathsLocked(paths map[string]ko.PathInfo) {
-	hh.registeredPaths = paths
-	hh.registeredPathsGen++
-	hh.published = derivePublished(paths, hh.registeredPathsGen)
+	hh.applyRegisteredPathsLocked(hh.prepareRegisteredPathsLocked(paths))
+}
+
+// registeredPathsPublish is a generation of registered paths with what is
+// derived from them, computed but not yet published.
+type registeredPathsPublish struct {
+	paths     map[string]ko.PathInfo
+	gen       uint64
+	published *publishedSet
+}
+
+// prepareRegisteredPathsLocked derives the next generation from paths
+// without publishing it. Caller holds hh.mu.
+func (hh *HostHandler) prepareRegisteredPathsLocked(paths map[string]ko.PathInfo) registeredPathsPublish {
+	gen := hh.registeredPathsGen + 1
+	return registeredPathsPublish{paths: paths, gen: gen, published: derivePublished(paths, gen)}
+}
+
+// applyRegisteredPathsLocked publishes a prepared generation. It only
+// assigns. Caller holds hh.mu.Lock.
+func (hh *HostHandler) applyRegisteredPathsLocked(p registeredPathsPublish) {
+	hh.registeredPaths = p.paths
+	hh.registeredPathsGen = p.gen
+	hh.published = p.published
 }
 
 // routeOwner identifies the page that claimed a route pattern: name is the
@@ -802,28 +890,24 @@ func handleRecovered(mux *http.ServeMux, pattern string, handler http.Handler) (
 // single defer'd RLock. A panic anywhere inside (most plausibly inside
 // authChecker.ParseRequirements) unwinds through the defer and releases
 // the lock cleanly. See kdex-tech/host-manager#26.
-func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, bool) {
+//
+// errNoHostYet means there is nothing to build before the first SetHost;
+// any other error is a failed build.
+func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, error) {
 	hh.mu.RLock()
 	defer hh.mu.RUnlock()
 
 	if hh.host == nil {
-		return rebuildSnapshot{}, false
+		return rebuildSnapshot{}, errNoHostYet
 	}
 
 	defaultLanguageResource := hh.defaultLanguage
-	translationResources := maps.Clone(hh.translationResources)
-
-	translationOrder := slices.Clone(hh.translationOrder)
-
-	newTranslations, err := NewTranslations(defaultLanguageResource, translationResources, translationOrder)
+	built, err := hh.translationsLocked()
 	if err != nil {
 		hh.log.Error(err, "failed to rebuild translations")
-		return rebuildSnapshot{}, false
+		return rebuildSnapshot{}, err
 	}
-	for _, s := range newTranslations.Skipped() {
-		hh.log.Error(s.Err, "skipping translation value that does not compile; the key falls back as if absent",
-			"translation", s.Translation, "lang", s.Lang, "key", s.Key)
-	}
+	newTranslations := built.translations
 
 	registeredPaths := map[string]ko.PathInfo{}
 	maps.Copy(registeredPaths, hh.pathsCollectedInReconcile)
@@ -846,14 +930,21 @@ func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, bool) {
 			mux.Handle("GET /"+lang.String()+"/{$}", handler)
 		}
 		return rebuildSnapshot{
-			translations:    newTranslations,
-			registeredPaths: registeredPaths,
-			mux:             mux,
-		}, true
+			translations:      newTranslations,
+			builtTranslations: built,
+			registeredPaths:   registeredPaths,
+			mux:               mux,
+		}, nil
 	}
 
 	renderedPages := map[string]pageRender{}
 	treePages := make([]page.PageHandler, 0, len(pageHandlers))
+	// Each page's requirements are parsed only when they, or the checker,
+	// changed since the last rebuild (pageRequirementsEntry); the parses
+	// that changed go back to the store in one lock hold.
+	checker := authCheckerToken(hh.authChecker)
+	pageReqs := make(map[string]pageRequirementsEntry, len(pageHandlers))
+	parsedUpdates := map[string]*entitlements.ParsedRequirements{}
 	// Name order, so that when two pages claim one basePath the same one
 	// wins on every rebuild and every replica, and the tree describes the
 	// page the route serves. Pages.List() iterates a map.
@@ -876,14 +967,22 @@ func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, bool) {
 		// RLock-release is the last line of defense if recovery is bypassed.
 		if hh.authChecker != nil {
 			reqs := hh.pageRequirements(&ph)
-			parsed := hh.parsePageRequirementsFailClosed(reqs, ph.Name, basePath)
-			hh.Pages.UpdateParsedRequirements(ph.Name, parsed)
-			ph.ParsedRequirements = &parsed // Also update the local copy used for rendering
+			entry, ok := hh.pageRequirementsCache[ph.Name]
+			if !ok || !entry.parsedFrom(checker, reqs) {
+				parsed := hh.parsePageRequirementsFailClosed(reqs, ph.Name, basePath)
+				entry = pageRequirementsEntry{checker: checker, reqs: cloneSecurityRequirements(reqs), parsed: &parsed}
+			}
+			pageReqs[ph.Name] = entry
+			if ph.ParsedRequirements != entry.parsed {
+				parsedUpdates[ph.Name] = entry.parsed
+			}
+			ph.ParsedRequirements = entry.parsed // Also update the local copy used for rendering
 		}
 
 		renderedPages[basePath] = pageRender{ph: ph}
 		treePages = append(treePages, ph)
 	}
+	hh.Pages.UpdateParsedRequirementsBatch(parsedUpdates)
 	tree := newPageIndex(treePages)
 	hh.logLabelCollisions(tree)
 
@@ -966,6 +1065,8 @@ func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, bool) {
 
 	return rebuildSnapshot{
 		translations:        newTranslations,
+		builtTranslations:   built,
+		pageRequirements:    pageReqs,
 		registeredPaths:     registeredPaths,
 		mux:                 mux,
 		functionHandlers:    actualHandlers,
@@ -973,7 +1074,7 @@ func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, bool) {
 		routeCollisions:     routes.collisions,
 		tree:                tree,
 		pageSetDigest:       hh.computePageSetDigest(tree),
-	}, true
+	}, nil
 }
 
 // logLabelCollisions logs, once per rebuild, each set of sibling pages that
@@ -1087,25 +1188,33 @@ func (hh *HostHandler) computePageSetDigest(tree pageIndex) string {
 	return hex.EncodeToString(h[:8])
 }
 
-// RemovePage drops a page. PageStore.Delete asks for the rebuild, and only
-// when the page was there. It must not run under hh.mu: the store's
-// rebuild request may run a rebuild, which takes hh.mu.RLock.
+// RemovePage drops a page, and rebuilds at once when it was there: a removed
+// page must stop serving before the reconcile returns (#325 quad). The page
+// controller calls it, so the delete is logged here, as its siblings log
+// theirs. Do not hold hh.mu while calling it: the rebuild takes hh.mu.
 func (hh *HostHandler) RemovePage(name string) {
 	hh.log.V(1).Info("delete page", "name", name)
 	hh.Pages.Delete(name)
 }
 
+// RemoveTranslation drops a translation, and rebuilds at once when it was
+// there, so every removal publishes the same way (#325 quad).
 func (hh *HostHandler) RemoveTranslation(name string) {
 	hh.log.V(1).Info("delete translation", "translation", name)
 	hh.mu.Lock()
 	_, ok := hh.translationResources[name]
-	delete(hh.translationResources, name)
+	if ok {
+		delete(hh.translationResources, name)
+		hh.translationsVersion++
+	}
 	hh.mu.Unlock()
 	if ok {
-		hh.requestRebuild()
+		hh.storeChanged(true)
 	}
 }
 
+// RemoveUtilityPage drops a utility page, and rebuilds at once when it was
+// there (#325 quad).
 func (hh *HostHandler) RemoveUtilityPage(name string) {
 	hh.log.V(1).Info("delete utility page", "name", name)
 	hh.mu.Lock()
@@ -1119,7 +1228,7 @@ func (hh *HostHandler) RemoveUtilityPage(name string) {
 	}
 	hh.mu.Unlock()
 	if removed {
-		hh.requestRebuild()
+		hh.storeChanged(true)
 	}
 }
 

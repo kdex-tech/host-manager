@@ -108,7 +108,7 @@ func (r *KDexPageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		}
 
 		if meta.IsStatusConditionFalse(page.Status.Conditions, string(kdexv1alpha1.ConditionTypeReady)) {
-			r.HostHandler.Pages.Delete(page.Name)
+			r.HostHandler.RemovePage(page.Name)
 		}
 
 		log.V(3).Info("status", "status", page.Status, "err", err, "res", res)
@@ -129,7 +129,7 @@ func (r *KDexPageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		}
 	} else {
 		if controllerutil.ContainsFinalizer(&page, internal.PAGE_FINALIZER) {
-			r.HostHandler.Pages.Delete(page.Name)
+			r.HostHandler.RemovePage(page.Name)
 
 			controllerutil.RemoveFinalizer(&page, internal.PAGE_FINALIZER)
 			if err := r.Update(ctx, &page); err != nil {

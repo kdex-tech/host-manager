@@ -546,6 +546,9 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+	// The manager has stopped: no reconcile asks for a rebuild any more,
+	// and a debounced one still pending must not run after it (#325 quad).
+	hostHandler.StopRebuilds()
 	// mgr.Start returned because stopMgr ran, after serveErr was set. A web
 	// server that died on its own takes the pod down with it, but must not
 	// look like a clean stop.
@@ -664,12 +667,12 @@ const managerStopTimeout = 10 * time.Second
 //
 // Liveness is a ping. Readiness is the host's bounded load gate
 // (HostHandler.ReadinessCheck): not ready until the host has loaded and no mux
-// rebuild is pending (#325), or until --readiness-timeout has passed
-// regardless. An ungated probe moved traffic to
-// a pod that 404ed every route until its first reconcile; an unbounded gate
-// on a host that cannot load (one broken page, a reference the new
-// referenceNamespaces refuses) would leave the old and new pods reconciling
-// side by side indefinitely, with LeaderElection off (#290).
+// rebuild is pending or failed (#325), or until --readiness-timeout has
+// passed regardless. An ungated probe moved traffic to a pod that 404ed every
+// route until its first reconcile; an unbounded gate on a host that cannot
+// load (one broken page, a reference the new referenceNamespaces refuses)
+// would leave the old and new pods reconciling side by side indefinitely,
+// with LeaderElection off (#290).
 func addProbes(mgr ctrl.Manager, ready healthz.Checker) error {
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return err
