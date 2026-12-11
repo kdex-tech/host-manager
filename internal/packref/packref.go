@@ -32,7 +32,7 @@ type PackRef struct {
 	Scheme           *runtime.Scheme
 }
 
-// imageBuiltForCurrentGeneration reports whether status already records a
+// ImageBuiltForCurrentGeneration reports whether status already records a
 // packages image (and importmap) for the IPR's current generation. The
 // recorded image is written by the controller as
 // "<registry>/<name>/packages:<generation>@<digest>" on a successful build, so
@@ -44,7 +44,11 @@ type PackRef struct {
 // recorded as the digest, and a bare tag-prefix check counted that as built
 // forever. Treating it as unbuilt makes the corrupt value self-heal by
 // rebuilding. See kdex-tech/host-manager#301.
-func (p *PackRef) imageBuiltForCurrentGeneration(ipr *kdexv1alpha1.KDexInternalPackageReferences) bool {
+//
+// The IPR reconciler asks it too, before harvesting a Succeeded Job of the
+// current generation: a recorded image means the Job was already harvested,
+// even when its pods are gone. See kdex-tech/host-manager#323.
+func ImageBuiltForCurrentGeneration(ipr *kdexv1alpha1.KDexInternalPackageReferences) bool {
 	if ipr.Status.Attributes == nil {
 		return false
 	}
@@ -88,7 +92,7 @@ func (p *PackRef) GetOrCreatePackRefJob(ctx context.Context, ipr *kdexv1alpha1.K
 	// non-reproducible digests) needlessly rolls the packages Deployment. A
 	// real generation bump changes the recorded tag, so this only suppresses
 	// rebuilds of an unchanged generation. See kdex-tech/host-manager#111.
-	if p.imageBuiltForCurrentGeneration(ipr) {
+	if ImageBuiltForCurrentGeneration(ipr) {
 		return nil, nil
 	}
 

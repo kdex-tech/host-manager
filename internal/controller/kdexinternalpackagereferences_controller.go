@@ -243,25 +243,27 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 	// just GC superseded prior-gen Jobs and report Ready. See
 	// kdex-tech/host-manager#111.
 	if job == nil {
-		resetBadOutputRebuilds(ipr.Status.Attributes)
-		if err := r.cleanupJobs(ctx, &ipr); err != nil {
-			return ctrl.Result{}, err
-		}
-		kdexv1alpha1.SetConditions(
-			&ipr.Status.Conditions,
-			kdexv1alpha1.ConditionStatuses{
-				Degraded:    metav1.ConditionFalse,
-				Progressing: metav1.ConditionFalse,
-				Ready:       metav1.ConditionTrue,
-			},
-			kdexv1alpha1.ConditionReasonReconcileSuccess,
-			"Reconciliation successful, package image already built for current generation",
-		)
-		log.V(2).Info("package image already built for current generation, skipping rebuild", "image", ipr.Status.Attributes["image"])
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.alreadyBuilt(ctx, &ipr)
 	}
 
-	switch state, terminalMsg := classifyPackRefJob(job); state {
+	state, terminalMsg := classifyPackRefJob(job)
+
+	// A Succeeded Job of the current generation whose image is already
+	// recorded in status was already harvested: there is nothing to read
+	// from its pods, which may be long gone (pod GC, a node replacement).
+	// Harvesting it anyway found no Succeeded pod and took the rebuild path,
+	// flipping the IPR Degraded/Ready=False for one pass on every controller
+	// restart; the next pass found no Job and went Ready again. That blip
+	// was enough for the outgoing replica's KDexInternalHost reconcile to
+	// write a stale PackagesReady=False that stuck. The recorded image
+	// already passed the #161 pin verification, so it is not re-verified. A
+	// real generation bump changes the recorded tag, so a genuine new build
+	// still harvests. See kdex-tech/host-manager#323.
+	if state == packRefJobSucceeded && packref.ImageBuiltForCurrentGeneration(&ipr) {
+		return ctrl.Result{}, r.alreadyBuilt(ctx, &ipr)
+	}
+
+	switch state {
 	case packRefJobTerminalFailed:
 		// BackoffLimit exhausted (or JobFailed flipped True for any
 		// other reason). Mark Degraded but DO NOT delete the Job —
@@ -382,6 +384,30 @@ func (r *KDexInternalPackageReferencesReconciler) Reconcile(ctx context.Context,
 	log.V(1).Info("package image ready", "job", job.Name)
 
 	return ctrl.Result{}, nil
+}
+
+// alreadyBuilt reports the IPR Ready when the image for its current
+// generation is already recorded in status: either the Job object is gone
+// (#111) or it was already harvested (#323). Nothing is rebuilt; only
+// superseded prior-generation Jobs are GC'd. cleanupJobs keeps the current
+// generation's Job, as after any good harvest.
+func (r *KDexInternalPackageReferencesReconciler) alreadyBuilt(ctx context.Context, ipr *kdexv1alpha1.KDexInternalPackageReferences) error {
+	resetBadOutputRebuilds(ipr.Status.Attributes)
+	if err := r.cleanupJobs(ctx, ipr); err != nil {
+		return err
+	}
+	kdexv1alpha1.SetConditions(
+		&ipr.Status.Conditions,
+		kdexv1alpha1.ConditionStatuses{
+			Degraded:    metav1.ConditionFalse,
+			Progressing: metav1.ConditionFalse,
+			Ready:       metav1.ConditionTrue,
+		},
+		kdexv1alpha1.ConditionReasonReconcileSuccess,
+		"Reconciliation successful, package image already built for current generation",
+	)
+	logf.FromContext(ctx).V(2).Info("package image already built for current generation, skipping rebuild", "image", ipr.Status.Attributes["image"])
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
