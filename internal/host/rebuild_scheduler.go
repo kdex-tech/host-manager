@@ -57,6 +57,8 @@ type rebuildScheduler struct {
 	// replaced or stopped finds a different token and does nothing.
 	token   uint64
 	running bool
+	// onPanic reports a panic recovered from a debounced rebuild.
+	onPanic func(recovered any)
 }
 
 func newRebuildScheduler(clock rebuildClock, rebuild func()) *rebuildScheduler {
@@ -104,12 +106,24 @@ func (s *rebuildScheduler) stopTimerLocked() {
 // fire runs the pending rebuild when its timer is the armed one. When a
 // rebuild is already running it does nothing: the running one re-arms for
 // the requests that arrived meanwhile when it finishes.
+//
+// fire runs on the timer's own goroutine, where nothing recovers a panic: a
+// panic in the rebuild (ParseRequirements has panicked before, #26) would
+// take the whole process down, where the synchronous rebuild it replaces
+// panicked inside a reconcile that controller-runtime recovers. So it is
+// recovered here and reported through onPanic; the mux keeps its previous
+// snapshot, as it did then.
 func (s *rebuildScheduler) fire(token uint64) {
 	s.mu.Lock()
 	if token != s.token || !s.pending || s.running {
 		s.mu.Unlock()
 		return
 	}
+	defer func() {
+		if r := recover(); r != nil && s.onPanic != nil {
+			s.onPanic(r)
+		}
+	}()
 	s.runLocked()
 }
 

@@ -592,7 +592,17 @@ func (hh *HostHandler) rebuildSettled() bool {
 // useRebuildClock replaces the rebuild scheduler with one on clock. Tests
 // only, before the handler is shared.
 func (hh *HostHandler) useRebuildClock(clock rebuildClock) {
-	hh.rebuilds = newRebuildScheduler(clock, hh.rebuildMuxNow)
+	hh.rebuilds = hh.newRebuildScheduler(clock)
+}
+
+// newRebuildScheduler builds hh's rebuild scheduler on clock, reporting a
+// panic recovered from a debounced rebuild in hh's log.
+func (hh *HostHandler) newRebuildScheduler(clock rebuildClock) *rebuildScheduler {
+	s := newRebuildScheduler(clock, hh.rebuildMuxNow)
+	s.onPanic = func(r any) {
+		hh.log.Error(fmt.Errorf("%v", r), "debounced mux rebuild panicked; the mux keeps its previous routes")
+	}
+	return s
 }
 
 // RebuildMux rebuilds the mux now, synchronously, covering any pending

@@ -289,7 +289,7 @@ func NewHostHandler(c client.Client, name string, namespace string, log logr.Log
 	}
 
 	hh.Translations = *translations
-	hh.rebuilds = newRebuildScheduler(realRebuildClock{}, hh.rebuildMuxNow)
+	hh.rebuilds = hh.newRebuildScheduler(realRebuildClock{})
 	hh.Pages = page.NewPageStore(
 		name,
 		hh.requestRebuild,

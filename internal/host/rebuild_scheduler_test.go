@@ -203,6 +203,21 @@ func TestRebuildScheduler_PanicDoesNotWedge(t *testing.T) {
 	assert.True(t, s.Settled())
 }
 
+// A panic in a debounced rebuild runs on the timer's goroutine, where nothing
+// would recover it: it must not take the process down. It is recovered and
+// reported, and the scheduler stays usable.
+func TestRebuildScheduler_PanicInADebouncedRebuildIsRecovered(t *testing.T) {
+	clock := newFakeRebuildClock()
+	var recovered any
+	s := newRebuildScheduler(clock, func() { panic("boom") })
+	s.onPanic = func(r any) { recovered = r }
+
+	s.Request()
+	require.NotPanics(t, func() { clock.Advance(rebuildQuiet) })
+	assert.Equal(t, "boom", recovered)
+	assert.True(t, s.Settled())
+}
+
 // fakeRebuildHost is a host whose store setters' rebuilds run on a manual
 // clock. rebuilds() counts full rebuilds: each one publishes the registered
 // paths once (publishRegisteredPathsLocked).
