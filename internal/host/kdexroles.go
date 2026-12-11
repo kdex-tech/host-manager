@@ -48,10 +48,9 @@ func canReadRole(checker roleReadChecker, held entitlements.ParsedEntitlements, 
 // unified with the kdex-roles contract (the vocabulary the role service and
 // eum implement: roles:{key}:read|update|delete|assign), so a KDexRole and an
 // app's custom role share one key space: KDexRoles are the contract's
-// built-in, statically bound roles. The former kdexroles:<name>:read alias
-// admits nothing (#304). Bindings, whose subjects are user identifiers, are
-// not listed here: GET /-/rolebindings resolves subjects against them, gated
-// on the contract's role_assignments_read scope.
+// built-in, statically bound roles. Bindings, whose subjects are user
+// identifiers, are not listed here: GET /-/rolebindings resolves subjects
+// against them, gated on the contract's role_assignments_read scope.
 func (hh *HostHandler) kdexRolesHandler(mux *http.ServeMux, registeredPaths map[string]ko.PathInfo) {
 	if hh.authChecker == nil {
 		return // auth disabled: nothing to gate the listing on

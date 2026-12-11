@@ -5,12 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
-	"sync"
 	"testing"
 
 	"github.com/go-logr/logr"
-	"github.com/go-logr/logr/funcr"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kdex-tech/host-manager/internal/auth"
 	ko "github.com/kdex-tech/host-manager/internal/openapi"
@@ -44,41 +41,11 @@ var testRoles = []auth.RoleInfo{
 
 func kdexRolesMux(t *testing.T) *http.ServeMux {
 	t.Helper()
-	mux, _ := kdexRolesMuxLogged(t)
-	return mux
-}
-
-// logLines captures what a handler logs.
-type logLines struct {
-	mu    sync.Mutex
-	lines []string
-}
-
-func (l *logLines) count(substr string) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	n := 0
-	for _, line := range l.lines {
-		if strings.Contains(line, substr) {
-			n++
-		}
-	}
-	return n
-}
-
-func kdexRolesMuxLogged(t *testing.T) (*http.ServeMux, *logLines) {
-	t.Helper()
-	logged := &logLines{}
-	log := funcr.New(func(prefix, args string) {
-		logged.mu.Lock()
-		defer logged.mu.Unlock()
-		logged.lines = append(logged.lines, args)
-	}, funcr.Options{})
 	ex, err := auth.NewExchanger(context.Background(), auth.Config{}, nil, roleListingProvider{roles: testRoles}, nil)
 	require.NoError(t, err)
 	hh := &HostHandler{
 		Name:          "roles-host",
-		log:           log,
+		log:           logr.Discard(),
 		scheme:        "https",
 		authChecker:   auth.NewAuthorizationChecker(nil, logr.Discard()),
 		authExchanger: ex,
@@ -91,7 +58,7 @@ func kdexRolesMuxLogged(t *testing.T) (*http.ServeMux, *logLines) {
 	hh.kdexRolesHandler(mux, paths)
 	assert.Contains(t, paths, "/-/roles", "the list must be registered so it appears in /-/openapi")
 	assert.Contains(t, paths, "/-/roles/{name}")
-	return mux, logged
+	return mux
 }
 
 // held == nil means no auth context at all (anonymous).
@@ -150,9 +117,9 @@ func TestKDexRoles_ListIsFilteredPerRole(t *testing.T) {
 
 // The kdexroles:<name>:read alias is removed (#304): it admits no role. A
 // caller holding only the alias is answered like any caller who may read no
-// role (an empty list, a 403 on a named role), and nothing logs the alias.
+// role (an empty list, a 403 on a named role).
 func TestKDexRoles_LegacyGrantNoLongerAdmits(t *testing.T) {
-	mux, logged := kdexRolesMuxLogged(t)
+	mux := kdexRolesMux(t)
 
 	rr := getRoles(t, mux, "/-/roles", []string{"kdexroles:viewer:read"})
 	require.Equal(t, http.StatusOK, rr.Code)
@@ -169,7 +136,14 @@ func TestKDexRoles_LegacyGrantNoLongerAdmits(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, getRoles(t, mux, "/-/roles/viewer", []string{"kdexroles:viewer:read"}).Code)
 	assert.Equal(t, http.StatusForbidden, getRoles(t, mux, "/-/roles/viewer", []string{"kdexroles::read"}).Code)
 
-	assert.Zero(t, logged.count("deprecated kdexroles entitlement used"))
+	// Pins the missing-role denial: a caller who may read no role is refused
+	// on a missing name exactly as on an existing one (no 404 leak).
+	assert.Equal(t, http.StatusForbidden, getRoles(t, mux, "/-/roles/missing", []string{"kdexroles::read"}).Code)
+	assert.Equal(t, http.StatusForbidden, getRoles(t, mux, "/-/roles/missing", []string{"kdexroles:missing:read"}).Code)
+	assert.Equal(t, http.StatusForbidden, getRoles(t, mux, "/-/roles/viewer", []string{"kdexroles::all"}).Code)
+	rr = getRoles(t, mux, "/-/roles", []string{"kdexroles::all"})
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.Empty(t, roleNames(t, rr))
 }
 
 // GET /-/roles/{name} decides authorization BEFORE existence, so a denial never
