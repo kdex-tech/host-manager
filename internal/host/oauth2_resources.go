@@ -10,7 +10,11 @@ You may obtain a copy of the License at
 
 package host
 
-import kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
+import (
+	"slices"
+
+	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
+)
 
 // OAuth2Resource describes a KDexFunction basePath that an operation has
 // opted into protecting with the built-in "oauth2" security scheme.
@@ -25,16 +29,45 @@ type OAuth2Resource struct {
 // declares the "oauth2" scheme; Scopes is the de-duplicated union of that
 // scheme's scope lists across the function's operations.
 //
+// The result is the caller's own copy (Scopes included), so it may be kept
+// or edited after hh.mu is released. It is computed once per SetHost
+// (functionCache, #325); this only copies it.
+//
 // Caller must hold hh.mu: it reads hh.functions and (via
 // issuerAddressLocked) hh.host and hh.scheme, all rewritten under
 // hh.mu.Lock on every reconcile.
 func (hh *HostHandler) oauth2ProtectedResources() map[string]OAuth2Resource {
+	return cloneOAuth2Resources(hh.oauth2ResourcesViewLocked())
+}
+
+// oauth2ResourcesViewLocked is oauth2ProtectedResources without the copy:
+// SetHost's map itself when it was built for the current functions and
+// issuer. The caller must only read it, and only while it holds hh.mu.
+func (hh *HostHandler) oauth2ResourcesViewLocked() map[string]OAuth2Resource {
+	if hh.fnCache.validForLocked(hh) {
+		return hh.fnCache.oauth2
+	}
+	return hh.computeOAuth2ProtectedResources(nil)
+}
+
+// oauth2ResourceLocked is oauth2ProtectedResources()[basePath], without
+// copying the whole map. Scopes is the caller's own copy. Caller must hold
+// hh.mu.
+func (hh *HostHandler) oauth2ResourceLocked(basePath string) (OAuth2Resource, bool) {
+	res, ok := hh.oauth2ResourcesViewLocked()[basePath]
+	res.Scopes = slices.Clone(res.Scopes)
+	return res, ok
+}
+
+// computeOAuth2ProtectedResources walks hh.functions' operations, taking
+// each function's parse from c when given (SetHost building the cache) and
+// from functionOpsLocked otherwise. Caller must hold hh.mu.
+func (hh *HostHandler) computeOAuth2ProtectedResources(c *functionCache) map[string]OAuth2Resource {
 	out := map[string]OAuth2Resource{}
 	issuer := hh.issuerAddressLocked()
 	if issuer == "" {
 		return out
 	}
-	methods := []string{"CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"}
 	for i := range hh.functions {
 		fn := &hh.functions[i]
 		if fn.Status.State != kdexv1alpha1.KDexFunctionStateReady || fn.Spec.Internal {
@@ -43,9 +76,15 @@ func (hh *HostHandler) oauth2ProtectedResources() map[string]OAuth2Resource {
 		seen := map[string]bool{}
 		var scopes []string
 		protected := false
-		for _, item := range fn.Spec.API.Paths {
-			for _, m := range methods {
-				op := item.GetOp(m)
+		var fnOps functionOps
+		if pf := c.lookupByName(functionKey(fn)); pf != nil {
+			fnOps = pf.ops
+		} else {
+			fnOps = hh.functionOpsLocked(fn)
+		}
+		for p := range fn.Spec.API.Paths {
+			for _, m := range httpMethods {
+				op := fnOps[p][m]
 				if op == nil || op.Security == nil {
 					continue
 				}
@@ -85,9 +124,9 @@ func (hh *HostHandler) oauth2ProtectedResources() map[string]OAuth2Resource {
 // reads it on every rejected request and must not reach back into HostHandler
 // for a lock.
 //
-// Caller must hold hh.mu: oauth2ProtectedResources reads hh.functions.
+// Caller must hold hh.mu: oauth2ResourcesViewLocked reads hh.functions.
 func (hh *HostHandler) oauth2ResourceMetadataLocked() map[string]string {
-	resources := hh.oauth2ProtectedResources()
+	resources := hh.oauth2ResourcesViewLocked()
 	if len(resources) == 0 {
 		return nil
 	}
@@ -105,8 +144,10 @@ func (hh *HostHandler) oauth2ResourceMetadataLocked() map[string]string {
 // form are included so the token endpoint can recognize either. The OAuth2
 // token handler treats a `resource` present in this set as a request to mint
 // an audience-bound PASETO PAT as the access_token.
+//
+// Caller must hold hh.mu: oauth2ResourcesViewLocked reads hh.functions.
 func (hh *HostHandler) oauth2ResourceAudiences() map[string]bool {
-	resources := hh.oauth2ProtectedResources()
+	resources := hh.oauth2ResourcesViewLocked()
 	out := make(map[string]bool, len(resources)*2)
 	for _, r := range resources {
 		out[r.Resource] = true

@@ -1255,6 +1255,10 @@ func (hh *HostHandler) SetHost(
 	hh.status = status
 	hh.themeAssets = themeAssets
 	hh.refreshRenderDigestsLocked()
+	// Parse the functions' OpenAPI here, once, now that hh.functions,
+	// hh.host and hh.scheme (the issuer) are published: every rebuild until
+	// the next SetHost reads this parse instead of re-decoding it (#325).
+	hh.fnCache = hh.buildFunctionCacheLocked(hh.fnCache)
 
 	// force=false: rotate cycled caches (rendered pages, navigation,
 	// importmap) with a prevPrefix transition window for graceful cutover.

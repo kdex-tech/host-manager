@@ -427,7 +427,8 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	// kdex-tech/host-manager#103.
 	acceptsAPIKey := false
 
-	for p, item := range fn.Spec.API.Paths {
+	fnOps := hh.functionOpsLocked(fn)
+	for p := range fn.Spec.API.Paths {
 		// An empty handler: only the pattern match is used. A key ServeMux
 		// refuses -- an invalid pattern ("/a/{", "/a/{rest...}/x") or one
 		// conflicting with a sibling key ("/a/{a}/x" beside "/a/x/{b}") --
@@ -439,7 +440,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		}
 
 		for _, method := range httpMethods {
-			op := item.GetOp(method)
+			op := fnOps[p][method]
 			if op == nil {
 				continue
 			}
@@ -522,7 +523,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	// "oauth2" scheme on any operation) and, if so, capture its RFC 8707 resource
 	// URI. A PAT presented on Authorization: Bearer is then validated against this
 	// resource audience rather than the host audience. See Plan B Task 9.
-	if res, ok := hh.oauth2ProtectedResources()[fn.Spec.API.BasePath]; ok {
+	if res, ok := hh.oauth2ResourceLocked(fn.Spec.API.BasePath); ok {
 		fh.oauth2Protected = true
 		fh.oauth2Resource = res.Resource
 		fh.oauth2Scopes = res.Scopes

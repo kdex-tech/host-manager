@@ -108,6 +108,7 @@ type HostHandler struct {
 	defaultLanguage  string
 	favicon          *ico.Ico
 	functions        []kdexv1alpha1.KDexFunction
+	fnCache          *functionCache
 	functionHandlers map[string]*KDexFunctionHandler
 	host             *kdexv1alpha1.KDexHostSpec
 	// renderDigest and textDigest are hostRenderInputs' digests; see there.
@@ -116,7 +117,11 @@ type HostHandler struct {
 	textDigest   string
 	// migrationStarted, when set (tests only), runs at the start of each
 	// migrateInBackground goroutine, before it takes hh.mu.RLock.
-	migrationStarted           func()
+	migrationStarted func()
+	// onParseFunctionOps, when set (tests only), runs on every
+	// parseFunctionOps call, so a test can count how often a function's
+	// OpenAPI is decoded (#325).
+	onParseFunctionOps         func(*kdexv1alpha1.KDexFunction)
 	hostScopePackageReferences []kdexv1alpha1.PackageReference
 	hstsValue                  string
 	importmap                  string
