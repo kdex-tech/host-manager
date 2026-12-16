@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/kdex-tech/host-manager/internal/utils"
 )
 
 const (
@@ -22,6 +25,14 @@ const (
 
 	defaultHTTPLookupTimeout = 2 * time.Second
 	minSharedSecretBytes     = 32
+
+	// maxAuthHookResponseBytes bounds the response of an auth hook (the HTTP
+	// lookup's credential check and claim resolution, and an event hook),
+	// read into memory. Their timeouts bound time, not bytes. A response is
+	// a decision and a subject's claims, a few KiB even with a long group
+	// list, and those claims end up in tokens and cookies far smaller; 1MiB
+	// only refuses a broken or hostile endpoint.
+	maxAuthHookResponseBytes = 1 << 20
 )
 
 type httpLookup struct {
@@ -129,7 +140,7 @@ func (hl *httpLookup) ResolveClaims(subject string) (jwt.MapClaims, error) {
 	}
 
 	var parsed resolveClaimsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := decodeAuthHookResponse(resp.Body, &parsed); err != nil {
 		return nil, fmt.Errorf("httpLookup: decode resolve response: %w", err)
 	}
 	if len(parsed.Claims) == 0 {
@@ -173,7 +184,7 @@ func (hl *httpLookup) FindInternal(subject string, password string) (bool, jwt.M
 	}
 
 	var parsed credentialCheckResponse
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := decodeAuthHookResponse(resp.Body, &parsed); err != nil {
 		return false, nil, fmt.Errorf("%w: httpLookup: decode response: %w", ErrLookupUnavailable, err)
 	}
 
@@ -193,6 +204,18 @@ func (hl *httpLookup) FindInternal(subject string, password string) (bool, jwt.M
 		claims["next_step"] = *parsed.NextStep
 	}
 	return true, claims, nil
+}
+
+// decodeAuthHookResponse reads an auth hook's response body whole, bounded by
+// maxAuthHookResponseBytes, and unmarshals it into v. Read whole, a body's
+// transport error is never dropped with the bytes that came before it, and
+// anything after its one JSON value is an error.
+func decodeAuthHookResponse(body io.Reader, v any) error {
+	data, err := utils.ReadAllLimited(body, maxAuthHookResponseBytes)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
 }
 
 // computeSignature returns hex(hmac-sha256(secret, timestamp + "." + body)).

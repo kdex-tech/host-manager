@@ -207,7 +207,7 @@ func (h *httpEventHook) call(ctx context.Context, payload EventPayload) (bool, s
 	}
 
 	var parsed eventHookResponse
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := decodeAuthHookResponse(resp.Body, &parsed); err != nil {
 		return false, "", fmt.Errorf("httpEventHook: decode response: %w", err)
 	}
 	return parsed.OK, parsed.Reason, nil

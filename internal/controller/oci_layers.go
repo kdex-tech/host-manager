@@ -33,6 +33,8 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 	remoteauth "oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/retry"
+
+	"github.com/kdex-tech/host-manager/internal/utils"
 )
 
 // openImageLayers resolves an image reference and returns its layer
@@ -84,30 +86,10 @@ func openImageLayers(
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to fetch manifest: %w", err)
 	}
-	manifestData, err := io.ReadAll(rc)
+	layers, err := readManifestLayers(rc, descriptor)
 	_ = rc.Close()
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read manifest: %w", err)
-	}
-
-	var manifest struct {
-		Layers []struct {
-			MediaType string `json:"mediaType"`
-			Digest    string `json:"digest"`
-			Size      int64  `json:"size"`
-		} `json:"layers"`
-	}
-	if err := json.Unmarshal(manifestData, &manifest); err != nil {
-		return nil, nil, fmt.Errorf("failed to parse manifest: %w", err)
-	}
-
-	layers := make([]ImportmapLayer, 0, len(manifest.Layers))
-	for _, l := range manifest.Layers {
-		layers = append(layers, ImportmapLayer{
-			MediaType: l.MediaType,
-			Digest:    digest.Digest(l.Digest),
-			Size:      l.Size,
-		})
+		return nil, nil, err
 	}
 
 	fetch := func(ctx context.Context, l ImportmapLayer) (io.ReadCloser, error) {
@@ -119,6 +101,52 @@ func openImageLayers(
 	}
 
 	return layers, fetch, nil
+}
+
+// maxManifestBytes bounds an image manifest: 4MiB, the limit the distribution
+// client and containerd put on a manifest, and oras' default for registry
+// metadata.
+const maxManifestBytes = 4 << 20
+
+// readManifestLayers reads the image manifest described by descriptor from r
+// and returns its layers. oras' Repository.Fetch does not bound a manifest
+// body (it checks a Content-Length against the descriptor only when one is
+// sent), so the read is bounded here by the size the descriptor declares, and
+// that by maxManifestBytes.
+func readManifestLayers(r io.Reader, descriptor ocispec.Descriptor) ([]ImportmapLayer, error) {
+	if descriptor.Size > maxManifestBytes {
+		return nil, fmt.Errorf("manifest %s declares %d bytes: %w: more than %d bytes",
+			descriptor.Digest, descriptor.Size, utils.ErrTooLarge, maxManifestBytes)
+	}
+	limit := descriptor.Size
+	if limit <= 0 {
+		limit = maxManifestBytes
+	}
+	manifestData, err := utils.ReadAllLimited(r, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read manifest: %w", err)
+	}
+
+	var manifest struct {
+		Layers []struct {
+			MediaType string `json:"mediaType"`
+			Digest    string `json:"digest"`
+			Size      int64  `json:"size"`
+		} `json:"layers"`
+	}
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		return nil, fmt.Errorf("failed to parse manifest: %w", err)
+	}
+
+	layers := make([]ImportmapLayer, 0, len(manifest.Layers))
+	for _, l := range manifest.Layers {
+		layers = append(layers, ImportmapLayer{
+			MediaType: l.MediaType,
+			Digest:    digest.Digest(l.Digest),
+			Size:      l.Size,
+		})
+	}
+	return layers, nil
 }
 
 // registryCredential resolves a docker-config secret into a registry

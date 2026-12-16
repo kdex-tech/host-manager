@@ -27,6 +27,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/kdex-tech/host-manager/internal/utils"
 )
 
 // tarGzMediaType is the OCI layer media type both the importmap selection and
@@ -132,8 +134,16 @@ func VerifyPinnedVersions(
 	return mismatches, nil
 }
 
+// maxPackageJSONBytes bounds a node_modules package.json read into memory.
+// Real ones are a few KiB and the largest public ones well under 100KiB, so
+// 1MiB (the bound kdex-crds' npm client puts on a tarball's package.json)
+// only refuses a hostile or broken one.
+const maxPackageJSONBytes = 1 << 20
+
 // collectInstalledVersions streams one tar+gzip layer, recording the declared
-// version of every wanted top-level package it encounters.
+// version of every wanted top-level package it encounters. The layer is
+// streamed whatever its size; only a wanted package.json is read into memory,
+// bounded by maxPackageJSONBytes.
 func collectInstalledVersions(
 	ctx context.Context,
 	layer ImportmapLayer,
@@ -182,7 +192,7 @@ func collectInstalledVersions(
 		var pj struct {
 			Version string `json:"version"`
 		}
-		data, err := io.ReadAll(tr)
+		data, err := utils.ReadAllLimited(tr, maxPackageJSONBytes)
 		if err != nil {
 			return fmt.Errorf("read %s from %s: %w", header.Name, layer.Digest, err)
 		}

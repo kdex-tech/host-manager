@@ -27,6 +27,8 @@ import (
 	"strings"
 
 	"github.com/opencontainers/go-digest"
+
+	"github.com/kdex-tech/host-manager/internal/utils"
 )
 
 // ImportmapLayer is a minimal descriptor of one layer in an OCI image
@@ -104,9 +106,17 @@ func FindImportmapInLayers(ctx context.Context, layers []ImportmapLayer, fetch L
 	return "", fmt.Errorf("no candidate importmap layer found")
 }
 
+// maxImportmapBytes bounds the importmap read into memory. It is stored in the
+// internal host's status (Status.Attributes["packages.importmap"]), which etcd
+// caps at about 1.5MiB per object, so no importmap past that can be used
+// anyway; 4MiB is well above it, and matches what oras and the distribution
+// client allow for registry metadata.
+const maxImportmapBytes = 4 << 20
+
 // readImportmap fetches one layer and returns its importmap.json
 // contents. For tar+gzip layers, walks the archive looking for the
-// file. For other media types, returns the blob as-is.
+// file. For other media types, returns the blob as-is. Either is bounded
+// by maxImportmapBytes.
 func readImportmap(ctx context.Context, layer ImportmapLayer, fetch LayerFetcher) (string, error) {
 	rc, err := fetch(ctx, layer)
 	if err != nil {
@@ -115,7 +125,7 @@ func readImportmap(ctx context.Context, layer ImportmapLayer, fetch LayerFetcher
 	defer func() { _ = rc.Close() }()
 
 	if !strings.Contains(layer.MediaType, "tar") {
-		data, err := io.ReadAll(rc)
+		data, err := utils.ReadAllLimited(rc, maxImportmapBytes)
 		if err != nil {
 			return "", fmt.Errorf("read blob %s: %w", layer.Digest, err)
 		}
@@ -139,7 +149,7 @@ func readImportmap(ctx context.Context, layer ImportmapLayer, fetch LayerFetcher
 		}
 		clean := path.Clean(header.Name)
 		if clean == "importmap.json" || strings.HasSuffix(clean, "/importmap.json") {
-			data, err := io.ReadAll(tr)
+			data, err := utils.ReadAllLimited(tr, maxImportmapBytes)
 			if err != nil {
 				return "", fmt.Errorf("read importmap.json from tar in %s: %w", layer.Digest, err)
 			}
