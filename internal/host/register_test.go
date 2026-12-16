@@ -154,6 +154,30 @@ func TestRegisterRejectsNonHTTPSRedirect(t *testing.T) {
 	}
 }
 
+// A registration is one JSON value within 16KiB. Under Go 1.27 the json
+// Decoder drops the error a Read returns with bytes, so a body past the limit
+// whose first value fits registered a client; it is too large under every Go,
+// and anything after the value is malformed.
+func TestRegisterBodyIsOneValueWithinTheLimit(t *testing.T) {
+	hh := newTestHostHandlerWithDCR(t, "dev.knowdrive.ai", []string{"https", "http-loopback"})
+	hh.registerLimiter = newRegisterLimiter(0)
+	hh.registerLimiterOnce.Do(func() {})
+
+	rr := postRegister(t, hh, loopbackBody+strings.Repeat("x", 32<<10))
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("a valid registration padded past 16KiB: status = %d, want 413; body=%s", rr.Code, rr.Body.String())
+	}
+	rr = postRegister(t, hh, loopbackBody+"x")
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid_client_metadata") {
+		t.Errorf("a registration with trailing garbage: status = %d, want 400 invalid_client_metadata; body=%s",
+			rr.Code, rr.Body.String())
+	}
+	rr = postRegister(t, hh, loopbackBody+"\n")
+	if rr.Code != http.StatusCreated {
+		t.Errorf("a registration with a trailing newline: status = %d, want 201; body=%s", rr.Code, rr.Body.String())
+	}
+}
+
 func TestRegisterAcceptsLoopbackAndForcesPublicPKCE(t *testing.T) {
 	hh := newTestHostHandlerWithDCR(t, "dev.knowdrive.ai", []string{"https", "http-loopback"})
 	rr := postRegister(t, hh, `{"redirect_uris":["http://127.0.0.1:33418/cb"],"client_name":"Claude"}`)

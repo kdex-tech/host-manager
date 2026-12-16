@@ -190,7 +190,7 @@ func (hh *HostHandler) capabilityMintHandler(w http.ResponseWriter, r *http.Requ
 
 	var req MintTokenRequest
 	if err := kdexhttp.DecodeJSONBody(w, r, maxCapabilityRequestBytes, &req); err != nil {
-		http.Error(w, "Failed to decode request body", http.StatusBadRequest)
+		http.Error(w, "Failed to decode request body", kdexhttp.DecodeErrorStatus(err))
 		return
 	}
 

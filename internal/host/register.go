@@ -7,12 +7,16 @@ import (
 	"strings"
 
 	"github.com/kdex-tech/host-manager/internal/auth/dcr"
+	kdexhttp "github.com/kdex-tech/host-manager/internal/http"
 	ko "github.com/kdex-tech/host-manager/internal/openapi"
 )
 
 const (
 	schemeHTTP  = "http"
 	schemeHTTPS = "https"
+
+	// maxRegisterRequestBytes bounds an RFC 7591 registration body.
+	maxRegisterRequestBytes = 16 << 10
 )
 
 type registerRequest struct {
@@ -58,7 +62,13 @@ func (hh *HostHandler) oauthRegisterHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	var req registerRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+	// RFC 7591 metadata is open-ended, so fields this server does not use are
+	// ignored rather than refused.
+	if err := kdexhttp.DecodeJSONBodyAllowingUnknownFields(w, r, maxRegisterRequestBytes, &req); err != nil {
+		if status := kdexhttp.DecodeErrorStatus(err); status != http.StatusBadRequest {
+			writeRegisterError(w, status, "invalid_client_metadata", "request body too large")
+			return
+		}
 		writeRegisterError(w, http.StatusBadRequest, "invalid_client_metadata", "malformed JSON")
 		return
 	}

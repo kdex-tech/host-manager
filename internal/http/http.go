@@ -1,9 +1,11 @@
 package http
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -136,12 +138,60 @@ func GetAcceptLanguage(r *http.Request, defaultLanguage string, languages []lang
 // DecodeJSONBody reads a JSON document from r.Body into dst, refusing bodies
 // larger than maxBytes and rejecting unknown fields. Use this everywhere
 // instead of a bare json.NewDecoder(r.Body).Decode to avoid memory-exhaustion
-// DoS from untrusted clients.
+// DoS from untrusted clients, and answer its error with DecodeErrorStatus.
+//
+// The body must be exactly one JSON value, optionally followed by whitespace,
+// within maxBytes. A Decoder stops reading once its first value is complete,
+// so it alone neither sees data after the value nor, for a short value, the
+// limit; and Go 1.27's Decoder (json/v2 underneath) uses the bytes a Read
+// returns and drops the *http.MaxBytesError that came with them. The rest of
+// the body is therefore read here, through the same limit.
 func DecodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	return decodeJSONBody(w, r, maxBytes, dst, true)
+}
+
+// DecodeJSONBodyAllowingUnknownFields is DecodeJSONBody for open-ended
+// metadata whose unknown fields are ignored rather than refused, such as an
+// RFC 7591 client registration.
+func DecodeJSONBodyAllowingUnknownFields(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	return decodeJSONBody(w, r, maxBytes, dst, false)
+}
+
+// errTrailingData is the error of a JSON body with data after its value.
+var errTrailingData = errors.New("request body has data after its JSON value")
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, strict bool) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(dst); err != nil {
+		// A value the limit cut short can surface as a syntax error; the
+		// limit's error is sticky, so one more Read tells which it was.
+		var tooLarge *http.MaxBytesError
+		if _, rerr := r.Body.Read(make([]byte, 1)); errors.As(rerr, &tooLarge) {
+			return rerr
+		}
+		return err
+	}
+	rest, err := io.ReadAll(io.MultiReader(dec.Buffered(), r.Body))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(rest)) != 0 {
+		return errTrailingData
+	}
+	return nil
+}
+
+// DecodeErrorStatus is the HTTP status that answers an error of
+// DecodeJSONBody: 413 for a body past its limit, 400 for anything else.
+func DecodeErrorStatus(err error) int {
+	if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
 }
 
 // SafeReturnPath returns p if it is safe to use as a same-origin redirect

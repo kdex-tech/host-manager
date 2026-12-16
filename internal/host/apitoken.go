@@ -140,7 +140,7 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 	var req RevokeRequest
 	if err := kdexhttp.DecodeJSONBody(w, r, maxAPITokenRequestBytes, &req); err != nil {
 		log.Error(err, "Failed to decode request body")
-		http.Error(w, "Failed to decode request body", http.StatusBadRequest)
+		http.Error(w, "Failed to decode request body", kdexhttp.DecodeErrorStatus(err))
 		return
 	}
 
@@ -391,7 +391,7 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 	var req MintRequest
 	if err := kdexhttp.DecodeJSONBody(w, r, maxAPITokenRequestBytes, &req); err != nil {
 		log.Error(err, "Failed to decode request body")
-		http.Error(w, "Failed to decode request body", http.StatusBadRequest)
+		http.Error(w, "Failed to decode request body", kdexhttp.DecodeErrorStatus(err))
 		return
 	}
 
@@ -576,7 +576,7 @@ func (hh *HostHandler) apitokenVerifyHandler(w http.ResponseWriter, r *http.Requ
 
 	var req VerifyRequest
 	if err := kdexhttp.DecodeJSONBody(w, r, maxAPITokenRequestBytes, &req); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		http.Error(w, "Invalid request body", kdexhttp.DecodeErrorStatus(err))
 		return
 	}
 

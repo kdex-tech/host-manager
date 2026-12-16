@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,6 +92,23 @@ func TestHostHandler_ApitokenRevokeHandler_InvalidJSON(t *testing.T) {
 	hh.apitokenRevokeHandler(rr, req)
 
 	g.Expect(rr.Code).To(Equal(http.StatusBadRequest))
+}
+
+// A request body past its limit is too large (413), not malformed, and stays
+// so under Go 1.27's json Decoder, which would decode a valid first value and
+// drop the limit's error.
+func TestHostHandler_ApitokenRevokeHandler_BodyPastTheLimit(t *testing.T) {
+	g := NewWithT(t)
+	hh := &HostHandler{}
+
+	body := `{"act":"x"}` + strings.Repeat(" ", maxAPITokenRequestBytes)
+	req := httptest.NewRequest(http.MethodPost, "/-/apitokens/revoke", bytes.NewBufferString(body))
+	rr := httptest.NewRecorder()
+	req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{"sub": "test-user"}))
+
+	hh.apitokenRevokeHandler(rr, req)
+
+	g.Expect(rr.Code).To(Equal(http.StatusRequestEntityTooLarge))
 }
 
 func TestHostHandler_ApitokenRevokeHandler_Forbidden(t *testing.T) {

@@ -3,6 +3,7 @@ package http
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -84,6 +85,71 @@ func TestDecodeJSONBody(t *testing.T) {
 			g.Expect(got.Name).To(Equal(tt.want))
 		})
 	}
+}
+
+// A body is one JSON value within the limit, nothing after it. Under Go 1.27
+// the encoding/json Decoder (json/v2 underneath) uses the bytes a Read returns
+// and drops the error that came with them, so a body over the limit whose
+// first value ends inside it decoded as if it fit; the limit must hold under
+// every Go, and so must the rejection of anything after the value.
+func TestDecodeJSONBody_OneValueWithinTheLimit(t *testing.T) {
+	type Thing struct {
+		Name string `json:"name"`
+	}
+	const limit = 64
+	value := `{"name":"alice"}`
+
+	tests := []struct {
+		name       string
+		body       string
+		wantStatus int // 0: decodes
+	}{
+		{name: "a value then trailing whitespace decodes", body: value + "\n	 ", wantStatus: 0},
+		{name: "a value exactly at the limit decodes", body: value + strings.Repeat(" ", limit-len(value))},
+		{name: "a valid prefix padded past the limit is too large", body: value + strings.Repeat("x", 4*limit),
+			wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "a valid prefix padded with whitespace past the limit is too large",
+			body: value + strings.Repeat(" ", 4*limit), wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "a value the limit cuts short is too large", body: `{"name":"` + strings.Repeat("a", 4*limit) + `"}`,
+			wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "trailing garbage is a bad request", body: value + "x", wantStatus: http.StatusBadRequest},
+		{name: "a second value is a bad request", body: value + value, wantStatus: http.StatusBadRequest},
+		{name: "malformed JSON is a bad request", body: `{name:`, wantStatus: http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			req := httptest.NewRequest("POST", "/", strings.NewReader(tt.body))
+			var got Thing
+			err := DecodeJSONBody(httptest.NewRecorder(), req, limit, &got)
+			if tt.wantStatus == 0 {
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(got.Name).To(Equal("alice"))
+				return
+			}
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(DecodeErrorStatus(err)).To(Equal(tt.wantStatus), "error %v", err)
+			var tooLarge *http.MaxBytesError
+			g.Expect(errors.As(err, &tooLarge)).To(Equal(tt.wantStatus == http.StatusRequestEntityTooLarge))
+		})
+	}
+}
+
+// Open-ended metadata (RFC 7591 client registration) takes fields it does not
+// know, under the same one-value-within-the-limit rule.
+func TestDecodeJSONBodyAllowingUnknownFields(t *testing.T) {
+	g := NewGomegaWithT(t)
+	type Thing struct {
+		Name string `json:"name"`
+	}
+	var got Thing
+	req := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"a","extra":1}`))
+	g.Expect(DecodeJSONBodyAllowingUnknownFields(httptest.NewRecorder(), req, 64, &got)).To(Succeed())
+	g.Expect(got.Name).To(Equal("a"))
+
+	req = httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"a"}`+strings.Repeat("x", 256)))
+	err := DecodeJSONBodyAllowingUnknownFields(httptest.NewRecorder(), req, 64, &got)
+	g.Expect(DecodeErrorStatus(err)).To(Equal(http.StatusRequestEntityTooLarge), "error %v", err)
 }
 
 func TestSafeReturnPath(t *testing.T) {
