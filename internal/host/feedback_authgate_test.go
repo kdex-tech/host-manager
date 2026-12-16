@@ -300,9 +300,13 @@ func TestDesignMiddleware_AuthCheckerReadIsSnapshotted(t *testing.T) {
 	hh, ctx := newSnifferTestHandler(t, &snifferGateChecker{allow: false})
 	// snifferGateChecker records its arguments into shared fields, which is
 	// a race of the TEST's own making. The subject here is hh.authChecker,
-	// so use a stateless denier.
+	// so use a stateless denier. The subject is not the sniffer either: the
+	// real one lints every request it is asked about with vacuum, which made
+	// this test take seconds under -race, and minutes on a loaded runner. A
+	// stub stands in.
 	hh.mu.Lock()
 	hh.authChecker = statelessDenier{}
+	hh.sniffer = nopAnalyzer{}
 	hh.mu.Unlock()
 
 	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -348,6 +352,14 @@ func TestDesignMiddleware_AuthCheckerReadIsSnapshotted(t *testing.T) {
 	close(stop)
 	writer.Wait()
 }
+
+// nopAnalyzer stands in for the request sniffer: it analyses nothing, so a
+// request it is asked about 404s.
+type nopAnalyzer struct{}
+
+func (nopAnalyzer) Analyze(*http.Request) (*sniffer.AnalysisResult, error) { return nil, nil }
+
+func (nopAnalyzer) DocsHandler(http.ResponseWriter, *http.Request) {}
 
 // statelessDenier is an authChecker with no mutable state, so a test can share
 // one across goroutines without introducing a race of its own.
