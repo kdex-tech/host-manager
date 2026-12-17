@@ -49,6 +49,32 @@ jobs:
     - name: Check generated RBAC is up to date
       run: git diff --exit-code config/rbac chart/templates/role.yaml
 
+  test-next-go:
+    # The same tests under the next Go release, so a behaviour change in it
+    # (Go 1.27's json/v2 Decoder dropping an error a Read returns with
+    # bytes, kdex-tech/nexus-manager#71) fails here before a toolchain bump
+    # rather than after one. GOTOOLCHAIN=local keeps that Go from switching
+    # to go.mod's. Releases are built with go.mod's Go, so publishing does
+    # not wait on this job.
+    name: Test (next Go)
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+    - name: Clone the code
+      uses: actions/checkout@v6
+
+    - name: Setup Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: '1.27.x'
+
+    - name: Run Unit Tests
+      run: |
+        go version
+        go mod tidy
+        make test
+
   test-chart:
     name: Test Chart
     needs: ci
