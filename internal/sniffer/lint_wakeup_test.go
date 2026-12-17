@@ -37,7 +37,19 @@ func TestDoctorWalkPoolCannotLoseTheCompletionWakeup(t *testing.T) {
 	// waiters a round queue on the pool's mutex and pass through the window
 	// one after another, which spans the worker's decrement far more often
 	// than one waiter can.
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	//
+	// GOMAXPROCS is process-wide, so this test must not call t.Parallel: it
+	// would change the Ps of every test running beside it.
+	old := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(old) })
+
+	// A stall fails the test while the producer may still be running (a lost
+	// wake-up leaves it blocked, and it may yet wake): stop tells it the
+	// test is over, and it reports through refused, never through t, which
+	// must not be used after the test returns.
+	var stop atomic.Bool
+	t.Cleanup(func() { stop.Store(true) })
+	var refused atomic.Int64
 
 	pool := drV3.NewWalkPool(1)
 	var progress atomic.Int64
@@ -45,8 +57,11 @@ func TestDoctorWalkPoolCannotLoseTheCompletionWakeup(t *testing.T) {
 	go func() {
 		defer close(done)
 		for r := range int64(rounds) {
+			if stop.Load() {
+				return
+			}
 			if !pool.Submit(func() {}) {
-				t.Error("WalkPool refused work on an empty queue")
+				refused.Store(r + 1)
 				return
 			}
 			var wg sync.WaitGroup
@@ -68,6 +83,9 @@ func TestDoctorWalkPoolCannotLoseTheCompletionWakeup(t *testing.T) {
 	for {
 		select {
 		case <-done:
+			if r := refused.Load(); r != 0 {
+				t.Fatalf("WalkPool refused work on an empty queue (round %d of %d)", r, rounds)
+			}
 			return
 		case <-tick.C:
 			if n := progress.Load(); n != last {
