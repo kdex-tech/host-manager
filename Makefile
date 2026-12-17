@@ -99,7 +99,17 @@ coverage: test ## Generate and view test coverage report.
 # (kdex-tech/nexus-manager#71). Lint under go.mod's go version, as CI does
 # (setup-go reads go.mod), so any golangci-lint built with that Go or later
 # works whatever the default Go is.
-LINT_GOTOOLCHAIN ?= go$(shell awk '$$1 == "go" { print $$2; exit }' go.mod)
+#
+# The name comes from go.mod's toolchain line if it has one, else its go line;
+# a go line without a patch ("go 1.26") names the language, not a toolchain,
+# so it lints under that release's first toolchain (go1.26.0). With neither,
+# it lints under the local Go and says so.
+#
+# A first run with a default Go other than that toolchain downloads it from
+# the Go proxy; offline, without it cached, use LINT_GOTOOLCHAIN=local.
+LINT_GOMOD_TOOLCHAIN := $(shell awk '$$1 == "toolchain" { t = $$2 } $$1 == "go" { g = $$2 } \
+	END { if (t != "") print t; else if (g ~ /^[0-9]+\.[0-9]+$$/) print "go" g ".0"; else if (g != "") print "go" g }' go.mod 2>/dev/null)
+LINT_GOTOOLCHAIN ?= $(or $(LINT_GOMOD_TOOLCHAIN),$(warning no go version found in go.mod; linting under the local Go)local)
 lint lint-fix lint-config: export GOTOOLCHAIN = $(LINT_GOTOOLCHAIN)
 
 .PHONY: lint
