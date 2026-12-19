@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	entitlements "github.com/kdex-tech/entitlements/go"
+	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
@@ -110,8 +111,10 @@ func libContextual(s string) bool {
 }
 
 func TestContextualParse_AgreesWithLibrary(t *testing.T) {
-	plain := entitlements.NewEntitlementsChecker(nil, "bearer", false)
-	strict := entitlements.NewEntitlementsChecker(nil, "bearer", false).WithStrictRequirements(true)
+	// The gate's checker (auth.NewEntitlementsCheckerFor), so the library's
+	// verdict here is the one the gate reaches.
+	plain := auth.NewEntitlementsCheckerFor(nil)
+	strict := auth.NewEntitlementsCheckerFor(nil).WithStrictRequirements(true)
 	bind := func(ec *entitlements.EntitlementsChecker, s string, b entitlements.Binding) error {
 		_, err := ec.BindRequirements(ec.ParseRequirements(entitlements.Requirements{{"bearer": {s}}}), b)
 		return err

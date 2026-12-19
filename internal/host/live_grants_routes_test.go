@@ -48,6 +48,10 @@ type liveRoutesFixture struct {
 	tm       *apitoken.TokenManager
 	jwt, pat string
 	fat      *string
+	// validator, when set, replaces the function proxy's PAT validator
+	// (KDexFunctionHandler.validatorOverride), so a test can count the
+	// validations a request costs.
+	validator patValidator
 }
 
 func newLiveRoutesFixture(t *testing.T) *liveRoutesFixture {
@@ -191,7 +195,11 @@ func (f *liveRoutesFixture) serveAsBuilt(t *testing.T, r *http.Request) *httptes
 	f.hh.capabilitiesHandler(mux, paths)
 	f.hh.resourceNamesHandler(mux, paths)
 	fn := f.hh.functions[0]
-	mux.Handle(liveFnPath, f.hh.reverseProxyHandler(&fn, liveHost))
+	h := f.hh.reverseProxyHandler(&fn, liveHost)
+	if fh, ok := h.(*KDexFunctionHandler); ok {
+		fh.validatorOverride = f.validator
+	}
+	mux.Handle(liveFnPath, h)
 	w := httptest.NewRecorder()
 	f.cfg.WithAuthentication(f.ex)(mux).ServeHTTP(w, r)
 	return w

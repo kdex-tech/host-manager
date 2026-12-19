@@ -21,22 +21,24 @@ import (
 // of truth for the marker's name.
 const CapUsesClaim = "kdx_cap"
 
-// looksLikePAT reports whether a bearer credential is a PASETO API token rather
-// than a JWT. PASETO v4 public tokens start with "v4.public."; a host may
-// replace that header on the wire with a brand tokenPrefix. JWTs start with
-// "eyJ" (base64 of '{"') and are never PATs.
-func looksLikePAT(token, tokenPrefix string) bool {
+// SchemeBearer and SchemeOAuth2 name the host's built-in security schemes
+// as a function's OpenAPI security requirements and the gate's entitlement
+// buckets spell them.
+const (
+	SchemeBearer = "bearer"
+	SchemeOAuth2 = "oauth2"
+)
+
+// LooksLikePAT reports whether a bearer credential is a PASETO API token
+// rather than a JWT. PASETO v4 public tokens start with "v4.public."; a host
+// may replace that header on the wire with a brand tokenPrefix. JWTs start
+// with "eyJ" (base64 of '{"') and are never PATs. The middleware and the
+// function proxy's PAT bridge both use it.
+func LooksLikePAT(token, tokenPrefix string) bool {
 	if tokenPrefix != "" && strings.HasPrefix(token, tokenPrefix) {
 		return true
 	}
 	return strings.HasPrefix(token, "v4.public.")
-}
-
-// LooksLikePAT is the exported wrapper around looksLikePAT so other packages
-// (e.g. the host proxy bridge) can recognize a PASETO PAT presented on the
-// Authorization: Bearer header.
-func LooksLikePAT(token, tokenPrefix string) bool {
-	return looksLikePAT(token, tokenPrefix)
 }
 
 // ErrMalformedAuthorization reports an Authorization header that is not
@@ -62,7 +64,7 @@ func BearerToken(r *http.Request) (string, error) {
 	if !ok || strings.Contains(token, " ") {
 		return "", ErrMalformedAuthorization
 	}
-	if !strings.EqualFold(scheme, "bearer") {
+	if !strings.EqualFold(scheme, SchemeBearer) {
 		return "", nil
 	}
 	return token, nil
@@ -85,7 +87,7 @@ func (c *Config) WithAPITokenIdentity(exchanger *Exchanger) func(http.Handler) h
 				return
 			}
 			token, err := BearerToken(r)
-			if err != nil || token == "" || !looksLikePAT(token, c.TokenPrefix()) {
+			if err != nil || token == "" || !LooksLikePAT(token, c.TokenPrefix()) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -291,7 +293,7 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 			//
 			// Endpoints that genuinely want a PAT identity opt in explicitly via
 			// WithAPITokenIdentity, so nothing inherits it by default.
-			if authSource == "header" && looksLikePAT(tokenString, c.TokenPrefix()) {
+			if authSource == "header" && LooksLikePAT(tokenString, c.TokenPrefix()) {
 				next.ServeHTTP(w, r)
 				return
 			}

@@ -13,6 +13,7 @@ package host
 import (
 	"slices"
 
+	"github.com/kdex-tech/host-manager/internal/auth"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 )
 
@@ -90,7 +91,7 @@ func (hh *HostHandler) computeOAuth2ProtectedResources(c *functionCache) map[str
 				}
 				for _, s := range *op.Security {
 					sr := kdexv1alpha1.SecurityRequirement(s)
-					if list, ok := sr["oauth2"]; ok {
+					if list, ok := sr[auth.SchemeOAuth2]; ok {
 						protected = true
 						for _, sc := range list {
 							if !seen[sc] {

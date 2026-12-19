@@ -466,10 +466,11 @@ type KDexFunctionHandler struct {
 	// oauth2Resource is the RFC 8707 resource URI (issuer + basePath) a PAT must
 	// be bound to for this oauth2-protected function. Empty when not protected.
 	oauth2Resource string
-	// wrapPATValidator, when set, wraps the TokenManager the bridge validates
-	// PATs with. Tests only, to count the validations a request costs; nil in
-	// production.
-	wrapPATValidator func(patValidator) patValidator
+	// validatorOverride, when set, replaces the TokenManager the bridge
+	// validates PATs with. Tests only, to count the validations a request
+	// costs; nil in production, where the bridge uses
+	// authConfig.TokenManager.
+	validatorOverride patValidator
 	// oauth2Scopes is the de-duplicated union of the oauth2 scheme's scopes
 	// across this function's operations -- the same union
 	// oauth2ProtectedResources() already computes. Named in an

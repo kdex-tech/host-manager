@@ -80,7 +80,7 @@ func (ac *AuthorizationChecker) HoldsScope(ctx context.Context, scope string) bo
 // HoldsScopeParsed is HoldsScope against entitlements the caller already
 // parsed with GetParsedEntitlements, so a batch of scopes parses them once.
 func (ac *AuthorizationChecker) HoldsScopeParsed(ent entitlements.ParsedEntitlements, scope string) bool {
-	requirements := ac.ParseRequirements([]kdexv1alpha1.SecurityRequirement{{"bearer": {scope}}})
+	requirements := ac.ParseRequirements([]kdexv1alpha1.SecurityRequirement{{SchemeBearer: {scope}}})
 	return ac.ec.VerifyParsedEntitlements(ent, requirements)
 }
 
@@ -144,7 +144,7 @@ func (ac *AuthorizationChecker) HeldForDominance(ctx context.Context) []string {
 	userEntitlements := ac.userEntitlements(ctx)
 	for _, list := range userEntitlements {
 		if len(list) > 0 {
-			return userEntitlements["bearer"]
+			return userEntitlements[SchemeBearer]
 		}
 	}
 	return ac.anonymousEntitlements
@@ -159,7 +159,7 @@ func (ac *AuthorizationChecker) userEntitlements(ctx context.Context) entitlemen
 
 	contextEntitlements, _ := authContext.GetEntitlements()
 	if len(contextEntitlements) > 0 {
-		userEntitlements["bearer"] = contextEntitlements
+		userEntitlements[SchemeBearer] = contextEntitlements
 
 		// PAT-bridge callers (proxy PASETO PAT -> authContext) authenticated
 		// via the authorization-code (oauth2) flow: a PAT IS an oauth2
@@ -175,7 +175,7 @@ func (ac *AuthorizationChecker) userEntitlements(ctx context.Context) entitlemen
 		// not carry this marker, so their bucketing is byte-for-byte
 		// unchanged. See kdex-tech/host-manager §4.
 		if authContext.IsPATBridge() {
-			userEntitlements["oauth2"] = contextEntitlements
+			userEntitlements[SchemeOAuth2] = contextEntitlements
 		}
 	}
 
@@ -199,7 +199,7 @@ func (ac *AuthorizationChecker) userEntitlements(ctx context.Context) entitlemen
 			// so this does not run in production; but the two writes describe
 			// different things about the SAME caller, and turning bucketing on
 			// with an assignment here would silently un-fix aa73843.
-			userEntitlements["oauth2"] = append(userEntitlements["oauth2"], contextScopes...)
+			userEntitlements[SchemeOAuth2] = append(userEntitlements[SchemeOAuth2], contextScopes...)
 		}
 	}
 

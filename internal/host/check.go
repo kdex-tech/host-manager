@@ -133,16 +133,9 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	//
 	// Every evaluated check that does not pass is in neither list.
 	//
-	// Known limits, each shared by every shape:
-	//
-	//   - Only the bearer scheme is evaluated. A function that declares a
-	//     requirement only under oauth2 refuses a non-PAT caller (who has no
-	//     oauth2 bucket) that /-/check reports as passed.
-	//   - A function's own claimMappings are not applied, only the host's, so
-	//     /-/check can under-report what that function's gate admits. They
-	//     never make it over-report.
-	//   - An unauthenticated caller can learn which checks the host's
-	//     anonymous entitlements satisfy.
+	// The known limits, shared by every shape, are stated once, in the
+	// /-/check operation's OpenAPI description (checkHandler, handlers.go),
+	// so clients read the same text this code is held to.
 	parsedUserEntitlements := checker.GetParsedEntitlements(r.Context())
 	noRequirements := checker.ParseRequirements(nil)
 	var held []string

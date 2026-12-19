@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,27 +46,14 @@ func bearerOnlyPATFixture(t *testing.T, schemes ...string) *liveRoutesFixture {
 	})
 }
 
-// serveFn sends r to the function route through WithAuthentication, exactly
-// as the request was built: unlike serve, it sets no Authorization header.
-func (f *liveRoutesFixture) serveFn(t *testing.T, r *http.Request) *httptest.ResponseRecorder {
+// countValidations makes the function route count the PASETO validations
+// the bridge attempts, from now until the test ends.
+func (f *liveRoutesFixture) countValidations(t *testing.T) *countingPATValidator {
 	t.Helper()
-	return f.serveFnWith(t, r, nil)
-}
-
-// serveFnWith is serveFn with the bridge's PAT validator wrapped by wrap
-// (nil: unwrapped), so a test can observe every validation it attempts.
-func (f *liveRoutesFixture) serveFnWith(t *testing.T, r *http.Request, wrap func(patValidator) patValidator) *httptest.ResponseRecorder {
-	t.Helper()
-	fn := f.hh.functions[0]
-	h := f.hh.reverseProxyHandler(&fn, liveHost)
-	fh, ok := h.(*KDexFunctionHandler)
-	require.True(t, ok, "the function is routed")
-	fh.wrapPATValidator = wrap
-	mux := http.NewServeMux()
-	mux.Handle(liveFnPath, fh)
-	w := httptest.NewRecorder()
-	f.cfg.WithAuthentication(f.ex)(mux).ServeHTTP(w, r)
-	return w
+	counter := &countingPATValidator{next: f.tm}
+	f.validator = counter
+	t.Cleanup(func() { f.validator = nil })
+	return counter
 }
 
 // countingPATValidator counts the PASETO validations the bridge attempts.
@@ -111,11 +99,8 @@ func TestProxyPAT_NonPATCallersPayNoPASETO(t *testing.T) {
 		}, http.StatusOK, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			counter := &countingPATValidator{}
-			w := f.serveFnWith(t, tc.build(), func(next patValidator) patValidator {
-				counter.next = next
-				return counter
-			})
+			counter := f.countValidations(t)
+			w := f.serveAsBuilt(t, tc.build())
 			require.Equal(t, tc.code, w.Code, w.Body.String())
 			assert.Equal(t, tc.want, counter.calls.Load(), "PASETO validations attempted")
 		})
@@ -138,7 +123,7 @@ func TestProxyPAT_BearerOnlyFunctionBridgesABearerPAT(t *testing.T) {
 	f := bearerOnlyPATFixture(t)
 	r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 	r.Header.Set("Authorization", "Bearer "+f.pat)
-	w := f.serveFn(t, r)
+	w := f.serveAsBuilt(t, r)
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.NotEmpty(t, *f.fat, "the function is reached with a FAT")
@@ -172,7 +157,7 @@ func TestProxyPAT_BearerOnlyFunctionIgnoresAPIKeyLocations(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			*f.fat = ""
-			assertAnonymous(t, f, f.serveFn(t, build()))
+			assertAnonymous(t, f, f.serveAsBuilt(t, build()))
 		})
 	}
 }
@@ -204,7 +189,7 @@ func TestProxyPAT_APIKeySchemeOptsInTheOtherLocations(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			*f.fat = ""
-			w := f.serveFn(t, build())
+			w := f.serveAsBuilt(t, build())
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			require.NotEmpty(t, *f.fat, "the function is reached with a FAT")
 			assert.Equal(t, "alice", liveClaims(t, *f.fat)["sub"])
@@ -230,7 +215,7 @@ func TestProxyPAT_BearerOnlyFunctionAcceptsOnlyTheHostAudience(t *testing.T) {
 			require.NoError(t, err)
 			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 			r.Header.Set("Authorization", "Bearer "+pat)
-			assertAnonymous(t, f, f.serveFn(t, r))
+			assertAnonymous(t, f, f.serveAsBuilt(t, r))
 		})
 	}
 }
@@ -255,7 +240,7 @@ func TestProxyPAT_OAuth2AndBearerFunctionAcceptsBothAudiences(t *testing.T) {
 			require.NoError(t, err)
 			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 			r.Header.Set("Authorization", "Bearer "+pat)
-			w := f.serveFn(t, r)
+			w := f.serveAsBuilt(t, r)
 			if !tc.pass {
 				assertAnonymous(t, f, w)
 				return
@@ -273,7 +258,7 @@ func TestProxyPAT_OAuth2OnlyFunctionStillRefusesTheHostAudience(t *testing.T) {
 	f := bearerOnlyPATFixture(t, "oauth2")
 	r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 	r.Header.Set("Authorization", "Bearer "+f.pat)
-	assertAnonymous(t, f, f.serveFn(t, r))
+	assertAnonymous(t, f, f.serveAsBuilt(t, r))
 }
 
 // TestProxyPAT_BearerOnlyFunctionJWTWins: a JWT on Authorization: Bearer and
@@ -288,7 +273,7 @@ func TestProxyPAT_BearerOnlyFunctionJWTWins(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 			r.Header.Set("Authorization", "Bearer "+f.jwt)
 			r.Header.Set(apiTokenName, pat)
-			w := f.serveFn(t, r)
+			w := f.serveAsBuilt(t, r)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			assert.Equal(t, "alice", liveClaims(t, *f.fat)["sub"], "the JWT identity wins")
 		})
@@ -311,7 +296,7 @@ func TestProxyPAT_BearerOnlyFunctionExpiredOrRevokedPATIsAnonymous(t *testing.T)
 			*f.fat = ""
 			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 			r.Header.Set("Authorization", "Bearer "+pat)
-			assertAnonymous(t, f, f.serveFn(t, r))
+			assertAnonymous(t, f, f.serveAsBuilt(t, r))
 		})
 	}
 
@@ -319,7 +304,7 @@ func TestProxyPAT_BearerOnlyFunctionExpiredOrRevokedPATIsAnonymous(t *testing.T)
 		*f.fat = ""
 		r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 		r.Header.Set("Authorization", "Bearer "+f.pat)
-		require.Equal(t, http.StatusOK, f.serveFn(t, r).Code)
+		require.Equal(t, http.StatusOK, f.serveAsBuilt(t, r).Code)
 	})
 }
 
@@ -387,13 +372,10 @@ func TestProxyPAT_OneValidationPerPAT(t *testing.T) {
 		"resource audience": f.patFor(t, liveHost+liveFnPath),
 	} {
 		t.Run(name, func(t *testing.T) {
-			counter := &countingPATValidator{}
+			counter := f.countValidations(t)
 			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 			r.Header.Set("Authorization", "Bearer "+pat)
-			w := f.serveFnWith(t, r, func(next patValidator) patValidator {
-				counter.next = next
-				return counter
-			})
+			w := f.serveAsBuilt(t, r)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			assert.Equal(t, int32(1), counter.calls.Load(), "PASETO validations attempted")
 		})
@@ -436,9 +418,7 @@ func (f *liveRoutesFixture) patFor(t *testing.T, aud string) string {
 // Bearer and returns the status.
 func (f *liveRoutesFixture) sendAs(t *testing.T, method, credential string) int {
 	t.Helper()
-	r := httptest.NewRequest(method, liveFnPath, nil)
-	r.Header.Set("Authorization", "Bearer "+credential)
-	return f.serveFn(t, r).Code
+	return f.serve(t, httptest.NewRequest(method, liveFnPath, nil), credential).Code
 }
 
 // TestProxyPAT_HostAudiencePATDoesNotOutreachTheJWT (#331 quad 2): the
@@ -547,11 +527,8 @@ func TestProxyPAT_BadAPIKeyLocationDoesNotShadowABearerPAT(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			*f.fat = ""
-			counter := &countingPATValidator{}
-			w := f.serveFnWith(t, tc.build(), func(next patValidator) patValidator {
-				counter.next = next
-				return counter
-			})
+			counter := f.countValidations(t)
+			w := f.serveAsBuilt(t, tc.build())
 			if tc.sub == "" {
 				assertAnonymous(t, f, w)
 			} else {
@@ -561,4 +538,47 @@ func TestProxyPAT_BadAPIKeyLocationDoesNotShadowABearerPAT(t *testing.T) {
 			assert.Equal(t, tc.calls, counter.calls.Load(), "PASETO validations attempted")
 		})
 	}
+}
+
+// TestProxyPAT_EmptyHostAudienceAdmitsNoHostPAT (#331 quad 2): with no host
+// audience configured, a function that is not oauth2-protected admits no
+// audience at all, so no PAT is validated there: never one bound to a
+// resource, as the old inspect-only "" audience allowed. An oauth2-protected
+// function still admits its resource audience alone.
+func TestProxyPAT_EmptyHostAudienceAdmitsNoHostPAT(t *testing.T) {
+	t.Run("bearer only", func(t *testing.T) {
+		f := bearerOnlyPATFixture(t)
+		f.cfg.Audience = ""
+		for name, pat := range map[string]string{
+			"host audience":            f.pat,
+			"another resource":         f.patFor(t, liveHost+"/api/v1/other"),
+			"this function's own path": f.patFor(t, liveHost+liveFnPath),
+		} {
+			t.Run(name, func(t *testing.T) {
+				*f.fat = ""
+				counter := f.countValidations(t)
+				assertAnonymous(t, f, f.serve(t, httptest.NewRequest(http.MethodPost, liveFnPath, nil), pat))
+				assert.Zero(t, counter.calls.Load(), "no admitted audience, so nothing to validate")
+			})
+		}
+	})
+	t.Run("oauth2 and bearer", func(t *testing.T) {
+		f := bearerOnlyPATFixture(t, "oauth2", "bearer")
+		f.cfg.Audience = ""
+		*f.fat = ""
+		assertAnonymous(t, f, f.serve(t, httptest.NewRequest(http.MethodPost, liveFnPath, nil), f.pat))
+		assert.Equal(t, http.StatusOK, f.sendAs(t, http.MethodPost, f.patFor(t, liveHost+liveFnPath)), "its resource audience")
+	})
+}
+
+// TestSecuritySchemes_BearerAdmitsAJWTOrAPAT (#331 quad 2): the bearer
+// scheme admits both token types, so its bearerFormat hint must not tell a
+// client generator to expect a JWT alone.
+func TestSecuritySchemes_BearerAdmitsAJWTOrAPAT(t *testing.T) {
+	f := newLiveRoutesFixture(t)
+	ref := (*f.hh.SecuritySchemes())[auth.SchemeBearer]
+	require.NotNil(t, ref)
+	require.NotNil(t, ref.Value)
+	assert.Equal(t, "bearer", ref.Value.Scheme)
+	assert.Equal(t, "JWT or PASETO", ref.Value.BearerFormat)
 }

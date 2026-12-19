@@ -212,6 +212,96 @@ func (fh *KDexFunctionHandler) mirrorsOAuth2(aud string) bool {
 	return fh.oauth2Protected && fh.oauth2Resource != "" && aud == fh.oauth2Resource
 }
 
+// bridgePAT is the PASETO -> authContext bridge. The caller runs it only
+// where the gate runs (an authorization checker is set), and it acts only
+// when (a) the function declares an operation (fh.secured), each of which
+// the gate checks, (b) the request carries a PAT the function admits
+// (patCredentials), and (c) WithAuthentication did not already populate
+// authContext (a JWT wins on mixed-token requests). Otherwise it returns r
+// unchanged.
+//
+// On success the returned request carries a structured authContext
+// (sub/roles/entitlements/scp) derived from the token subject, so the
+// identity gate and the FAT mint in the proxy Rewrite treat the API-token
+// caller exactly like a JWT-authed one. The FAT then stands in for the raw
+// PASETO, which the Rewrite never forwards in a cookie, a header or the
+// query. See kdex-tech/host-manager#103. An invalid, expired, revoked or
+// audience-mismatched PAT leaves the request anonymous, and the gate
+// decides.
+//
+// Which PATs a function admits (#331): `bearer` is the scheme for every
+// host-issued credential, so `Authorization: Bearer <pat>` is read on EVERY
+// gated function, whatever schemes it declares, including on an operation
+// with no security block, which the gate still checks against the
+// function-level grant. The X-API-TOKEN cookie and header and the api_token
+// query are read only when an apiKey* scheme opts the function in. A JWT or
+// session-cookie caller, or one with no credential, never reaches
+// validation: either authContext is already set, or patCredentials finds no
+// PAT-looking token, so they pay no PASETO cost (#103).
+//
+// Resource binding is a property of the TOKEN, not of the function. Only one
+// issuer mints a resource-path audience: the RFC 8707 branch of the token
+// endpoint (auth.OAuth2.writeResourcePATResponse), reached when an
+// authorization_code/refresh_token request carries a recognized `resource`
+// -- the DCR/MCP-client flow. Every other issuer mints the HOST audience,
+// notably /-/apitokens/mint, which backs the developer-keys UI. So the
+// acceptable audiences are derived from what the function's schemes admit
+// (patAudiences). Conditioning the resource audience on the function alone
+// made a CR's own apiKeyHeader/apiKeyQuery alternatives unsatisfiable -- no
+// minted developer key could ever pass.
+func (fh *KDexFunctionHandler) bridgePAT(r *http.Request, authConfig *auth.Config, authExchanger *auth.Exchanger) *http.Request {
+	if !fh.secured || authConfig == nil || authConfig.TokenManager == nil {
+		return r
+	}
+	if _, alreadyLoggedIn := auth.GetAuthContext(r.Context()); alreadyLoggedIn {
+		return r
+	}
+	auds := fh.patAudiences(authConfig.Audience)
+	toks := fh.patCredentials(r, authConfig.TokenPrefix())
+	if len(auds) == 0 || len(toks) == 0 {
+		return r
+	}
+	var validator patValidator = authConfig.TokenManager
+	if fh.validatorOverride != nil {
+		validator = fh.validatorOverride
+	}
+	log := logf.FromContext(r.Context())
+	// One parse and signature verify per candidate, against every audience
+	// the function admits, stopping at the first that validates.
+	var data *apitoken.TokenData
+	for _, tok := range toks {
+		d, err := validator.ValidateTokenForAudiences(r.Context(), tok, auds)
+		if err == nil {
+			data = d
+			break
+		}
+		log.V(1).Info("api token rejected", "function", fh.Function.Name, "err", err.Error())
+	}
+	if data == nil {
+		return r
+	}
+	// The same context the host PAT middleware builds, resolved with the
+	// kind the PAT records, so PASETO and JWT callers get identical
+	// structured entitlements. The backend claims PATAuthContext merges are
+	// resolved only on this bridge path, so a JWT/cookie caller, whose grants
+	// the gate already resolved live (#313), and a downscoped capability
+	// token, whose attenuated entitlements the gate kept, are never
+	// re-resolved or re-inflated here. See #138.
+	ac, err := authExchanger.PATAuthContext(r.Context(), data, auth.SiteProxyPAT)
+	if err != nil {
+		auth.LogPATContextError(r.Context(), err, auth.SiteProxyPAT, "function", fh.Function.Name)
+		return r
+	}
+	// The marker is read solely by GetParsedEntitlements, which then mirrors
+	// these entitlements into the oauth2 bucket, so the caller satisfies an
+	// operation declaring ONLY {oauth2: [...]}. Which PATs carry it:
+	// mirrorsOAuth2. JWT/cookie callers never do.
+	if fh.mirrorsOAuth2(data.Audience) {
+		ac[auth.PATBridgeClaim] = true
+	}
+	return r.WithContext(auth.SetAuthContext(r.Context(), ac))
+}
+
 //nolint:gocyclo
 func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer string) http.Handler {
 	target, err := url.Parse(fn.Status.URL)
@@ -572,7 +662,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 						if isAPIKeyScheme(scheme) {
 							acceptsAPIKey = true
 						}
-						if scheme == "bearer" {
+						if scheme == auth.SchemeBearer {
 							acceptsBearer = true
 						}
 					}
@@ -743,96 +833,9 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		authExchanger := hh.authExchanger
 		hh.mu.RUnlock()
 
-		// PASETO -> authContext bridge. Fires only when (a) the gate runs
-		// (authChecker is set; fh.secured: the function declares an
-		// operation, each of which the gate checks), (b) the request carries
-		// a PAT the function admits (patCredentials), and
-		// (c) WithAuthentication did not already populate authContext (JWT
-		// wins on mixed-token requests). On success the request carries a
-		// structured authContext (sub/roles/entitlements/scp) derived from the
-		// token subject, so the identity gate below and the FAT mint in the
-		// proxy Rewrite treat the API-token caller exactly like a JWT-authed
-		// one. The FAT then stands in for the raw PASETO, which the Rewrite
-		// never forwards in a cookie, a header or the query. See
-		// kdex-tech/host-manager#103.
-		//
-		// Which PATs a function admits (#331): `bearer` is the scheme for every
-		// host-issued credential, so `Authorization: Bearer <pat>` is read on
-		// EVERY gated function, whatever schemes it declares, including on an
-		// operation with no security block, which the gate still checks
-		// against the function-level grant. The X-API-TOKEN
-		// cookie and header and the api_token query are read only when an
-		// apiKey* scheme opts the function in. A JWT or session-cookie caller,
-		// or one with no credential, never reaches ValidateToken: either
-		// authContext is already set, or patCredentials finds no PAT-looking
-		// token, so they pay no PASETO cost (#103).
-		//
-		// Resource binding is a property of the TOKEN, not of the function. Only
-		// one issuer mints a resource-path audience: the RFC 8707 branch of the
-		// token endpoint (auth.OAuth2.writeResourcePATResponse), reached when an
-		// authorization_code/refresh_token request carries a recognized `resource`
-		// — the DCR/MCP-client flow. Every other issuer mints the HOST audience,
-		// notably /-/apitokens/mint, which backs the developer-keys UI. So the
-		// acceptable audiences are derived from what the function's schemes
-		// admit, tried most-specific first (patAudiences). Conditioning the
-		// resource audience on the function alone made a CR's own
-		// apiKeyHeader/apiKeyQuery alternatives unsatisfiable — no minted
-		// developer key could ever pass.
-		if fh.secured && authChecker != nil && authConfig != nil && authConfig.TokenManager != nil {
-			if _, alreadyLoggedIn := auth.GetAuthContext(r.Context()); !alreadyLoggedIn {
-				expectedAuds := fh.patAudiences(authConfig.Audience)
-				if toks := fh.patCredentials(r, authConfig.TokenPrefix()); len(toks) > 0 && len(expectedAuds) > 0 {
-					var validator patValidator = authConfig.TokenManager
-					if fh.wrapPATValidator != nil {
-						validator = fh.wrapPATValidator(validator)
-					}
-					// One parse and signature verify per candidate, against
-					// every audience the function admits (patAudiences),
-					// stopping at the first that validates.
-					var data *apitoken.TokenData
-					var err error
-					for _, tok := range toks {
-						if data, err = validator.ValidateTokenForAudiences(r.Context(), tok, expectedAuds); err == nil {
-							break
-						}
-						// Invalid / expired / revoked / audience-mismatch:
-						// try the next candidate, and with none left leave
-						// the request anonymous and let the gate decide.
-						log.V(1).Info("api token rejected", "function", fn.Name, "err", err.Error())
-					}
-					if err == nil {
-						// The same context the host PAT middleware builds, resolved
-						// with the kind the PAT records, so PASETO and JWT callers
-						// get identical structured entitlements.
-						ac, rerr := authExchanger.PATAuthContext(r.Context(), data, auth.SiteProxyPAT)
-						if rerr != nil {
-							auth.LogPATContextError(r.Context(), rerr, auth.SiteProxyPAT, "function", fn.Name)
-						} else {
-							// Mark this identity as PAT-bridge-originated when the
-							// matched audience allows it (mirrorsOAuth2). A PAT
-							// minted through the authorization-code (oauth2) flow IS
-							// an oauth2 authentication, so GetParsedEntitlements
-							// mirrors these role-resolved entitlements into the
-							// "oauth2" scheme bucket — letting this caller satisfy an
-							// operation that declares ONLY {oauth2: [...]}. This
-							// marker is read solely by GetParsedEntitlements and is
-							// scoped to the PAT path; JWT/cookie callers never carry
-							// it. See kdex-tech/host-manager §4.
-							//
-							// The backend claims PATAuthContext merged are resolved
-							// only on this !alreadyLoggedIn bridge path, so a
-							// JWT/cookie caller, whose grants the gate already
-							// resolved live (#313), and a downscoped capability
-							// token, whose attenuated entitlements the gate kept,
-							// are never re-resolved or re-inflated here. See #138.
-							if fh.mirrorsOAuth2(data.Audience) {
-								ac[auth.PATBridgeClaim] = true
-							}
-							r = r.WithContext(auth.SetAuthContext(r.Context(), ac))
-						}
-					}
-				}
-			}
+		// PASETO -> authContext bridge, only where the gate runs (bridgePAT).
+		if authChecker != nil {
+			r = fh.bridgePAT(r, authConfig, authExchanger)
 		}
 
 		// Enrich the authContext with the SAME host + fn.Spec.ClaimMappings mapper

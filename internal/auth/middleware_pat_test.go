@@ -18,21 +18,17 @@ import "testing"
 // while a JWT (three dot-separated base64 segments, header starting "eyJ") must
 // NOT be mistaken for a PAT.
 func TestLooksLikePAT(t *testing.T) {
-	if !looksLikePAT("v4.public.abcDEF", "") {
+	if !LooksLikePAT("v4.public.abcDEF", "") {
 		t.Fatal("bare PASETO must be detected")
 	}
-	if !looksLikePAT("kd_d_abcDEF", "kd_d_") {
+	if !LooksLikePAT("kd_d_abcDEF", "kd_d_") {
 		t.Fatal("prefixed PAT must be detected")
 	}
-	if looksLikePAT("eyJhbGc.eyJzdWI.sig", "") {
+	if LooksLikePAT("eyJhbGc.eyJzdWI.sig", "") {
 		t.Fatal("JWT must NOT be detected as PAT")
 	}
 	// A brand prefix is configured but the credential is a JWT: still not a PAT.
-	if looksLikePAT("eyJhbGc.eyJzdWI.sig", "kd_d_") {
+	if LooksLikePAT("eyJhbGc.eyJzdWI.sig", "kd_d_") {
 		t.Fatal("JWT must NOT be detected as PAT even when a prefix is configured")
-	}
-	// Exported wrapper must agree with the unexported detector.
-	if LooksLikePAT("v4.public.abc", "") != looksLikePAT("v4.public.abc", "") {
-		t.Fatal("LooksLikePAT wrapper must mirror looksLikePAT")
 	}
 }

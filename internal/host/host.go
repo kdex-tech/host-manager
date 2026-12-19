@@ -1277,16 +1277,18 @@ func (hh *HostHandler) SecuritySchemes() *openapi.SecuritySchemes {
 		},
 	}
 
-	(*req)["bearer"] = &openapi.SecuritySchemeRef{
+	(*req)[auth.SchemeBearer] = &openapi.SecuritySchemeRef{
 		Value: &openapi.SecurityScheme{
-			Description:  "Bearer token on the Authorization header - the default scheme. Admits every host-issued credential: a host JWT or a PASETO API token (PAT)",
-			Type:         "http",
-			Scheme:       "bearer",
-			BearerFormat: "JWT",
+			Description: "Bearer token on the Authorization header - the default scheme. Admits every host-issued credential: a host JWT or a PASETO API token (PAT)",
+			Type:        "http",
+			Scheme:      "bearer",
+			// A hint only (OpenAPI 3: free-form): the credential is either
+			// token type, so a client must not insist on a JWT.
+			BearerFormat: "JWT or PASETO",
 		},
 	}
 
-	(*req)["oauth2"] = &openapi.SecuritySchemeRef{
+	(*req)[auth.SchemeOAuth2] = &openapi.SecuritySchemeRef{
 		Value: &openapi.SecurityScheme{
 			Description: "OAuth2 authentication using Password, Authorization Code, or Client Credentials Flow",
 			Flows: &openapi.OAuthFlows{
