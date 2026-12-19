@@ -54,14 +54,17 @@ func kindsRoleProvider(t *testing.T) auth.InternalIdentityProvider {
 }
 
 // roleGrant is one KDexRoleBinding granting role to subject, narrowed to
-// kinds when any are given.
+// kinds when any are given. The role's rules are rules, or, when nil, read
+// on a resource named after the role itself.
 type roleGrant struct {
 	name, subject, role string
 	kinds               []kdexv1alpha1.SubjectKind
+	rules               []kdexv1alpha1.PolicyRule
 }
 
 // roleProviderFor is the REAL role provider over a fake client holding each
-// grant's binding, and one KDexRole per role granting read on itself.
+// grant's binding, and one KDexRole per grant (so give each grant its own
+// role name).
 func roleProviderFor(t *testing.T, grants ...roleGrant) auth.InternalIdentityProvider {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -70,6 +73,10 @@ func roleProviderFor(t *testing.T, grants ...roleGrant) auth.InternalIdentityPro
 
 	var objs []client.Object
 	for _, grant := range grants {
+		rules := grant.rules
+		if rules == nil {
+			rules = []kdexv1alpha1.PolicyRule{{Resources: []string{grant.role}, Verbs: []string{"read"}}}
+		}
 		objs = append(objs,
 			&kdexv1alpha1.KDexRoleBinding{
 				ObjectMeta: metav1.ObjectMeta{Name: grant.name, Namespace: kindsNamespace},
@@ -84,10 +91,21 @@ func roleProviderFor(t *testing.T, grants ...roleGrant) auth.InternalIdentityPro
 				ObjectMeta: metav1.ObjectMeta{Name: grant.role, Namespace: kindsNamespace},
 				Spec: kdexv1alpha1.KDexRoleSpec{
 					HostRef: corev1.LocalObjectReference{Name: kindsHost},
-					Rules:   []kdexv1alpha1.PolicyRule{{Resources: []string{grant.role}, Verbs: []string{"read"}}},
+					Rules:   rules,
 				},
 			})
 	}
+	c := withHostIndexes(fake.NewClientBuilder().WithScheme(s)).
+		WithObjects(objs...).Build()
+
+	sp, err := auth.NewRoleProvider(context.Background(), c, kindsHost, kindsNamespace, nil)
+	require.NoError(t, err)
+	return sp
+}
+
+// withHostIndexes registers the host index the role provider lists
+// KDexRoleBindings and KDexRoles by, as the manager does.
+func withHostIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
 	byHost := func(o client.Object) []string {
 		switch v := o.(type) {
 		case *kdexv1alpha1.KDexRoleBinding:
@@ -97,14 +115,9 @@ func roleProviderFor(t *testing.T, grants ...roleGrant) auth.InternalIdentityPro
 		}
 		return nil
 	}
-	c := fake.NewClientBuilder().WithScheme(s).
+	return b.
 		WithIndex(&kdexv1alpha1.KDexRoleBinding{}, internal.HOST_INDEX_KEY, byHost).
-		WithIndex(&kdexv1alpha1.KDexRole{}, internal.HOST_INDEX_KEY, byHost).
-		WithObjects(objs...).Build()
-
-	sp, err := auth.NewRoleProvider(context.Background(), c, kindsHost, kindsNamespace, nil)
-	require.NoError(t, err)
-	return sp
+		WithIndex(&kdexv1alpha1.KDexRole{}, internal.HOST_INDEX_KEY, byHost)
 }
 
 // acRecordingChecker captures the whole auth context the proxy gate reads.

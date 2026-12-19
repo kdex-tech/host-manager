@@ -33,11 +33,20 @@ type AuthorizationChecker struct {
 	scopeBuckets bool
 }
 
+// NewEntitlementsCheckerFor builds the entitlements checker the gate runs for
+// a host with the given anonymous entitlements: the default scheme, no
+// grant-ready default, no base entitlements. NewAuthorizationChecker uses it,
+// and so do tests that compare a verdict against the gate's, so the two
+// cannot drift apart.
+func NewEntitlementsCheckerFor(anonymousEntitlements []string) *entitlements.EntitlementsChecker {
+	return entitlements.NewEntitlementsChecker(anonymousEntitlements, "", false)
+}
+
 // NewAuthorizationChecker creates a new authorization checker.
 func NewAuthorizationChecker(anonymousEntitlements []string, log logr.Logger) *AuthorizationChecker {
 	return &AuthorizationChecker{
 		anonymousEntitlements: slices.Clone(anonymousEntitlements),
-		ec:                    entitlements.NewEntitlementsChecker(anonymousEntitlements, "", false).WithLogger(log.WithName("entitlements")),
+		ec:                    NewEntitlementsCheckerFor(anonymousEntitlements).WithLogger(log.WithName("entitlements")),
 		log:                   log,
 	}
 }

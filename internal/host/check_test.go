@@ -189,23 +189,15 @@ type checkWire struct {
 // JSON body.
 func runRealCheck(t *testing.T, held, checks []string) (checkWire, map[string]json.RawMessage) {
 	t.Helper()
+	return runRealCheckAs(t, nil, auth.AuthContext{"sub": "alice", "entitlements": held}, checks)
+}
 
-	cacheManager, err := cache.NewCacheManager("", "foo", nil)
-	require.NoError(t, err)
-	hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
-	hh.authChecker = auth.NewAuthorizationChecker(nil, logr.Discard())
-
-	reqBody, err := json.Marshal(CheckRequest{Checks: checks})
-	require.NoError(t, err)
-	req := httptest.NewRequest("POST", "/-/check", bytes.NewBuffer(reqBody))
-	req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext{
-		"sub":          "alice",
-		"entitlements": held,
-	}))
-	w := httptest.NewRecorder()
-
-	hh.CheckHandler(w, req)
-	require.Equal(t, http.StatusOK, w.Code)
+// runRealCheckAs POSTs checks to /-/check against the REAL authorization
+// checker, built with the host's anonymous entitlements anon, as the caller
+// ac (nil: no auth context at all, an anonymous visitor).
+func runRealCheckAs(t *testing.T, anon []string, ac auth.AuthContext, checks []string) (checkWire, map[string]json.RawMessage) {
+	t.Helper()
+	w := serveCheck(t, func(hh *HostHandler) { hh.authChecker = auth.NewAuthorizationChecker(anon, logr.Discard()) }, ac, checks)
 
 	body := w.Body.Bytes()
 	var raw map[string]json.RawMessage
@@ -214,6 +206,38 @@ func runRealCheck(t *testing.T, held, checks []string) (checkWire, map[string]js
 	require.NoError(t, json.Unmarshal(body, &resp))
 	require.NotNil(t, resp.Passed, "passed must be a non-nil array")
 	return resp, raw
+}
+
+// runMockCheck POSTs checks to /-/check, with no auth context, against the
+// checker double mock, and returns the decoded response.
+func runMockCheck(t *testing.T, mock *checkAuthChecker, checks []string) checkWire {
+	t.Helper()
+	w := serveCheck(t, func(hh *HostHandler) { hh.authChecker = mock }, nil, checks)
+	var resp checkWire
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	return resp
+}
+
+// serveCheck POSTs checks to the /-/check handler of a host that setChecker
+// gives its authorization checker, as the caller ac (nil: no auth context),
+// and requires a 200.
+func serveCheck(t *testing.T, setChecker func(*HostHandler), ac auth.AuthContext, checks []string) *httptest.ResponseRecorder {
+	t.Helper()
+	cacheManager, err := cache.NewCacheManager("", "foo", nil)
+	require.NoError(t, err)
+	hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
+	setChecker(hh)
+
+	reqBody, err := json.Marshal(CheckRequest{Checks: checks})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/-/check", bytes.NewBuffer(reqBody))
+	if ac != nil {
+		req = req.WithContext(auth.SetAuthContext(req.Context(), ac))
+	}
+	w := httptest.NewRecorder()
+	hh.CheckHandler(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	return w
 }
 
 func unsupportedOf(resp checkWire) []string {
@@ -420,25 +444,13 @@ func TestCheck_OverlongCheckIsTruncatedIntoUnsupported(t *testing.T) {
 // string -- 3-part or contextual -- is not handed to the authorization checker
 // at all (so it can never be interned into the entitlements parse cache).
 func TestCheck_OverlongCheckNeverReachesTheChecker(t *testing.T) {
-	cacheManager, err := cache.NewCacheManager("", "foo", nil)
-	require.NoError(t, err)
-	hh := NewHostHandler(nil, "test-host", "default", logr.Discard(), cacheManager)
 	mockAC := &checkAuthChecker{}
-	hh.authChecker = mockAC
-
 	flat := paddedCheck(t, "tags:", ":read", maxCheckStringBytes+1)
 	ctx := paddedCheck(t, "vector_stores:vs_a@tags:", ":read", maxCheckStringBytes+1)
 
-	reqBody, err := json.Marshal(CheckRequest{Checks: []string{flat, ctx, "tags:t:read"}})
-	require.NoError(t, err)
-	req := httptest.NewRequest("POST", "/-/check", bytes.NewBuffer(reqBody))
-	w := httptest.NewRecorder()
-	hh.CheckHandler(w, req)
-	require.Equal(t, http.StatusOK, w.Code)
+	resp := runMockCheck(t, mockAC, []string{flat, ctx, "tags:t:read"})
 
 	assert.Equal(t, []string{"tags:t:read"}, mockAC.seen, "only the short check reaches the checker")
-	var resp checkWire
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, []string{flat[:maxCheckStringBytes], ctx[:maxCheckStringBytes]}, unsupportedOf(resp))
 }
 

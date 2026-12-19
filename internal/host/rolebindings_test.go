@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/kdex-tech/host-manager/internal"
 	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/kdex-tech/host-manager/internal/cache"
 	"github.com/kdex-tech/host-manager/internal/keys"
@@ -70,20 +69,9 @@ func rbProvider(t *testing.T, bindings []*kdexv1alpha1.KDexRoleBinding) (auth.In
 	for _, b := range bindings {
 		objs = append(objs, b)
 	}
-	byHost := func(o client.Object) []string {
-		switch v := o.(type) {
-		case *kdexv1alpha1.KDexRoleBinding:
-			return []string{v.Spec.HostRef.Name}
-		case *kdexv1alpha1.KDexRole:
-			return []string{v.Spec.HostRef.Name}
-		}
-		return nil
-	}
 	var built atomic.Bool
 	lists := &atomic.Int32{}
-	base := fake.NewClientBuilder().WithScheme(s).
-		WithIndex(&kdexv1alpha1.KDexRoleBinding{}, internal.HOST_INDEX_KEY, byHost).
-		WithIndex(&kdexv1alpha1.KDexRole{}, internal.HOST_INDEX_KEY, byHost).
+	base := withHostIndexes(fake.NewClientBuilder().WithScheme(s)).
 		WithObjects(objs...).Build()
 	c := interceptor.NewClient(base, interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {

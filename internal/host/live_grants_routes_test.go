@@ -83,6 +83,9 @@ type liveRoutesOptions struct {
 func newLiveRoutesFixtureWith(t *testing.T, o liveRoutesOptions) *liveRoutesFixture {
 	t.Helper()
 	logf.SetLogger(logr.Discard())
+	if o.clients == nil {
+		o.clients = map[string]auth.AuthClient{}
+	}
 	cm, err := cache.NewCacheManager("", "live-routes-test", nil)
 	require.NoError(t, err)
 	tm, err := apitoken.NewTokenManager(liveHost, apitoken.GenerateDevmodeKeyPair(),
@@ -90,9 +93,6 @@ func newLiveRoutesFixtureWith(t *testing.T, o liveRoutesOptions) *liveRoutesFixt
 	require.NoError(t, err)
 	cfg, err := auth.NewConfigBuilder().
 		WithAuthClientLoader(func() (map[string]auth.AuthClient, error) {
-			if o.clients == nil {
-				return map[string]auth.AuthClient{}, nil
-			}
 			return maps.Clone(o.clients), nil
 		}).
 		WithKeyLoader(func() (*keys.KeyPairs, error) { return keys.GenerateECDSAKeyPair(), nil }).
