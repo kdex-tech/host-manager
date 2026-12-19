@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/golang-jwt/jwt/v5"
 	entitlements "github.com/kdex-tech/entitlements/go"
 	"github.com/kdex-tech/host-manager/internal"
 	"github.com/kdex-tech/host-manager/internal/auth"
@@ -147,12 +151,13 @@ func TestCheck_InvalidOpaqueStringsStayUnsupported(t *testing.T) {
 
 // TestCheck_OpaqueScopesMatchTheGate is the gate-parity proof for #331: for
 // each caller, /-/check's verdict on an opaque scope equals the verdict of
-// the entitlements checker the gate runs -- VerifyEntitlements on the
+// the entitlements checker the gate runs -- VerifyParsedEntitlements on the
 // requirement {bearer: [scope]} -- built exactly as NewAuthorizationChecker
 // builds it (the host's anonymous entitlements, the default scheme, no
-// grant-ready default), over the entitlements the caller presents in the
-// bearer bucket. The want column pins the expected answer, so a change that
-// moved both sides together would still fail.
+// grant-ready default), over the entitlements the production bucketing
+// (GetParsedEntitlements) files for the caller, the PAT bridge's oauth2
+// mirror included. The want column pins the expected answer, so a change
+// that moved both sides together would still fail.
 func TestCheck_OpaqueScopesMatchTheGate(t *testing.T) {
 	const scope = "vector_stores_delete"
 	tests := []struct {
@@ -168,6 +173,8 @@ func TestCheck_OpaqueScopesMatchTheGate(t *testing.T) {
 		{"wildcard grant", nil, auth.AuthContext{"sub": "alice", "entitlements": []string{"vector_stores:*:delete", "*"}}, scope, false},
 		{"verbs all on a resource", nil, auth.AuthContext{"sub": "alice", "entitlements": []string{"vector_stores::all"}}, scope, false},
 		{"placeholder-shaped opaque scope, held", nil, auth.AuthContext{"sub": "alice", "entitlements": []string{"{scope}"}}, "{scope}", true},
+		{"PAT bridge, held", nil, auth.AuthContext{"sub": "alice", "entitlements": []string{scope}, auth.PATBridgeClaim: true}, scope, true},
+		{"PAT bridge, not held", nil, auth.AuthContext{"sub": "alice", "entitlements": []string{"vector_stores_create"}, auth.PATBridgeClaim: true}, scope, false},
 
 		{"anonymous, scope in the anonymous set", []string{scope}, nil, scope, true},
 		{"anonymous, scope not in the anonymous set", []string{"vector_stores_create"}, nil, scope, false},
@@ -179,15 +186,16 @@ func TestCheck_OpaqueScopesMatchTheGate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// The gate's verdict, from the library directly.
-			presented := entitlements.Entitlements{}
+			ctx := context.Background()
 			if tt.ac != nil {
-				if held, _ := tt.ac.GetEntitlements(); len(held) > 0 {
-					presented["bearer"] = held
-				}
+				ctx = auth.SetAuthContext(ctx, tt.ac)
 			}
-			gate := entitlements.NewEntitlementsChecker(tt.anon, "", false).
-				VerifyEntitlements(presented, entitlements.Requirements{{"bearer": {tt.check}}})
+			// The gate's verdict, from the library directly, over the
+			// entitlements the production bucketing presents.
+			presented := auth.NewAuthorizationChecker(tt.anon, logr.Discard()).GetParsedEntitlements(ctx)
+			ec := entitlements.NewEntitlementsChecker(tt.anon, "", false)
+			gate := ec.VerifyParsedEntitlements(presented,
+				ec.ParseRequirements(entitlements.Requirements{{"bearer": {tt.check}}}))
 			require.Equal(t, tt.want, gate, "the gate's verdict")
 
 			resp, raw := runRealCheckAs(t, tt.anon, tt.ac, []string{tt.check})
@@ -257,12 +265,93 @@ func TestCheck_OpaqueScopeFromAKDexRole(t *testing.T) {
 		f.cfg.WithAuthentication(f.ex)(mux).ServeHTTP(w, r)
 		assertResp(t, w)
 	})
+
+	// The verdict matches a real gated route (#331 quad): for a function
+	// declaring S under its security schemes, /-/check passes S exactly when
+	// the same credential's POST to the function answers 200. The bearer
+	// JWT's `scope` claim varies: a scope without the entitlements family
+	// leaves the JWT holding no entitlements, an anonymous caller on both
+	// sides, so the host's anonymous set (when it has one) decides for both.
+	//
+	// The PAT rows on the bearer-only shape are skipped: today the proxy
+	// does not bridge a PAT on a function declaring no apiKey* or oauth2
+	// scheme, so the route and /-/check disagree there, and whether the
+	// proxy should change is a pending decision.
+	t.Run("matches a real gated route", func(t *testing.T) {
+		scopeClaims := []string{"openid email roles entitlements", "openid", "openid email", "openid entitlements", "openid roles"}
+		shapes := []struct {
+			name      string
+			schemes   []string
+			bearerPAT bool // a PAT row here awaits the proxy decision
+		}{
+			{"bearer only", []string{"bearer"}, true},
+			{"bearer or apiKey", []string{"bearer", "apiKeyHeader", "apiKeyQuery"}, false},
+			{"bearer or apiKey or oauth2", []string{"bearer", "apiKeyHeader", "apiKeyQuery", "oauth2"}, false},
+		}
+		for _, shape := range shapes {
+			for _, s := range []string{"vector_stores_create", "vector_stores_delete", "backoffice"} {
+				granted := s != "backoffice"
+				for _, withAnon := range []bool{false, true} {
+					var anonymous []string
+					if withAnon {
+						// The function's identity grant too, so the
+						// anonymous set alone can pass the gate.
+						anonymous = []string{s, "functions::read"}
+					}
+					for _, claim := range scopeClaims {
+						g := newLiveRoutesFixtureWith(t, liveRoutesOptions{
+							idp:       idp,
+							fnScopes:  []string{s},
+							fnSchemes: shape.schemes,
+							jwtClaims: jwt.MapClaims{"scope": claim},
+							anonymous: anonymous,
+							clients:   map[string]auth.AuthClient{clientID: {ClientID: clientID, ClientSecret: clientSecret}},
+						})
+						gcc, err := g.ex.LoginClient(t.Context(), clientID, clientSecret, "")
+						require.NoError(t, err)
+						for _, cred := range []struct {
+							name, token string
+							holds       bool // the credential presents entitlements
+							pat         bool
+						}{
+							{"bearer jwt", g.jwt, slices.Contains(strings.Fields(claim), "entitlements"), false},
+							{"pat", g.pat, true, true},
+							{"client_credentials", gcc.AccessToken, true, false},
+							{"none", "", false, false},
+						} {
+							name := fmt.Sprintf("%s/%s/anon=%v/scope=%s/%s", shape.name, s, withAnon, strings.ReplaceAll(claim, " ", "+"), cred.name)
+							t.Run(name, func(t *testing.T) {
+								if cred.pat && shape.bearerPAT {
+									t.Skip("PAT on bearer-only function: pending proxy decision, #331")
+								}
+								body, err := json.Marshal(CheckRequest{Checks: []string{s}})
+								require.NoError(t, err)
+								w := g.serve(t, httptest.NewRequest(http.MethodPost, "/-/check", bytes.NewReader(body)), cred.token)
+								require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+								var resp checkWire
+								require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+								passed := slices.Contains(resp.Passed, s)
+								want := (cred.holds && granted) || (!cred.holds && withAnon)
+								assert.Equal(t, want, passed, "the expected verdict")
+
+								fw := g.serve(t, httptest.NewRequest(http.MethodPost, liveFnPath, nil), cred.token)
+								require.Contains(t, []int{http.StatusOK, http.StatusUnauthorized, http.StatusForbidden}, fw.Code, fw.Body.String())
+								assert.Equal(t, fw.Code == http.StatusOK, passed,
+									"/-/check must pass %s exactly when the route answers 200 (route %d)", s, fw.Code)
+							})
+						}
+					}
+				}
+			}
+		}
+	})
 }
 
 // opaqueScopeRoleProvider is the REAL role provider over a fake client: a
 // `*` binding narrowed to [User] and another narrowed to [Client], each to a
 // KDexRole granting the opaque scopes vector_stores_create and
-// vector_stores_delete through `scopes:` plus verbs: [all] on vector_stores.
+// vector_stores_delete through `scopes:` plus verbs: [all] on vector_stores
+// and on functions (so a caller can reach a gated function).
 func opaqueScopeRoleProvider(t *testing.T) auth.InternalIdentityProvider {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -272,6 +361,7 @@ func opaqueScopeRoleProvider(t *testing.T) auth.InternalIdentityProvider {
 	rules := []kdexv1alpha1.PolicyRule{
 		{Scopes: []string{"vector_stores_create", "vector_stores_delete"}},
 		{Resources: []string{"vector_stores"}, Verbs: []string{"all"}},
+		{Resources: []string{"functions"}, Verbs: []string{"all"}},
 	}
 	var objs []client.Object
 	for _, b := range []struct {

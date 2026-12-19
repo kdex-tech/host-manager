@@ -69,9 +69,12 @@ type liveRoutesOptions struct {
 	idp          auth.InternalIdentityProvider
 	hostMappings []dmapper.MappingRule
 	fnScopes     []string
-	fnMappings   []dmapper.MappingRule
-	jwtClaims    jwt.MapClaims
-	anonymous    []string
+	// fnSchemes, when set, declares fnScopes as one security alternative
+	// per scheme, instead of under oauth2, bearer and the apiKey schemes.
+	fnSchemes  []string
+	fnMappings []dmapper.MappingRule
+	jwtClaims  jwt.MapClaims
+	anonymous  []string
 	// clients are the host's configured auth clients, so a test can mint a
 	// real client_credentials token (Exchanger.LoginClient).
 	clients map[string]auth.AuthClient
@@ -128,6 +131,9 @@ func newLiveRoutesFixtureWith(t *testing.T, o liveRoutesOptions) *liveRoutesFixt
 	}))
 	t.Cleanup(upstream.Close)
 	fn := newReadyFunctionWithOAuth2AndAPIKey(t, liveFnPath, o.fnScopes)
+	if o.fnSchemes != nil {
+		fn = newReadyFunctionWithSchemes(t, liveFnPath, o.fnScopes, o.fnSchemes)
+	}
 	fn.Spec.ClaimMappings = o.fnMappings
 	fn.Status.URL = upstream.URL
 

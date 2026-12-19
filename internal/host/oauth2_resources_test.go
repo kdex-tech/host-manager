@@ -84,6 +84,23 @@ func newReadyFunctionWithOAuth2AndAPIKey(_ *testing.T, basePath string, scopes [
 	}
 }
 
+// newReadyFunctionWithSchemes returns a KDexFunction that is Ready and has a
+// single POST operation on basePath whose Security holds one alternative per
+// scheme, each {scheme: scopes}.
+func newReadyFunctionWithSchemes(t *testing.T, basePath string, scopes, schemes []string) kdexv1alpha1.KDexFunction {
+	security := make([]map[string][]string, 0, len(schemes))
+	for _, scheme := range schemes {
+		security = append(security, map[string][]string{scheme: scopes})
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"security":  security,
+		"responses": map[string]any{"200": map[string]string{"description": "ok"}},
+	})
+	fn := newReadyFunctionBearerOnly(t, basePath)
+	fn.Spec.API.Paths[basePath] = kdexv1alpha1.PathItem{Post: &runtime.RawExtension{Raw: raw}}
+	return fn
+}
+
 // newReadyFunctionBearerOnly returns a KDexFunction that is Ready and has a
 // single POST operation on basePath whose Security contains only {"bearer": []}.
 func newReadyFunctionBearerOnly(_ *testing.T, basePath string) kdexv1alpha1.KDexFunction {
