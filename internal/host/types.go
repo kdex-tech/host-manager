@@ -445,13 +445,15 @@ type KDexFunctionHandler struct {
 	// on the function's API declares an apiKey* security scheme (apiKeyCookie /
 	// apiKeyHeader / apiKeyQuery). It is the opt-in for the OTHER PAT
 	// locations -- the X-API-TOKEN cookie and header and the api_token query --
-	// which the bridge reads only then, and it admits the host audience. See
-	// kdex-tech/host-manager#103.
+	// which the bridge reads only then, and it admits the host audience. It
+	// also lets a host-audience PAT satisfy oauth2-only alternatives
+	// (mirrorsOAuth2). See kdex-tech/host-manager#103.
 	acceptsAPIKey bool
 	// acceptsBearer is set at handler-build time when at least one operation
 	// declares the bearer scheme. On an oauth2-protected function it admits
-	// the host audience beside the resource audience; a function that is not
-	// oauth2-protected admits the host audience either way (patAudiences).
+	// the host audience beside the resource audience, for the bearer
+	// alternatives only; a function that is not oauth2-protected admits the
+	// host audience either way (patAudiences).
 	acceptsBearer bool
 	// oauth2Protected is set at handler-build time when this function declares the
 	// built-in "oauth2" security scheme on any operation. A PAT is then

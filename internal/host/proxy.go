@@ -156,9 +156,10 @@ func (fh *KDexFunctionHandler) patCredential(r *http.Request, tokenPrefix string
 // and a bearer-only function accepts the host audience alone: it is not an
 // RFC 8707 resource, no issuer mints a resource audience for it, and a PAT
 // bound to any resource (its own path included) is refused there. A function
-// declaring oauth2 beside bearer or apiKey* accepts both, which does not
-// weaken RFC 8707: a PAT bound to resource A presented at resource B fails
-// every entry (A != B, A != host), so cross-resource replay stays blocked.
+// declaring oauth2 beside bearer or apiKey* accepts both. A PAT bound to
+// resource A presented at resource B fails every entry (A != B, A != host),
+// so cross-resource replay stays blocked. Which alternatives a validated PAT
+// then satisfies depends on the audience it matched (mirrorsOAuth2).
 func (fh *KDexFunctionHandler) patAudiences(hostAudience string) []string {
 	auds := make([]string, 0, 2)
 	if fh.oauth2Protected && fh.oauth2Resource != "" {
@@ -168,6 +169,31 @@ func (fh *KDexFunctionHandler) patAudiences(hostAudience string) []string {
 		auds = append(auds, hostAudience)
 	}
 	return auds
+}
+
+// mirrorsOAuth2 reports whether a PAT this function validated for audience
+// aud is marked auth.PATBridgeClaim, which mirrors the caller's entitlements
+// into the "oauth2" scheme bucket so the PAT satisfies alternatives declared
+// only under oauth2. Two cases, and no other:
+//
+//   - the PAT is bound to this function's RFC 8707 resource: it was minted
+//     through the oauth2 flow for exactly this resource, so it IS an oauth2
+//     authentication here;
+//   - the function declares an apiKey* scheme: the pre-#331 rule, under
+//     which a host-audience developer key satisfies every alternative of a
+//     function opting into PAT locations (knowdb-mcp: bearer + apiKey* +
+//     oauth2).
+//
+// A host-audience PAT on a function declaring bearer and oauth2 but no
+// apiKey* therefore satisfies the bearer alternatives only, exactly as the
+// same user's JWT does: admitting the host audience for bearer must not let
+// the PAT out-reach the JWT on oauth2-only alternatives, per function or per
+// operation (#331 quad 2).
+func (fh *KDexFunctionHandler) mirrorsOAuth2(aud string) bool {
+	if fh.acceptsAPIKey {
+		return true
+	}
+	return fh.oauth2Protected && fh.oauth2Resource != "" && aud == fh.oauth2Resource
 }
 
 //nolint:gocyclo
@@ -758,15 +784,16 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 						if rerr != nil {
 							auth.LogPATContextError(r.Context(), rerr, auth.SiteProxyPAT, "function", fn.Name)
 						} else {
-							// Mark this identity as PAT-bridge-originated. A PAT
+							// Mark this identity as PAT-bridge-originated when the
+							// matched audience allows it (mirrorsOAuth2). A PAT
 							// minted through the authorization-code (oauth2) flow IS
 							// an oauth2 authentication, so GetParsedEntitlements
 							// mirrors these role-resolved entitlements into the
 							// "oauth2" scheme bucket — letting this caller satisfy an
 							// operation that declares ONLY {oauth2: [...]}. This
 							// marker is read solely by GetParsedEntitlements and is
-							// scoped to the PAT path; JWT/cookie/apiKey callers never
-							// carry it. See kdex-tech/host-manager §4.
+							// scoped to the PAT path; JWT/cookie callers never carry
+							// it. See kdex-tech/host-manager §4.
 							//
 							// The backend claims PATAuthContext merged are resolved
 							// only on this !alreadyLoggedIn bridge path, so a
@@ -774,7 +801,9 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 							// resolved live (#313), and a downscoped capability
 							// token, whose attenuated entitlements the gate kept,
 							// are never re-resolved or re-inflated here. See #138.
-							ac[auth.PATBridgeClaim] = true
+							if fh.mirrorsOAuth2(data.Audience) {
+								ac[auth.PATBridgeClaim] = true
+							}
 							r = r.WithContext(auth.SetAuthContext(r.Context(), ac))
 						}
 					}

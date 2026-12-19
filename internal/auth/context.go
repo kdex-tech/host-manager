@@ -17,10 +17,12 @@ const (
 	authContextKey ContextKey = "auth"
 
 	// PATBridgeClaim is the auth-context claim set ONLY by the proxy PAT
-	// bridge (internal/host/proxy.go) when it authenticates an
-	// audience-bound PASETO PAT and resolves the subject's role-derived
-	// entitlements. A PAT minted through the authorization-code (oauth2)
-	// flow is semantically an oauth2 authentication, so callers carrying
+	// bridge (internal/host/proxy.go) when it authenticates a PASETO PAT
+	// bound to the function's RFC 8707 resource, or any PAT on a function
+	// declaring an apiKey* scheme (KDexFunctionHandler.mirrorsOAuth2), and
+	// resolves the subject's role-derived entitlements. A PAT minted through
+	// the authorization-code (oauth2) flow is semantically an oauth2
+	// authentication, so callers carrying
 	// this marker have their role-resolved entitlements mirrored into the
 	// "oauth2" scheme bucket (in addition to "bearer") by
 	// GetParsedEntitlements — letting them satisfy oauth2-only operation

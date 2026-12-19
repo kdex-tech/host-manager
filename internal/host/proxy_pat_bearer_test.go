@@ -13,6 +13,7 @@ import (
 	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/runtime"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 )
 
@@ -317,5 +318,99 @@ func TestProxyPAT_BearerOnlyFunctionExpiredOrRevokedPATIsAnonymous(t *testing.T)
 		r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
 		r.Header.Set("Authorization", "Bearer "+f.pat)
 		require.Equal(t, http.StatusOK, f.serveFn(t, r).Code)
+	})
+}
+
+// withOperations replaces the fixture function's operations on liveFnPath:
+// ops maps POST or PUT to the operation's security array as JSON, or to ""
+// for an operation with no security block.
+func (f *liveRoutesFixture) withOperations(t *testing.T, ops map[string]string) {
+	t.Helper()
+	item := kdexv1alpha1.PathItem{}
+	for method, security := range ops {
+		op := `{"responses":{"200":{"description":"ok"}}}`
+		if security != "" {
+			op = `{"security":` + security + `,"responses":{"200":{"description":"ok"}}}`
+		}
+		raw := &runtime.RawExtension{Raw: []byte(op)}
+		switch method {
+		case http.MethodPost:
+			item.Post = raw
+		case http.MethodPut:
+			item.Put = raw
+		default:
+			t.Fatalf("withOperations: unsupported method %s", method)
+		}
+	}
+	f.hh.functions[0].Spec.API.Paths = map[string]kdexv1alpha1.PathItem{liveFnPath: item}
+}
+
+// patFor mints a PAT for alice bound to aud.
+func (f *liveRoutesFixture) patFor(t *testing.T, aud string) string {
+	t.Helper()
+	pat, err := f.tm.MintStatelessKey(aud, "alice", kdexv1alpha1.SubjectKindUser, "read", "", time.Hour)
+	require.NoError(t, err)
+	return pat
+}
+
+// sendAs sends method to the function with credential on Authorization:
+// Bearer and returns the status.
+func (f *liveRoutesFixture) sendAs(t *testing.T, method, credential string) int {
+	t.Helper()
+	r := httptest.NewRequest(method, liveFnPath, nil)
+	r.Header.Set("Authorization", "Bearer "+credential)
+	return f.serveFn(t, r).Code
+}
+
+// TestProxyPAT_HostAudiencePATDoesNotOutreachTheJWT (#331 quad 2): the
+// bridge's oauth2 mirror, which lets a PAT satisfy an alternative declared
+// only under oauth2, is set only for a PAT bound to the function's RFC 8707
+// resource, or on a function declaring an apiKey* scheme (pre-#331
+// behaviour, which knowdb-mcp relies on). A host-audience PAT on a function
+// declaring oauth2 and bearer, and no apiKey*, satisfies the bearer
+// alternatives only, exactly as the same user's JWT does.
+func TestProxyPAT_HostAudiencePATDoesNotOutreachTheJWT(t *testing.T) {
+	const (
+		oauth2Alt = `{"oauth2":["` + liveVSGrant + `"]}`
+		bearerAlt = `{"bearer":["vector_stores:other:read"]}`
+		apiKeyAlt = `{"apiKeyHeader":["vector_stores:other:read"]}`
+	)
+	resource := liveHost + liveFnPath
+
+	t.Run("oauth2 or bearer, no apiKey", func(t *testing.T) {
+		f := bearerOnlyPATFixture(t)
+		f.withOperations(t, map[string]string{http.MethodPost: "[" + oauth2Alt + "," + bearerAlt + "]"})
+		assert.Equal(t, http.StatusForbidden, f.sendAs(t, http.MethodPost, f.jwt), "the JWT holds no oauth2 bucket")
+		assert.Equal(t, http.StatusForbidden, f.sendAs(t, http.MethodPost, f.pat), "a host PAT gets what the JWT gets")
+		assert.Equal(t, http.StatusOK, f.sendAs(t, http.MethodPost, f.patFor(t, resource)), "a resource-bound PAT satisfies oauth2")
+	})
+
+	t.Run("oauth2 or bearer or apiKey", func(t *testing.T) {
+		f := bearerOnlyPATFixture(t)
+		f.withOperations(t, map[string]string{http.MethodPost: "[" + oauth2Alt + "," + bearerAlt + "," + apiKeyAlt + "]"})
+		assert.Equal(t, http.StatusForbidden, f.sendAs(t, http.MethodPost, f.jwt))
+		assert.Equal(t, http.StatusOK, f.sendAs(t, http.MethodPost, f.pat), "apiKey* keeps the mirror for a host PAT (v0.40.3)")
+		assert.Equal(t, http.StatusOK, f.sendAs(t, http.MethodPost, f.patFor(t, resource)))
+	})
+
+	t.Run("bearer on one operation, oauth2 on another", func(t *testing.T) {
+		f := bearerOnlyPATFixture(t)
+		f.withOperations(t, map[string]string{
+			http.MethodPost: `[{"bearer":["` + liveVSGrant + `"]}]`,
+			http.MethodPut:  "[" + oauth2Alt + "]",
+		})
+		for name, tc := range map[string]struct {
+			credential string
+			post, put  int
+		}{
+			"jwt":                {f.jwt, http.StatusOK, http.StatusForbidden},
+			"host pat":           {f.pat, http.StatusOK, http.StatusForbidden},
+			"resource-bound pat": {f.patFor(t, resource), http.StatusOK, http.StatusOK},
+		} {
+			t.Run(name, func(t *testing.T) {
+				assert.Equal(t, tc.post, f.sendAs(t, http.MethodPost, tc.credential), "POST (bearer)")
+				assert.Equal(t, tc.put, f.sendAs(t, http.MethodPut, tc.credential), "PUT (oauth2 only)")
+			})
+		}
 	})
 }
