@@ -128,7 +128,7 @@ type patValidator interface {
 // or "" when the request carries none the function admits.
 //
 // `bearer` is the scheme for every host-issued credential, so a PAT on
-// `Authorization: Bearer` is read for every secured function (#331). The
+// `Authorization: Bearer` is read for every function the gate checks (#331). The
 // X-API-TOKEN cookie and header and the api_token query are the apiKey*
 // locations: they are read only when the function declares an apiKey*
 // scheme (#103), and are tried first, as they always were.
@@ -494,8 +494,10 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	// The PASETO->authContext bridge's per-function inputs, at per-function
 	// (not per-operation) granularity, matching the existing identity gate:
 	//
-	//   - secured: any operation declares a security block. A PAT on
-	//     Authorization: Bearer is bridged for every secured function (#331).
+	//   - secured: the function declares an operation. The gate checks every
+	//     declared operation -- one with no security block still needs the
+	//     function-level grant (functions:<basePath>) -- so a PAT on
+	//     Authorization: Bearer is bridged wherever the gate runs (#331).
 	//   - acceptsAPIKey: any operation declares an apiKey* scheme. It opts
 	//     the function into the X-API-TOKEN cookie and header and the
 	//     api_token query as PAT locations, and into the host audience
@@ -524,6 +526,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 			}
 			key := method + " " + p
 			declaredOps[key] = struct{}{}
+			secured = true
 
 			// Parse the binding declaration even when the op has no security
 			// block: a malformed declaration is an authoring error worth
@@ -545,7 +548,6 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 					return failClosed(nil, "operation declares security but no authorization checker is configured; function not routed", "route", key)
 				}
 				raw := make([]kdexv1alpha1.SecurityRequirement, 0, len(*op.Security))
-				secured = true
 				for _, s := range *op.Security {
 					sr := kdexv1alpha1.SecurityRequirement(s)
 					raw = append(raw, sr)
@@ -606,10 +608,10 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	// Detect whether THIS function is oauth2-protected (declares the built-in
 	// "oauth2" scheme on any operation) and, if so, capture its RFC 8707 resource
 	// URI, the audience a PAT is validated against first (patAudiences). See
-	// Plan B Task 9. An oauth2 operation declares security, so it is secured.
+	// Plan B Task 9. An oauth2 operation is a declared operation, so the
+	// function is already secured.
 	if res, ok := hh.oauth2ResourceLocked(fn.Spec.API.BasePath); ok {
 		fh.oauth2Protected = true
-		fh.secured = true
 		fh.oauth2Resource = res.Resource
 		fh.oauth2Scopes = res.Scopes
 	}
@@ -724,9 +726,10 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		authExchanger := hh.authExchanger
 		hh.mu.RUnlock()
 
-		// PASETO -> authContext bridge. Fires only when (a) this function is
-		// secured (fh.secured: some operation declares security), (b) the
-		// request carries a PAT the function admits (patCredential), and
+		// PASETO -> authContext bridge. Fires only when (a) the gate runs
+		// (authChecker is set; fh.secured: the function declares an
+		// operation, each of which the gate checks), (b) the request carries
+		// a PAT the function admits (patCredential), and
 		// (c) WithAuthentication did not already populate authContext (JWT
 		// wins on mixed-token requests). On success the request carries a
 		// structured authContext (sub/roles/entitlements/scp) derived from the
@@ -738,7 +741,9 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		//
 		// Which PATs a function admits (#331): `bearer` is the scheme for every
 		// host-issued credential, so `Authorization: Bearer <pat>` is read on
-		// EVERY secured function, whatever schemes it declares. The X-API-TOKEN
+		// EVERY gated function, whatever schemes it declares, including on an
+		// operation with no security block, which the gate still checks
+		// against the function-level grant. The X-API-TOKEN
 		// cookie and header and the api_token query are read only when an
 		// apiKey* scheme opts the function in. A JWT or session-cookie caller,
 		// or one with no credential, never reaches ValidateToken: either
@@ -756,7 +761,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		// resource audience on the function alone made a CR's own
 		// apiKeyHeader/apiKeyQuery alternatives unsatisfiable — no minted
 		// developer key could ever pass.
-		if fh.secured && authConfig != nil && authConfig.TokenManager != nil {
+		if fh.secured && authChecker != nil && authConfig != nil && authConfig.TokenManager != nil {
 			if _, alreadyLoggedIn := auth.GetAuthContext(r.Context()); !alreadyLoggedIn {
 				expectedAuds := fh.patAudiences(authConfig.Audience)
 				if tok := fh.patCredential(r, authConfig.TokenPrefix()); tok != "" && len(expectedAuds) > 0 {

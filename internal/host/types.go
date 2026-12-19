@@ -432,14 +432,16 @@ type KDexFunctionHandler struct {
 	// answered 404 before the lookup (#293).
 	declaredMethods map[string][]string
 	patternMux      *http.ServeMux
-	// secured is set at handler-build time when at least one operation on the
-	// function's API declares a security block. It opts the per-function
-	// handler into the PASETO->authContext bridge for a PAT presented as
-	// `Authorization: Bearer <pat>`: `bearer` is the scheme for every
-	// host-issued credential, so a PAT there is bridged on every secured
-	// function, whatever schemes it declares (#331). Only a request carrying a
-	// PAT-looking credential pays a PASETO validation, so the global hot path
-	// and JWT/cookie callers pay none (#103).
+	// secured is set at handler-build time when the function declares at
+	// least one operation, with or without a security block: the gate checks
+	// every declared operation, one with no security block against the
+	// function-level grant. It opts the per-function handler into the
+	// PASETO->authContext bridge for a PAT presented on the Authorization
+	// header (`bearer` is the scheme for every host-issued credential), so a
+	// PAT there is bridged wherever the gate runs, whatever schemes the
+	// function declares (#331). Only a request carrying a PAT-looking
+	// credential pays a PASETO validation, so the global hot path and
+	// JWT/cookie callers pay none (#103).
 	secured bool
 	// acceptsAPIKey is set at handler-build time when at least one operation
 	// on the function's API declares an apiKey* security scheme (apiKeyCookie /

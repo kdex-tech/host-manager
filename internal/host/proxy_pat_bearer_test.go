@@ -351,6 +351,31 @@ func TestProxyPAT_BearerSchemeIsCaseInsensitive(t *testing.T) {
 	}
 }
 
+// TestProxyPAT_NoSecurityFunctionBridgesWhereTheGateRuns (#331 quad 2): an
+// operation with no security block is still gated on the function-level
+// grant (functions:<basePath>), so the bridge runs there too. The same user's
+// JWT and host PAT get the same answer: both pass holding the grant, and both
+// are refused without it.
+func TestProxyPAT_NoSecurityFunctionBridgesWhereTheGateRuns(t *testing.T) {
+	t.Run("holding the function grant", func(t *testing.T) {
+		f := bearerOnlyPATFixture(t)
+		f.withOperations(t, map[string]string{http.MethodPost: ""})
+		assert.Equal(t, http.StatusOK, f.sendAs(t, http.MethodPost, f.jwt), "the JWT")
+		assert.Equal(t, http.StatusOK, f.sendAs(t, http.MethodPost, f.pat), "the host PAT")
+	})
+	t.Run("without the function grant", func(t *testing.T) {
+		f := newLiveRoutesFixtureWith(t, liveRoutesOptions{
+			idp:       stubInternalIdentityProvider{roles: []string{liveRoleName}, ents: []string{"pages::read"}},
+			fnScopes:  []string{liveVSGrant},
+			fnSchemes: []string{"bearer"},
+		})
+		f.withOperations(t, map[string]string{http.MethodPost: ""})
+		jwtCode := f.sendAs(t, http.MethodPost, f.jwt)
+		require.NotEqual(t, http.StatusOK, jwtCode, "precondition: the JWT is refused")
+		assert.Equal(t, jwtCode, f.sendAs(t, http.MethodPost, f.pat), "the PAT is refused as the JWT is")
+	})
+}
+
 // withOperations replaces the fixture function's operations on liveFnPath:
 // ops maps POST or PUT to the operation's security array as JSON, or to ""
 // for an operation with no security block.
