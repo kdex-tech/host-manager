@@ -145,7 +145,7 @@ func TestTokenHandler_TokenExchange_LackingTheGrantIsAnsweredAsUnknownTarget(t *
 func TestTokenHandler_ClientCredentialsResource_LackingTheGrantIsRefused(t *testing.T) {
 	o := newClientCredentialsResourceOAuth2(t)
 	// clientCredsStubIdentityProvider{} resolves no grants for the client.
-	o.ExchangeTargets = map[string]ExchangeTarget{
+	o.ClientCredentialsTargets = map[string]ExchangeTarget{
 		"/db/v1":    grantTarget("aud-db", "functions:/db/v1:read", nil),
 		"/other/v1": permitAll("aud-other"),
 	}
@@ -164,6 +164,38 @@ func TestTokenHandler_ClientCredentialsResource_LackingTheGrantIsRefused(t *test
 	assert.Equal(t, http.StatusBadRequest, lackingCode)
 	assert.Equal(t, notAllowedCode, lackingCode)
 	assert.Equal(t, notAllowedBody, lackingBody, "lacking the grant must read exactly as a resource the client may not name")
+}
+
+// Each grant reads its own target map: exchange reads ExchangeTargets (no
+// internal functions), client_credentials reads ClientCredentialsTargets
+// (internal included). A resource in only the other map is no target. #332.
+func TestTokenHandler_EachGrantReadsItsOwnTargets(t *testing.T) {
+	o := newClientCredentialsResourceOAuth2(t)
+	// "/db/v1" is a client_credentials target only; "/unregistered/v1",
+	// which the client may name, is an exchange target only.
+	o.ExchangeTargets = map[string]ExchangeTarget{"/unregistered/v1": permitAll("aud-unregistered")}
+
+	t.Run("exchange ignores ClientCredentialsTargets", func(t *testing.T) {
+		fat := mintTestFAT(t, o, "alice", "https://fn-a.ns.svc.cluster.local")
+		rec := postToken(t, o, url.Values{
+			"grant_type":    {GRANT_TYPE_TOKEN_EXCHANGE},
+			"subject_token": {fat},
+			"resource":      {"/db/v1"},
+		})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.JSONEq(t, `{"error":"invalid_target","error_description":"unknown resource"}`, rec.Body.String())
+	})
+
+	t.Run("client_credentials ignores ExchangeTargets", func(t *testing.T) {
+		rec := postToken(t, o, url.Values{
+			"grant_type":    {"client_credentials"},
+			"client_id":     {ccrClientID},
+			"client_secret": {ccrClientSecret},
+			"resource":      {"/unregistered/v1"},
+		})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Equal(t, "invalid_target", decodeOAuthError(t, rec)["error"])
+	})
 }
 
 // LoginClientResource mints for a client holding the target's grant, and

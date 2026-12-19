@@ -51,25 +51,38 @@ const (
 type texStubIdentityProvider struct{}
 
 // texE2EInternalBasePath is a spec.Internal function's basePath: never an
-// exchange target, though texE2ESubject holds its grant (#332).
+// exchange target, though texE2ESubject holds its grant, but still a
+// client_credentials target for a client allowed to name it (#332).
 const texE2EInternalBasePath = "/v1/hidden"
+
+// The confidential clients the harness configures. Both hold the internal
+// function's grant; only texE2EAllowedClient lists it in AllowedResources.
+const (
+	texE2EAllowedClient  = "internal-caller"
+	texE2EStrangerClient = "stranger"
+	texE2EClientSecret   = "s3cret"
+)
 
 func (texStubIdentityProvider) FindInternal(string, string) (jwt.MapClaims, error) {
 	return jwt.MapClaims{}, nil
 }
 
 func (texStubIdentityProvider) FindInternalRolesAndEntitlements(bs auth.BindingSubject, _ *auth.BindingNames) ([]string, []string, error) {
-	if bs.Key != texE2ESubject {
-		return nil, nil, nil
+	switch bs.Key {
+	case texE2ESubject:
+		return []string{"internal-reader"}, []string{"functions:/v1/internal:read", "functions:" + texE2EInternalBasePath + ":read"}, nil
+	case texE2EAllowedClient, texE2EStrangerClient:
+		return []string{"internal-caller"}, []string{"functions:" + texE2EInternalBasePath + ":read"}, nil
 	}
-	return []string{"internal-reader"}, []string{"functions:/v1/internal:read", "functions:" + texE2EInternalBasePath + ":read"}, nil
+	return nil, nil, nil
 }
 
 // newTokenExchangeE2EMux builds a REAL HostHandler (mirroring
 // mcp_oauth2_e2e_test.go's newE2EHarness) with three Ready functions -- a
 // function A at /v1/public, a peer function B at /v1/internal, and a
-// spec.Internal function at texE2EInternalBasePath -- and returns the mux the
-// host itself wires /-/token onto via hh.tokenHandler.
+// spec.Internal function at texE2EInternalBasePath -- and two confidential
+// clients, and returns the mux the host itself wires /-/token onto via
+// hh.tokenHandler.
 // This drives the actual exchangeTargetAudiences() snapshot (Task 1) and the
 // 3 ResourceAudiences/ExchangeTargets wiring sites in handlers.go, not a
 // hand-built auth.OAuth2{ExchangeTargets: ...}.
@@ -126,6 +139,20 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 			Private:   signerKey,
 		},
 		TokenTTL: ttl,
+		Clients: map[string]auth.AuthClient{
+			texE2EAllowedClient: {
+				ClientID:          texE2EAllowedClient,
+				ClientSecret:      texE2EClientSecret,
+				AllowedGrantTypes: []string{auth.GRANT_TYPE_CLIENT_CREDENTIALS},
+				AllowedResources:  []string{texE2EInternalBasePath},
+			},
+			texE2EStrangerClient: {
+				ClientID:          texE2EStrangerClient,
+				ClientSecret:      texE2EClientSecret,
+				AllowedGrantTypes: []string{auth.GRANT_TYPE_CLIENT_CREDENTIALS},
+				AllowedResources:  []string{"/v1/public"},
+			},
+		},
 	}
 	ex, err := auth.NewExchanger(t.Context(), exCfg, nil, texStubIdentityProvider{}, nil)
 	require.NoError(t, err)

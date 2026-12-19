@@ -54,8 +54,15 @@ type OAuth2 struct {
 	// ExchangeTargets maps a token-exchange `resource` value (basePath or
 	// issuer+basePath) to the target function: its audience, and the
 	// predicate that applies its function grant (ExchangeTarget). Snapshot
-	// handed in by the host, same pattern as ResourceAudiences.
+	// handed in by the host, same pattern as ResourceAudiences. It holds no
+	// spec.Internal function: an RFC 8693 exchange never reaches one (#332).
 	ExchangeTargets map[string]ExchangeTarget
+	// ClientCredentialsTargets is ExchangeTargets for the client_credentials
+	// grant with a `resource`. It also holds spec.Internal functions: each
+	// confidential client's AllowedResources already bounds what it may
+	// name, and internal functions are what direct service-to-service
+	// callers reach (#332).
+	ClientCredentialsTargets map[string]ExchangeTarget
 	// AccessTokenTTL is the lifetime applied to a minted resource PAT.
 	AccessTokenTTL time.Duration
 	// RenderConsent renders the consent page for a dynamically registered
@@ -472,7 +479,7 @@ func (o *OAuth2) OAuthGet(w http.ResponseWriter, r *http.Request) {
 
 // clientCredentialsGrant handles the client_credentials case: it rejects public
 // clients, and when a `resource` is requested, gates it against the client's
-// AllowedResources and the host's ExchangeTargets before minting a
+// AllowedResources and the host's ClientCredentialsTargets before minting a
 // resource-audience token (else host-audience). It writes the OAuth error and
 // returns handled=true when it has already responded.
 func (o *OAuth2) clientCredentialsGrant(w http.ResponseWriter, r *http.Request, client AuthClient, clientId, clientSecret, scope, resource string) (ts TokenSet, handled bool, err error) {
@@ -482,7 +489,7 @@ func (o *OAuth2) clientCredentialsGrant(w http.ResponseWriter, r *http.Request, 
 		return ts, true, err
 	}
 	if resource != "" {
-		target, isTarget := o.ExchangeTargets[resource]
+		target, isTarget := o.ClientCredentialsTargets[resource]
 		if !isTarget || !slices.Contains(client.AllowedResources, resource) {
 			err = fmt.Errorf("resource %q not permitted for client %q", resource, clientId)
 			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, resourceNotPermittedDescription)

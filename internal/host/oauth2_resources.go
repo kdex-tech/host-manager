@@ -158,22 +158,28 @@ func (hh *HostHandler) oauth2ResourceAudiences() map[string]bool {
 	return out
 }
 
-// exchangeTargetAudiences maps a token-exchange (or client_credentials)
+// exchangeTargetAudiences maps a token-exchange or client_credentials
 // `resource` value to the target function. It does NOT require oauth2
 // protection — a target only needs a resolvable audience, which every Ready
-// function has — but it skips a spec.Internal function, as the host's
-// routing does (host.go): a function the host does not serve is no token
-// target either, so neither grant mints a token for one (#332). Both the
-// basePath and the full issuer+basePath form are keys so a caller may send
-// either as `resource`. The audience is fatAudienceFor(fn), the single
-// source of truth the proxy FAT mint also uses, so exchange-minted and
-// proxy-minted audiences never drift. Permits is the proxy's function grant
-// check for fn (functionGrantPermits), so neither mint reaches a function
-// the proxy would refuse the caller (#332).
+// function has. includeInternal decides spec.Internal functions:
+//   - false, for RFC 8693 exchange: an internal function is skipped, as the
+//     host's routing skips it (host.go), so no exchange mints a token for
+//     one (#332);
+//   - true, for client_credentials with a resource: an internal function
+//     stays a target, because each confidential client's AllowedResources
+//     already bounds what it may name, and internal functions are what
+//     direct service-to-service callers reach (e.g. a store behind /db/v1).
+//
+// Both the basePath and the full issuer+basePath form are keys so a caller
+// may send either as `resource`. The audience is fatAudienceFor(fn), the
+// single source of truth the proxy FAT mint also uses, so exchange-minted
+// and proxy-minted audiences never drift. Permits is the proxy's function
+// grant check for fn (functionGrantPermits), so neither mint reaches a
+// function the proxy would refuse the caller (#332).
 //
 // Caller must hold hh.mu: it reads hh.functions, hh.authChecker and (via
 // issuerAddressLocked) hh.host and hh.scheme.
-func (hh *HostHandler) exchangeTargetAudiences() map[string]auth.ExchangeTarget {
+func (hh *HostHandler) exchangeTargetAudiences(includeInternal bool) map[string]auth.ExchangeTarget {
 	out := map[string]auth.ExchangeTarget{}
 	issuer := hh.issuerAddressLocked()
 	if issuer == "" {
@@ -181,7 +187,7 @@ func (hh *HostHandler) exchangeTargetAudiences() map[string]auth.ExchangeTarget 
 	}
 	for i := range hh.functions {
 		fn := &hh.functions[i]
-		if fn.Status.State != kdexv1alpha1.KDexFunctionStateReady || fn.Spec.Internal {
+		if fn.Status.State != kdexv1alpha1.KDexFunctionStateReady || (fn.Spec.Internal && !includeInternal) {
 			continue
 		}
 		aud := fatAudienceFor(fn)

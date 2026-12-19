@@ -11,11 +11,13 @@ You may obtain a copy of the License at
 package host
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/golang-jwt/jwt/v5"
@@ -97,8 +99,9 @@ func TestTokenExchange_EndToEnd_LackingTheFunctionGrantIsAnUnknownTarget(t *test
 }
 
 // A spec.Internal function is not routed by the host, and is not a token
-// target either: an exchange for it is answered as an unknown resource,
-// though the subject holds its grant. #332.
+// exchange target either: an exchange for it is answered as an unknown
+// resource, though the subject holds its grant. It stays a
+// client_credentials target (TestClientCredentials_EndToEnd_*). #332.
 func TestTokenExchange_EndToEnd_InternalFunctionIsNoTarget(t *testing.T) {
 	mux, _, _, fatSigner, _ := newTokenExchangeE2EMux(t)
 	fat, err := fatSigner.Sign(jwt.MapClaims{"sub": texE2ESubject})
@@ -123,4 +126,65 @@ func TestTokenExchange_EndToEnd_InternalFunctionIsNoTarget(t *testing.T) {
 		assert.Equal(t, unknownCode, code, resource)
 		assert.Equal(t, unknownBody, body, resource)
 	}
+}
+
+// postClientCredentials POSTs a client_credentials grant for resource
+// through the real /-/token mux.
+func postClientCredentials(t *testing.T, mux http.Handler, clientID, resource string) *httptest.ResponseRecorder {
+	t.Helper()
+	form := url.Values{
+		"grant_type":    {auth.GRANT_TYPE_CLIENT_CREDENTIALS},
+		"client_id":     {clientID},
+		"client_secret": {texE2EClientSecret},
+		"resource":      {resource},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/-/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+// A spec.Internal function stays a client_credentials target: the client's
+// AllowedResources already bounds what it may name, and internal functions
+// are what direct service-to-service callers reach (eum -> blobsqlite's
+// /db/v1). The client holds the function's grant (F1), and the token lives
+// no longer than a proxy FAT (F4). #332.
+func TestClientCredentials_EndToEnd_InternalFunctionStaysATarget(t *testing.T) {
+	mux, _, _, _, verifyKey := newTokenExchangeE2EMux(t)
+
+	rec := postClientCredentials(t, mux, texE2EAllowedClient, texE2EInternalBasePath)
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+
+	var resp auth.TokenResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Positive(t, resp.ExpiresIn)
+	assert.LessOrEqual(t, resp.ExpiresIn, 300)
+
+	claims := jwt.MapClaims{}
+	_, err := jwt.ParseWithClaims(resp.AccessToken, claims, func(*jwt.Token) (any, error) {
+		return verifyKey.Public(), nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []any{"https://fn-hidden.ns.svc.cluster.local"}, claims["aud"])
+	assert.Equal(t, texE2EAllowedClient, claims["sub"])
+	exp, err := claims.GetExpirationTime()
+	require.NoError(t, err)
+	iat, err := claims.GetIssuedAt()
+	require.NoError(t, err)
+	assert.LessOrEqual(t, exp.Sub(iat.Time), 300*time.Second)
+}
+
+// A client whose AllowedResources does not list the internal function is
+// refused, though it holds the function's grant: the allowlist's own
+// answer, the same as for a resource the host does not know. #332.
+func TestClientCredentials_EndToEnd_InternalFunctionNotAllowedIsRefused(t *testing.T) {
+	mux, _, _, _, _ := newTokenExchangeE2EMux(t)
+
+	unknown := postClientCredentials(t, mux, texE2EStrangerClient, "/v1/nope")
+	refused := postClientCredentials(t, mux, texE2EStrangerClient, texE2EInternalBasePath)
+	assert.Equal(t, http.StatusBadRequest, refused.Code)
+	assert.Contains(t, refused.Body.String(), `"invalid_target"`)
+	assert.Equal(t, unknown.Code, refused.Code)
+	assert.Equal(t, unknown.Body.String(), refused.Body.String())
 }

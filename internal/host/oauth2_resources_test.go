@@ -144,12 +144,16 @@ func TestOAuth2ProtectedResources(t *testing.T) {
 	}
 }
 
-// TestExchangeTargetAudiences_ExcludesInternal pins the target set: every
-// Ready function except a spec.Internal one, which the host does not route
-// (host.go) and so is no token-exchange or client_credentials target either
-// (#332): the same map answers both grants. Non-Ready functions are never
-// resolvable.
-func TestExchangeTargetAudiences_ExcludesInternal(t *testing.T) {
+// TestExchangeTargetAudiences_InternalOnlyForClientCredentials pins the two
+// target sets (#332):
+//   - exchange (includeInternal=false): every Ready function except a
+//     spec.Internal one, which the host does not route (host.go);
+//   - client_credentials (includeInternal=true): every Ready function,
+//     internal included, since each client's AllowedResources bounds what
+//     it may name.
+//
+// Non-Ready functions are never resolvable.
+func TestExchangeTargetAudiences_InternalOnlyForClientCredentials(t *testing.T) {
 	hh := newTestHostHandlerWithDomain(t, "dev.knowdrive.ai")
 	hh.functions = []kdexv1alpha1.KDexFunction{
 		{
@@ -169,17 +173,23 @@ func TestExchangeTargetAudiences_ExcludesInternal(t *testing.T) {
 		},
 	}
 
-	got := hh.exchangeTargetAudiences()
+	for _, includeInternal := range []bool{false, true} {
+		got := hh.exchangeTargetAudiences(includeInternal)
 
-	// an internal function is no target, in either form
-	_, ok := got["/v1/internal"]
-	assert.False(t, ok, "an internal function must not be a target")
-	_, ok = got["https://dev.knowdrive.ai/v1/internal"]
-	assert.False(t, ok, "an internal function must not be a target")
-	// a public function is
-	assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["/v1/public"].Audience)
-	assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["https://dev.knowdrive.ai/v1/public"].Audience)
-	// pending function is excluded
-	_, ok = got["/v1/pending"]
-	assert.False(t, ok, "non-Ready functions must not be resolvable targets")
+		// an internal function is a target, in either form, only for
+		// client_credentials
+		for _, key := range []string{"/v1/internal", "https://dev.knowdrive.ai/v1/internal"} {
+			target, ok := got[key]
+			assert.Equal(t, includeInternal, ok, "includeInternal=%v key=%s", includeInternal, key)
+			if includeInternal {
+				assert.Equal(t, "https://internal-fn.ns.svc.cluster.local", target.Audience)
+			}
+		}
+		// a public function is, for both
+		assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["/v1/public"].Audience)
+		assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["https://dev.knowdrive.ai/v1/public"].Audience)
+		// pending function is excluded from both
+		_, ok := got["/v1/pending"]
+		assert.False(t, ok, "non-Ready functions must not be resolvable targets")
+	}
 }
