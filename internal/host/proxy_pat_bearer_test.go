@@ -1,0 +1,321 @@
+package host
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
+)
+
+// #331: `bearer` is the scheme for every host-issued credential, so a PAT
+// presented as `Authorization: Bearer <pat>` is bridged into an identity on
+// ANY secured function, not only on one declaring apiKey* or oauth2. The
+// X-API-TOKEN cookie and header and the api_token query stay opt-in through
+// an apiKey* scheme. These tests run the production composition: the real
+// WithAuthentication middleware, the real authorization checker, the real
+// TokenManager (with a revocation store) and live grant resolution.
+
+// bearerOnlyPATFixture is a host whose function declares its scope under the
+// bearer scheme alone, unless schemes says otherwise.
+func bearerOnlyPATFixture(t *testing.T, schemes ...string) *liveRoutesFixture {
+	t.Helper()
+	if len(schemes) == 0 {
+		schemes = []string{"bearer"}
+	}
+	return newLiveRoutesFixtureWith(t, liveRoutesOptions{
+		idp: stubInternalIdentityProvider{
+			roles:    []string{liveRoleName},
+			ents:     []string{liveFnGrant},
+			resolved: jwt.MapClaims{"vs_entitlements": []any{liveVSGrant}},
+		},
+		fnScopes:  []string{liveVSGrant},
+		fnSchemes: schemes,
+	})
+}
+
+// serveFn sends r to the function route through WithAuthentication, exactly
+// as the request was built: unlike serve, it sets no Authorization header.
+func (f *liveRoutesFixture) serveFn(t *testing.T, r *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.serveFnWith(t, r, nil)
+}
+
+// serveFnWith is serveFn with the bridge's PAT validator wrapped by wrap
+// (nil: unwrapped), so a test can observe every validation it attempts.
+func (f *liveRoutesFixture) serveFnWith(t *testing.T, r *http.Request, wrap func(patValidator) patValidator) *httptest.ResponseRecorder {
+	t.Helper()
+	fn := f.hh.functions[0]
+	h := f.hh.reverseProxyHandler(&fn, liveHost)
+	fh, ok := h.(*KDexFunctionHandler)
+	require.True(t, ok, "the function is routed")
+	fh.wrapPATValidator = wrap
+	mux := http.NewServeMux()
+	mux.Handle(liveFnPath, fh)
+	w := httptest.NewRecorder()
+	f.cfg.WithAuthentication(f.ex)(mux).ServeHTTP(w, r)
+	return w
+}
+
+// countingPATValidator counts the PASETO validations the bridge attempts.
+type countingPATValidator struct {
+	next  patValidator
+	calls atomic.Int32
+}
+
+func (c *countingPATValidator) ValidateToken(ctx context.Context, signed, aud string) (*apitoken.TokenData, error) {
+	c.calls.Add(1)
+	return c.next.ValidateToken(ctx, signed, aud)
+}
+
+// TestProxyPAT_NonPATCallersPayNoPASETO (#103): bridging on every secured
+// function must not tax the callers that carry no PAT. A bearer JWT, a
+// session cookie or no credential at all reaches a bearer-only function
+// without a single PASETO validation; the PAT caller is the control, proving
+// the counter sees the bridge.
+func TestProxyPAT_NonPATCallersPayNoPASETO(t *testing.T) {
+	f := bearerOnlyPATFixture(t)
+	for name, tc := range map[string]struct {
+		build func() *http.Request
+		code  int
+		want  int32
+	}{
+		"bearer jwt": {func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", "Bearer "+f.jwt)
+			return r
+		}, http.StatusOK, 0},
+		"session cookie": {func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.AddCookie(&http.Cookie{Name: f.cfg.CookieName, Value: f.jwt})
+			return r
+		}, http.StatusOK, 0},
+		"no credential": {func() *http.Request {
+			return httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+		}, http.StatusUnauthorized, 0},
+		"pat (control)": {func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", "Bearer "+f.pat)
+			return r
+		}, http.StatusOK, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			counter := &countingPATValidator{}
+			w := f.serveFnWith(t, tc.build(), func(next patValidator) patValidator {
+				counter.next = next
+				return counter
+			})
+			require.Equal(t, tc.code, w.Code, w.Body.String())
+			assert.Equal(t, tc.want, counter.calls.Load(), "PASETO validations attempted")
+		})
+	}
+}
+
+// assertAnonymous: the request reached the gate with no identity, so the
+// function was not reached and no FAT was minted.
+func assertAnonymous(t *testing.T, f *liveRoutesFixture, w *httptest.ResponseRecorder) {
+	t.Helper()
+	assert.Equal(t, http.StatusUnauthorized, w.Code, "an anonymous caller is challenged: %s", w.Body.String())
+	assert.Empty(t, *f.fat, "the function is not reached, so no FAT is minted")
+}
+
+// TestProxyPAT_BearerOnlyFunctionBridgesABearerPAT: a host-audience PAT on
+// Authorization: Bearer reaches a bearer-only function, and the function
+// sees a FAT carrying the PAT subject's live grants (the claimMappings-folded
+// backend grant included), never the PAT itself.
+func TestProxyPAT_BearerOnlyFunctionBridgesABearerPAT(t *testing.T) {
+	f := bearerOnlyPATFixture(t)
+	r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+	r.Header.Set("Authorization", "Bearer "+f.pat)
+	w := f.serveFn(t, r)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotEmpty(t, *f.fat, "the function is reached with a FAT")
+	assert.NotEqual(t, f.pat, *f.fat, "the raw PAT is never forwarded")
+	claims := liveClaims(t, *f.fat)
+	assert.Equal(t, "alice", claims["sub"], "the FAT names the PAT subject")
+	assert.Contains(t, claims["entitlements"], liveVSGrant, "the folded backend grant")
+	assert.Contains(t, claims["entitlements"], liveFnGrant)
+	assert.Contains(t, claims["roles"], liveRoleName)
+}
+
+// TestProxyPAT_BearerOnlyFunctionIgnoresAPIKeyLocations: with no apiKey*
+// scheme declared, the same PAT in the X-API-TOKEN cookie or header or the
+// api_token query is not read: the caller stays anonymous.
+func TestProxyPAT_BearerOnlyFunctionIgnoresAPIKeyLocations(t *testing.T) {
+	f := bearerOnlyPATFixture(t)
+	for name, build := range map[string]func() *http.Request{
+		"header": func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set(apiTokenName, f.pat)
+			return r
+		},
+		"query": func() *http.Request {
+			return httptest.NewRequest(http.MethodPost, liveFnPath+"?"+apiTokenQueryParam+"="+url.QueryEscape(f.pat), nil)
+		},
+		"cookie": func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.AddCookie(&http.Cookie{Name: apiTokenName, Value: f.pat})
+			return r
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			*f.fat = ""
+			assertAnonymous(t, f, f.serveFn(t, build()))
+		})
+	}
+}
+
+// TestProxyPAT_APIKeySchemeOptsInTheOtherLocations: declaring the apiKey*
+// schemes beside bearer bridges the PAT from the X-API-TOKEN cookie and
+// header and the api_token query, as well as from Authorization: Bearer.
+func TestProxyPAT_APIKeySchemeOptsInTheOtherLocations(t *testing.T) {
+	f := bearerOnlyPATFixture(t, "bearer", "apiKeyCookie", "apiKeyHeader", "apiKeyQuery")
+	for name, build := range map[string]func() *http.Request{
+		"bearer": func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", "Bearer "+f.pat)
+			return r
+		},
+		"header": func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set(apiTokenName, f.pat)
+			return r
+		},
+		"query": func() *http.Request {
+			return httptest.NewRequest(http.MethodPost, liveFnPath+"?"+apiTokenQueryParam+"="+url.QueryEscape(f.pat), nil)
+		},
+		"cookie": func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.AddCookie(&http.Cookie{Name: apiTokenName, Value: f.pat})
+			return r
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			*f.fat = ""
+			w := f.serveFn(t, build())
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.NotEmpty(t, *f.fat, "the function is reached with a FAT")
+			assert.Equal(t, "alice", liveClaims(t, *f.fat)["sub"])
+		})
+	}
+}
+
+// TestProxyPAT_BearerOnlyFunctionAcceptsOnlyTheHostAudience: a bearer-only
+// function is not an RFC 8707 resource, so it accepts only the host audience.
+// A PAT bound to another function's resource is refused, and so is one bound
+// to this function's own path: no issuer mints a resource audience for a
+// function that is not oauth2-protected, and accepting one would make the
+// audience a claim the function never published.
+func TestProxyPAT_BearerOnlyFunctionAcceptsOnlyTheHostAudience(t *testing.T) {
+	f := bearerOnlyPATFixture(t)
+	for name, aud := range map[string]string{
+		"another resource":         liveHost + "/api/v1/other",
+		"this function's own path": liveHost + liveFnPath,
+	} {
+		t.Run(name, func(t *testing.T) {
+			*f.fat = ""
+			pat, err := f.tm.MintStatelessKey(aud, "alice", kdexv1alpha1.SubjectKindUser, "read", "", time.Hour)
+			require.NoError(t, err)
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", "Bearer "+pat)
+			assertAnonymous(t, f, f.serveFn(t, r))
+		})
+	}
+}
+
+// TestProxyPAT_OAuth2AndBearerFunctionAcceptsBothAudiences: a function
+// declaring oauth2 beside bearer accepts its RFC 8707 resource audience (as
+// before) and, through bearer, the host audience; a PAT bound to another
+// resource still fails both.
+func TestProxyPAT_OAuth2AndBearerFunctionAcceptsBothAudiences(t *testing.T) {
+	f := bearerOnlyPATFixture(t, "oauth2", "bearer")
+	for name, tc := range map[string]struct {
+		aud  string
+		pass bool
+	}{
+		"host audience":    {liveHost, true},
+		"its resource":     {liveHost + liveFnPath, true},
+		"another resource": {liveHost + "/api/v1/other", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			*f.fat = ""
+			pat, err := f.tm.MintStatelessKey(tc.aud, "alice", kdexv1alpha1.SubjectKindUser, "read", "", time.Hour)
+			require.NoError(t, err)
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", "Bearer "+pat)
+			w := f.serveFn(t, r)
+			if !tc.pass {
+				assertAnonymous(t, f, w)
+				return
+			}
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, "alice", liveClaims(t, *f.fat)["sub"])
+		})
+	}
+}
+
+// TestProxyPAT_OAuth2OnlyFunctionStillRefusesTheHostAudience: oauth2
+// behaviour is unchanged. A function declaring oauth2 alone accepts its
+// resource audience only.
+func TestProxyPAT_OAuth2OnlyFunctionStillRefusesTheHostAudience(t *testing.T) {
+	f := bearerOnlyPATFixture(t, "oauth2")
+	r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+	r.Header.Set("Authorization", "Bearer "+f.pat)
+	assertAnonymous(t, f, f.serveFn(t, r))
+}
+
+// TestProxyPAT_BearerOnlyFunctionJWTWins: a JWT on Authorization: Bearer and
+// a PAT for another subject in the X-API-TOKEN header: the JWT identity wins
+// and the PAT is not read.
+func TestProxyPAT_BearerOnlyFunctionJWTWins(t *testing.T) {
+	for _, schemes := range [][]string{{"bearer"}, {"bearer", "apiKeyHeader"}} {
+		t.Run(schemes[len(schemes)-1], func(t *testing.T) {
+			f := bearerOnlyPATFixture(t, schemes...)
+			pat, err := f.tm.MintStatelessKey(liveHost, "mallory", kdexv1alpha1.SubjectKindUser, "read", "", time.Hour)
+			require.NoError(t, err)
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", "Bearer "+f.jwt)
+			r.Header.Set(apiTokenName, pat)
+			w := f.serveFn(t, r)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, "alice", liveClaims(t, *f.fat)["sub"], "the JWT identity wins")
+		})
+	}
+}
+
+// TestProxyPAT_BearerOnlyFunctionExpiredOrRevokedPATIsAnonymous: an expired
+// or revoked PAT on Authorization: Bearer leaves the request anonymous, and
+// the gate decides.
+func TestProxyPAT_BearerOnlyFunctionExpiredOrRevokedPATIsAnonymous(t *testing.T) {
+	f := bearerOnlyPATFixture(t)
+	expired, err := f.tm.MintStatelessKey(liveHost, "alice", kdexv1alpha1.SubjectKindUser, "expired-key", "", -time.Minute)
+	require.NoError(t, err)
+	revoked, err := f.tm.MintStatelessKey(liveHost, "alice", kdexv1alpha1.SubjectKindUser, "revoked-key", "", time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, f.tm.RevokeToken(t.Context(), revoked))
+
+	for name, pat := range map[string]string{"expired": expired, "revoked": revoked, "garbage": "v4.public.not-a-real-token"} {
+		t.Run(name, func(t *testing.T) {
+			*f.fat = ""
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", "Bearer "+pat)
+			assertAnonymous(t, f, f.serveFn(t, r))
+		})
+	}
+
+	t.Run("an unrevoked key still passes", func(t *testing.T) {
+		*f.fat = ""
+		r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+		r.Header.Set("Authorization", "Bearer "+f.pat)
+		require.Equal(t, http.StatusOK, f.serveFn(t, r).Code)
+	})
+}

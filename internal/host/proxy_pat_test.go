@@ -261,8 +261,8 @@ func TestProxyPAT_HostAudienceOnOAuth2APIKeyFunction(t *testing.T) {
 	})
 
 	t.Run("host-audience PAT rejected when the function declares no apiKey scheme", func(t *testing.T) {
-		// oauth2-only: the CR never invited API-key callers, so the resource
-		// audience stays the only acceptable one.
+		// oauth2-only: the CR invited neither bearer nor API-key callers, so
+		// the resource audience stays the only acceptable one (patAudiences).
 		handler, tm, backendReached := patProxyFixtureFor(t, idp,
 			newReadyFunctionWithOAuth2(t, patProxyBasePath, scopes))
 		pat, err := tm.MintStatelessKey(patProxyHostAud, "mcp-eve", "User", "act", "scope:x", time.Hour)

@@ -432,21 +432,40 @@ type KDexFunctionHandler struct {
 	// answered 404 before the lookup (#293).
 	declaredMethods map[string][]string
 	patternMux      *http.ServeMux
+	// secured is set at handler-build time when at least one operation on the
+	// function's API declares a security block. It opts the per-function
+	// handler into the PASETO->authContext bridge for a PAT presented as
+	// `Authorization: Bearer <pat>`: `bearer` is the scheme for every
+	// host-issued credential, so a PAT there is bridged on every secured
+	// function, whatever schemes it declares (#331). Only a request carrying a
+	// PAT-looking credential pays a PASETO validation, so the global hot path
+	// and JWT/cookie callers pay none (#103).
+	secured bool
 	// acceptsAPIKey is set at handler-build time when at least one operation
 	// on the function's API declares an apiKey* security scheme (apiKeyCookie /
-	// apiKeyHeader / apiKeyQuery). It opts the per-function handler into the
-	// PASETO->authContext bridge so the global hot path pays no PASETO cost.
-	// See kdex-tech/host-manager#103.
+	// apiKeyHeader / apiKeyQuery). It is the opt-in for the OTHER PAT
+	// locations -- the X-API-TOKEN cookie and header and the api_token query --
+	// which the bridge reads only then, and it admits the host audience. See
+	// kdex-tech/host-manager#103.
 	acceptsAPIKey bool
+	// acceptsBearer is set at handler-build time when at least one operation
+	// declares the bearer scheme. On an oauth2-protected function it admits
+	// the host audience beside the resource audience; a function that is not
+	// oauth2-protected admits the host audience either way (patAudiences).
+	acceptsBearer bool
 	// oauth2Protected is set at handler-build time when this function declares the
-	// built-in "oauth2" security scheme on any operation. Like acceptsAPIKey it
-	// opts the handler into the PASETO->authContext bridge, but the token is
-	// validated against the function's RESOURCE audience (oauth2Resource) rather
-	// than the host audience — enforcing RFC 8707 audience binding at the gate.
+	// built-in "oauth2" security scheme on any operation. A PAT is then
+	// validated first against the function's RESOURCE audience (oauth2Resource),
+	// enforcing RFC 8707 audience binding at the gate; the host audience is
+	// admitted too only when the function also declares bearer or apiKey*.
 	oauth2Protected bool
 	// oauth2Resource is the RFC 8707 resource URI (issuer + basePath) a PAT must
 	// be bound to for this oauth2-protected function. Empty when not protected.
 	oauth2Resource string
+	// wrapPATValidator, when set, wraps the TokenManager the bridge validates
+	// PATs with. Tests only, to count the validations a request costs; nil in
+	// production.
+	wrapPATValidator func(patValidator) patValidator
 	// oauth2Scopes is the de-duplicated union of the oauth2 scheme's scopes
 	// across this function's operations -- the same union
 	// oauth2ProtectedResources() already computes. Named in an

@@ -18,6 +18,7 @@ import (
 	"github.com/kdex-tech/dmapper"
 	entitlements "github.com/kdex-tech/entitlements/go"
 	"github.com/kdex-tech/host-manager/internal/auth"
+	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
 	"github.com/kdex-tech/host-manager/internal/auth/denial"
 	"github.com/kdex-tech/host-manager/internal/auth/idtoken"
 	"github.com/kdex-tech/host-manager/internal/cache"
@@ -105,24 +106,68 @@ func extractAPIToken(r *http.Request) string {
 	return ""
 }
 
-// extractBearerOrAPIToken returns the PASETO API token carried on the request,
-// checking first the apiKey* locations (cookie / header / query) and then an
-// `Authorization: Bearer <pat>` header — but only when the bearer credential
-// looks like a PASETO PAT (bare "v4.public." or this host's brand prefix), so a
-// host-audience JWT on the Authorization header is never mistaken for a PAT.
-// Returns "" when none is present.
-func extractBearerOrAPIToken(r *http.Request, tokenPrefix string) string {
-	if tok := extractAPIToken(r); tok != "" {
-		return tok
-	}
-	if ah := r.Header.Get("Authorization"); ah != "" {
-		if rest, ok := strings.CutPrefix(ah, "Bearer "); ok {
-			if auth.LooksLikePAT(rest, tokenPrefix) {
-				return rest
-			}
+// extractBearerPAT returns the PASETO API token carried as
+// `Authorization: Bearer <pat>`, but only when the bearer credential looks
+// like a PASETO PAT (bare "v4.public." or this host's brand prefix), so a
+// host-audience JWT on the Authorization header is never mistaken for a PAT
+// and never costs a PASETO parse (#103). Returns "" otherwise.
+func extractBearerPAT(r *http.Request, tokenPrefix string) string {
+	if rest, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		if auth.LooksLikePAT(rest, tokenPrefix) {
+			return rest
 		}
 	}
 	return ""
+}
+
+// patValidator is the one *apitoken.TokenManager method the PAT bridge calls.
+type patValidator interface {
+	ValidateToken(ctx context.Context, signed, expectedAudience string) (*apitoken.TokenData, error)
+}
+
+// patCredential returns the PAT the bridge should validate for this function,
+// or "" when the request carries none the function admits.
+//
+// `bearer` is the scheme for every host-issued credential, so a PAT on
+// `Authorization: Bearer` is read for every secured function (#331). The
+// X-API-TOKEN cookie and header and the api_token query are the apiKey*
+// locations: they are read only when the function declares an apiKey*
+// scheme (#103), and are tried first, as they always were.
+func (fh *KDexFunctionHandler) patCredential(r *http.Request, tokenPrefix string) string {
+	if !fh.secured {
+		return ""
+	}
+	if fh.acceptsAPIKey {
+		if tok := extractAPIToken(r); tok != "" {
+			return tok
+		}
+	}
+	return extractBearerPAT(r, tokenPrefix)
+}
+
+// patAudiences returns the audiences a PAT may carry at this function, most
+// specific first.
+//
+//	oauth2-protected                -> its RFC 8707 resource URI
+//	declares bearer or apiKey*, or
+//	is not oauth2-protected at all  -> the host audience
+//
+// So an oauth2-only function keeps accepting its resource audience alone,
+// and a bearer-only function accepts the host audience alone: it is not an
+// RFC 8707 resource, no issuer mints a resource audience for it, and a PAT
+// bound to any resource (its own path included) is refused there. A function
+// declaring oauth2 beside bearer or apiKey* accepts both, which does not
+// weaken RFC 8707: a PAT bound to resource A presented at resource B fails
+// every entry (A != B, A != host), so cross-resource replay stays blocked.
+func (fh *KDexFunctionHandler) patAudiences(hostAudience string) []string {
+	auds := make([]string, 0, 2)
+	if fh.oauth2Protected && fh.oauth2Resource != "" {
+		auds = append(auds, fh.oauth2Resource)
+	}
+	if (fh.acceptsAPIKey || fh.acceptsBearer || !fh.oauth2Protected) && hostAudience != "" {
+		auds = append(auds, hostAudience)
+	}
+	return auds
 }
 
 //nolint:gocyclo
@@ -421,11 +466,19 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		})
 	}
 
-	// acceptsAPIKey opts this function into the PASETO->authContext bridge when
-	// any operation declares an apiKey* security scheme. Per-function (not
-	// per-operation) granularity, matching the existing identity gate. See
-	// kdex-tech/host-manager#103.
+	// The PASETO->authContext bridge's per-function inputs, at per-function
+	// (not per-operation) granularity, matching the existing identity gate:
+	//
+	//   - secured: any operation declares a security block. A PAT on
+	//     Authorization: Bearer is bridged for every secured function (#331).
+	//   - acceptsAPIKey: any operation declares an apiKey* scheme. It opts
+	//     the function into the X-API-TOKEN cookie and header and the
+	//     api_token query as PAT locations, and into the host audience
+	//     (#103).
+	//   - acceptsBearer: any operation declares the bearer scheme, which
+	//     admits the host audience beside an oauth2 resource audience.
 	acceptsAPIKey := false
+	secured, acceptsBearer := false, false
 
 	fnOps := hh.functionOpsLocked(fn)
 	for p := range fn.Spec.API.Paths {
@@ -467,12 +520,16 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 					return failClosed(nil, "operation declares security but no authorization checker is configured; function not routed", "route", key)
 				}
 				raw := make([]kdexv1alpha1.SecurityRequirement, 0, len(*op.Security))
+				secured = true
 				for _, s := range *op.Security {
 					sr := kdexv1alpha1.SecurityRequirement(s)
 					raw = append(raw, sr)
 					for scheme := range sr {
 						if isAPIKeyScheme(scheme) {
 							acceptsAPIKey = true
+						}
+						if scheme == "bearer" {
+							acceptsBearer = true
 						}
 					}
 				}
@@ -515,16 +572,19 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		declaredOps:        declaredOps,
 		declaredMethods:    declaredMethods,
 		patternMux:         patternMux,
+		secured:            secured,
+		acceptsBearer:      acceptsBearer,
 		acceptsAPIKey:      acceptsAPIKey,
 		issuer:             issuer,
 	}
 
 	// Detect whether THIS function is oauth2-protected (declares the built-in
 	// "oauth2" scheme on any operation) and, if so, capture its RFC 8707 resource
-	// URI. A PAT presented on Authorization: Bearer is then validated against this
-	// resource audience rather than the host audience. See Plan B Task 9.
+	// URI, the audience a PAT is validated against first (patAudiences). See
+	// Plan B Task 9. An oauth2 operation declares security, so it is secured.
 	if res, ok := hh.oauth2ResourceLocked(fn.Spec.API.BasePath); ok {
 		fh.oauth2Protected = true
+		fh.secured = true
 		fh.oauth2Resource = res.Resource
 		fh.oauth2Scopes = res.Scopes
 	}
@@ -639,19 +699,26 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		authExchanger := hh.authExchanger
 		hh.mu.RUnlock()
 
-		// PASETO -> authContext bridge. Fires only when (a) this function's API
-		// declared an apiKey* scheme (fh.acceptsAPIKey) OR is oauth2-protected
-		// (fh.oauth2Protected) AND (b) WithAuthentication did not already populate
-		// authContext (JWT wins on mixed-token requests). On success the request
-		// carries a structured authContext (sub/roles/entitlements/scp) derived
-		// from the token subject, so the identity gate below and the FAT mint in
-		// the proxy Rewrite treat the API-token caller exactly like a JWT-authed
+		// PASETO -> authContext bridge. Fires only when (a) this function is
+		// secured (fh.secured: some operation declares security), (b) the
+		// request carries a PAT the function admits (patCredential), and
+		// (c) WithAuthentication did not already populate authContext (JWT
+		// wins on mixed-token requests). On success the request carries a
+		// structured authContext (sub/roles/entitlements/scp) derived from the
+		// token subject, so the identity gate below and the FAT mint in the
+		// proxy Rewrite treat the API-token caller exactly like a JWT-authed
 		// one. The FAT then stands in for the raw PASETO, which the Rewrite
 		// never forwards in a cookie, a header or the query. See
 		// kdex-tech/host-manager#103.
 		//
-		// An oauth2-protected function may declare no apiKey* scheme at all
-		// (acceptsAPIKey false), so the bridge must still run for it.
+		// Which PATs a function admits (#331): `bearer` is the scheme for every
+		// host-issued credential, so `Authorization: Bearer <pat>` is read on
+		// EVERY secured function, whatever schemes it declares. The X-API-TOKEN
+		// cookie and header and the api_token query are read only when an
+		// apiKey* scheme opts the function in. A JWT or session-cookie caller,
+		// or one with no credential, never reaches ValidateToken: either
+		// authContext is already set, or patCredential finds no PAT-looking
+		// token, so they pay no PASETO cost (#103).
 		//
 		// Resource binding is a property of the TOKEN, not of the function. Only
 		// one issuer mints a resource-path audience: the RFC 8707 branch of the
@@ -659,34 +726,25 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		// authorization_code/refresh_token request carries a recognized `resource`
 		// — the DCR/MCP-client flow. Every other issuer mints the HOST audience,
 		// notably /-/apitokens/mint, which backs the developer-keys UI. So the
-		// acceptable audiences are derived from what the function's schemes admit,
-		// tried most-specific first:
-		//
-		//   oauth2-protected  -> its RFC 8707 resource URI (Plan B Task 9)
-		//   apiKey-accepting  -> the host audience
-		//
-		// Both apply to a function declaring both (knowdb-mcp does). Accepting the
-		// host audience there does NOT weaken RFC 8707: a PAT bound to resource A
-		// presented at resource B fails every entry (A != B, A != host), so
-		// cross-resource replay stays blocked. Conditioning the resource audience
-		// on the function alone instead made a CR's own apiKeyHeader/apiKeyQuery
-		// alternatives unsatisfiable — no minted developer key could ever pass.
-		if (fh.acceptsAPIKey || fh.oauth2Protected) && authConfig != nil && authConfig.TokenManager != nil {
+		// acceptable audiences are derived from what the function's schemes
+		// admit, tried most-specific first (patAudiences). Conditioning the
+		// resource audience on the function alone made a CR's own
+		// apiKeyHeader/apiKeyQuery alternatives unsatisfiable — no minted
+		// developer key could ever pass.
+		if fh.secured && authConfig != nil && authConfig.TokenManager != nil {
 			if _, alreadyLoggedIn := auth.GetAuthContext(r.Context()); !alreadyLoggedIn {
-				expectedAuds := make([]string, 0, 2)
-				if fh.oauth2Protected && fh.oauth2Resource != "" {
-					expectedAuds = append(expectedAuds, fh.oauth2Resource)
-				}
-				if fh.acceptsAPIKey || !fh.oauth2Protected {
-					expectedAuds = append(expectedAuds, authConfig.Audience)
-				}
-				if tok := extractBearerOrAPIToken(r, authConfig.TokenPrefix()); tok != "" && len(expectedAuds) > 0 {
-					data, err := authConfig.TokenManager.ValidateToken(r.Context(), tok, expectedAuds[0])
+				expectedAuds := fh.patAudiences(authConfig.Audience)
+				if tok := fh.patCredential(r, authConfig.TokenPrefix()); tok != "" && len(expectedAuds) > 0 {
+					var validator patValidator = authConfig.TokenManager
+					if fh.wrapPATValidator != nil {
+						validator = fh.wrapPATValidator(validator)
+					}
+					data, err := validator.ValidateToken(r.Context(), tok, expectedAuds[0])
 					for _, aud := range expectedAuds[1:] {
 						if err == nil {
 							break
 						}
-						data, err = authConfig.TokenManager.ValidateToken(r.Context(), tok, aud)
+						data, err = validator.ValidateToken(r.Context(), tok, aud)
 					}
 					if err != nil {
 						// Invalid / expired / revoked / audience-mismatch token:

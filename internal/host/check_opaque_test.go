@@ -213,20 +213,18 @@ func TestCheck_OpaqueScopeFromAKDexRole(t *testing.T) {
 	// leaves the JWT holding no entitlements, an anonymous caller on both
 	// sides, so the host's anonymous set (when it has one) decides for both.
 	//
-	// The PAT rows on the bearer-only shape are skipped: today the proxy
-	// does not bridge a PAT on a function declaring no apiKey* or oauth2
-	// scheme, so the route and /-/check disagree there, and whether the
-	// proxy should change is a pending decision.
+	// The PAT rows include the bearer-only shape: a PAT on Authorization:
+	// Bearer is bridged on every secured function, whether or not it
+	// declares an apiKey* or oauth2 scheme (#331).
 	t.Run("matches a real gated route", func(t *testing.T) {
 		scopeClaims := []string{"openid email roles entitlements", "openid", "openid email", "openid entitlements", "openid roles"}
 		shapes := []struct {
-			name      string
-			schemes   []string
-			bearerPAT bool // a PAT row here awaits the proxy decision
+			name    string
+			schemes []string
 		}{
-			{"bearer only", []string{"bearer"}, true},
-			{"bearer or apiKey", []string{"bearer", "apiKeyHeader", "apiKeyQuery"}, false},
-			{"bearer or apiKey or oauth2", []string{"bearer", "apiKeyHeader", "apiKeyQuery", "oauth2"}, false},
+			{"bearer only", []string{"bearer"}},
+			{"bearer or apiKey", []string{"bearer", "apiKeyHeader", "apiKeyQuery"}},
+			{"bearer or apiKey or oauth2", []string{"bearer", "apiKeyHeader", "apiKeyQuery", "oauth2"}},
 		}
 		for _, shape := range shapes {
 			for _, s := range []string{"vector_stores_create", "vector_stores_delete", "backoffice"} {
@@ -252,18 +250,14 @@ func TestCheck_OpaqueScopeFromAKDexRole(t *testing.T) {
 						for _, cred := range []struct {
 							name, token string
 							holds       bool // the credential presents entitlements
-							pat         bool
 						}{
-							{"bearer jwt", g.jwt, slices.Contains(strings.Fields(claim), "entitlements"), false},
-							{"pat", g.pat, true, true},
-							{"client_credentials", gcc.AccessToken, true, false},
-							{"none", "", false, false},
+							{"bearer jwt", g.jwt, slices.Contains(strings.Fields(claim), "entitlements")},
+							{"pat", g.pat, true},
+							{"client_credentials", gcc.AccessToken, true},
+							{"none", "", false},
 						} {
 							name := fmt.Sprintf("%s/%s/anon=%v/scope=%s/%s", shape.name, s, withAnon, strings.ReplaceAll(claim, " ", "+"), cred.name)
 							t.Run(name, func(t *testing.T) {
-								if cred.pat && shape.bearerPAT {
-									t.Skip("PAT on bearer-only function: pending proxy decision, #331")
-								}
 								body, err := json.Marshal(CheckRequest{Checks: []string{s}})
 								require.NoError(t, err)
 								w := g.serve(t, httptest.NewRequest(http.MethodPost, "/-/check", bytes.NewReader(body)), cred.token)

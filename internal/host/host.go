@@ -1279,7 +1279,7 @@ func (hh *HostHandler) SecuritySchemes() *openapi.SecuritySchemes {
 
 	(*req)["bearer"] = &openapi.SecuritySchemeRef{
 		Value: &openapi.SecurityScheme{
-			Description:  "Bearer Token - This is the default scheme",
+			Description:  "Bearer token on the Authorization header - the default scheme. Admits every host-issued credential: a host JWT or a PASETO API token (PAT)",
 			Type:         "http",
 			Scheme:       "bearer",
 			BearerFormat: "JWT",

@@ -31,9 +31,9 @@ import (
 //
 // Both omissions matter:
 //   - WITHOUT apiKeyHeader the function would be oauth2-only, and the bridge
-//     excludes the host audience from expectedAuds unless acceptsAPIKey — so a
-//     host-audience PAT was never reachable there and the test would prove
-//     nothing about the mirror.
+//     admits the host audience there only when the function declares bearer
+//     or apiKey* (patAudiences) — so a host-audience PAT was never reachable
+//     there and the test would prove nothing about the mirror.
 //   - WITH bearer (as newReadyFunctionWithOAuth2AndAPIKey has it) a PAT
 //     satisfies the requirement straight from the default bucket, so the test
 //     passes with or without the mirror. That is one of the two reasons the
