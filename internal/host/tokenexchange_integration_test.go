@@ -221,6 +221,14 @@ func TestTokenExchange_EndToEnd_PeerTarget(t *testing.T) {
 	assert.Equal(t, texE2EIssuer, claims["iss"])
 	assert.Equal(t, texE2ESubject, claims["sub"])
 
+	// A function-audience token lives as long as the proxy's FAT, not the
+	// host's TokenTTL (1h here) (#332).
+	exp, err := claims.GetExpirationTime()
+	require.NoError(t, err)
+	iat, err := claims.GetIssuedAt()
+	require.NoError(t, err)
+	assert.Equal(t, signerDuration, exp.Sub(iat.Time))
+
 	// entitlements were RE-RESOLVED for this exchange (Task 2), not copied off
 	// the inbound FAT (which carried none).
 	assert.Contains(t, claims["entitlements"], "functions:/v1/internal:read")

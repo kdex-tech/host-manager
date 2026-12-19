@@ -32,6 +32,16 @@ const (
 	resourceNotPermittedDescription = "requested resource is not permitted for this client"
 )
 
+// expiresInSeconds is a token response's expires_in for ts: the lifetime its
+// mint reported (a function-audience token's, #332), else the host's
+// TokenTTL, which every other standard JWT is signed for.
+func expiresInSeconds(e *Exchanger, ts TokenSet) int {
+	if ts.ExpiresIn > 0 {
+		return int(ts.ExpiresIn.Seconds())
+	}
+	return int(e.GetTokenTTL().Seconds())
+}
+
 type OAuth2 struct {
 	AuthConfig    *Config
 	AuthExchanger *Exchanger
@@ -710,7 +720,7 @@ func (o *OAuth2) OAuth2TokenHandler(w http.ResponseWriter, r *http.Request) {
 
 	resp := TokenResponse{
 		AccessToken:  ts.AccessToken,
-		ExpiresIn:    int(o.AuthExchanger.GetTokenTTL().Seconds()),
+		ExpiresIn:    expiresInSeconds(o.AuthExchanger, ts),
 		IDToken:      ts.IDToken,
 		RefreshToken: ts.RefreshToken,
 		Scope:        ts.Scope,
@@ -842,14 +852,12 @@ func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		AccessToken:     ts.AccessToken,
 		IssuedTokenType: "urn:ietf:params:oauth:token-type:access_token",
 		TokenType:       tokenTypeBearer,
-		// The token minted here is signed by ExchangeSubjectToken with
-		// e.config.TokenTTL (via sign.NewSigner), not o.AccessTokenTTL --
-		// that field is the resource-PAT lifetime used by
-		// writeResourcePATResponse's audience-bound PATs, an entirely
-		// different grant path. GetTokenTTL() reports the TTL that was
-		// actually signed into this token, matching the standard-JWT
-		// response just above in OAuth2TokenHandler.
-		ExpiresIn: int(o.AuthExchanger.GetTokenTTL().Seconds()),
+		// The lifetime signed into this token: a function-audience
+		// token's (ExchangeSubjectToken sets ts.ExpiresIn to
+		// FunctionTokenTTL, #332), not o.AccessTokenTTL -- that field is
+		// the resource-PAT lifetime used by writeResourcePATResponse's
+		// audience-bound PATs, an entirely different grant path.
+		ExpiresIn: expiresInSeconds(o.AuthExchanger, ts),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

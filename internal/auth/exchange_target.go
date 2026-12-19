@@ -13,6 +13,7 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kdex-tech/host-manager/internal/sign"
@@ -37,16 +38,31 @@ type ExchangeTarget struct {
 // exists. See kdex-tech/host-manager#332.
 var ErrTargetNotPermitted = errors.New("resource not permitted")
 
+// FunctionAccessTokenTTL is the lifetime of a function-audience token: every
+// FAT the host's proxy mints, and every token exchange or client_credentials
+// mint for a function resource (FunctionTokenTTL), so no path hands a
+// function a longer-lived token than the proxy does (#332).
+const FunctionAccessTokenTTL = 5 * time.Minute
+
+// FunctionTokenTTL is the lifetime of a function-audience token minted here:
+// FunctionAccessTokenTTL, or the host's TokenTTL where that is shorter.
+func (e *Exchanger) FunctionTokenTTL() time.Duration {
+	if ttl := e.config.TokenTTL; ttl > 0 && ttl < FunctionAccessTokenTTL {
+		return ttl
+	}
+	return FunctionAccessTokenTTL
+}
+
 // signForTarget signs signingContext for target, addressed to its audience
-// through the host ClaimMappings mapper, and only if the entitlements the
-// signed token would carry pass target.Permits: the grant is checked on the
-// projection, the very claims the target function will read. A failed
-// check is ErrTargetNotPermitted; a check that could not run, or a signer
-// fault, is ErrServerError.
+// through the host ClaimMappings mapper, for FunctionTokenTTL, and only if
+// the entitlements the signed token would carry pass target.Permits: the
+// grant is checked on the projection, the very claims the target function
+// will read. A failed check is ErrTargetNotPermitted; a check that could not
+// run, or a signer fault, is ErrServerError.
 func (e *Exchanger) signForTarget(signingContext jwt.MapClaims, target ExchangeTarget) (string, error) {
 	signer, err := sign.NewSigner(
 		target.Audience,
-		e.config.TokenTTL,
+		e.FunctionTokenTTL(),
 		e.config.Issuer,
 		&e.config.ActivePair.Private,
 		e.config.ActivePair.KeyId,

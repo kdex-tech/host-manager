@@ -1130,7 +1130,9 @@ const (
 
 	// signerDuration is the lifetime of every minted FAT (Function Access
 	// Token). The signer attaches exp = iat + signerDuration to each token.
-	signerDuration = 5 * time.Minute
+	// It is auth.FunctionAccessTokenTTL, which token exchange and
+	// client_credentials for a function resource also cap at (#332).
+	signerDuration = auth.FunctionAccessTokenTTL
 
 	// fatCacheTTLSkew shrinks the cache entry's lifetime below the token's
 	// own exp so a cache hit always yields a token with at least this much

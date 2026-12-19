@@ -260,6 +260,10 @@ type TokenSet struct {
 	RefreshToken string
 	Scope        string
 	Subject      string
+	// ExpiresIn is AccessToken's lifetime when it is not the host's
+	// TokenTTL (a function-audience token: FunctionTokenTTL); zero means
+	// TokenTTL.
+	ExpiresIn time.Duration
 }
 
 // newUncycledCache constructs an unconditional, Uncycled cache class with the
@@ -618,7 +622,7 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken string, target ExchangeTar
 		return TokenSet{}, err
 	}
 
-	return TokenSet{AccessToken: accessToken, Subject: sub}, nil
+	return TokenSet{AccessToken: accessToken, Subject: sub, ExpiresIn: e.FunctionTokenTTL()}, nil
 }
 
 // ResolveSubjectClaims resolves a subject's data-driven backend claims (e.g.
@@ -1292,6 +1296,7 @@ func (e *Exchanger) LoginClientResource(ctx context.Context, clientID, clientSec
 		AccessToken: accessToken,
 		Scope:       grantedScopeStr,
 		Subject:     clientID,
+		ExpiresIn:   e.FunctionTokenTTL(),
 	}, nil
 }
 
