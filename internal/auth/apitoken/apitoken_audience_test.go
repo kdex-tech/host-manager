@@ -69,3 +69,42 @@ func TestValidateToken_EnforcesAudience(t *testing.T) {
 		assert.Equal(t, "alice", data.Subject)
 	})
 }
+
+// TestValidateTokenForAudiences: the any-of variant passes on any listed
+// audience, refuses a token carrying none of them, and never skips the
+// audience check: empty entries are ignored, and a list without a non-empty
+// entry is an error rather than ValidateToken's inspect-only mode (#69).
+func TestValidateTokenForAudiences(t *testing.T) {
+	ctx := context.Background()
+	cm, err := cache.NewCacheManager("", "test-host", nil)
+	require.NoError(t, err)
+	tm, err := NewTokenManager("test-issuer", GenerateDevmodeKeyPair(), cm.GetCache("revocation", cache.CacheOptions{}))
+	require.NoError(t, err)
+	signed, err := tm.MintStatelessKey("https://a.example", "alice", "User", "read", "scope", time.Hour)
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		auds []string
+		pass bool
+	}{
+		"first entry":           {[]string{"https://a.example", "https://b.example"}, true},
+		"second entry":          {[]string{"https://b.example", "https://a.example"}, true},
+		"empty entries ignored": {[]string{"", "https://a.example"}, true},
+		"none matches":          {[]string{"https://b.example", "https://c.example"}, false},
+		"prefix is no match":    {[]string{"https://a.example/x", "https://a.exampl"}, false},
+		"only empty entries":    {[]string{"", ""}, false},
+		"no entries":            {nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := tm.ValidateTokenForAudiences(ctx, signed, tc.auds)
+			if !tc.pass {
+				require.Error(t, err)
+				assert.Nil(t, data)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "alice", data.Subject)
+			assert.Equal(t, "https://a.example", data.Audience)
+		})
+	}
+}

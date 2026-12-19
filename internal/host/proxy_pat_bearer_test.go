@@ -74,9 +74,9 @@ type countingPATValidator struct {
 	calls atomic.Int32
 }
 
-func (c *countingPATValidator) ValidateToken(ctx context.Context, signed, aud string) (*apitoken.TokenData, error) {
+func (c *countingPATValidator) ValidateTokenForAudiences(ctx context.Context, signed string, auds []string) (*apitoken.TokenData, error) {
 	c.calls.Add(1)
-	return c.next.ValidateToken(ctx, signed, aud)
+	return c.next.ValidateTokenForAudiences(ctx, signed, auds)
 }
 
 // TestProxyPAT_NonPATCallersPayNoPASETO (#103): bridging on every secured
@@ -374,6 +374,30 @@ func TestProxyPAT_NoSecurityFunctionBridgesWhereTheGateRuns(t *testing.T) {
 		require.NotEqual(t, http.StatusOK, jwtCode, "precondition: the JWT is refused")
 		assert.Equal(t, jwtCode, f.sendAs(t, http.MethodPost, f.pat), "the PAT is refused as the JWT is")
 	})
+}
+
+// TestProxyPAT_OneValidationPerPAT (#331 quad 2): a function admitting two
+// audiences (oauth2 + bearer: its resource and the host) validates a PAT
+// once, against both, with a single signature verify, whichever audience
+// the PAT carries.
+func TestProxyPAT_OneValidationPerPAT(t *testing.T) {
+	f := bearerOnlyPATFixture(t, "oauth2", "bearer")
+	for name, pat := range map[string]string{
+		"host audience":     f.pat,
+		"resource audience": f.patFor(t, liveHost+liveFnPath),
+	} {
+		t.Run(name, func(t *testing.T) {
+			counter := &countingPATValidator{}
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", "Bearer "+pat)
+			w := f.serveFnWith(t, r, func(next patValidator) patValidator {
+				counter.next = next
+				return counter
+			})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, int32(1), counter.calls.Load(), "PASETO validations attempted")
+		})
+	}
 }
 
 // withOperations replaces the fixture function's operations on liveFnPath:

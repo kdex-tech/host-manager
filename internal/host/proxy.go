@@ -121,7 +121,7 @@ func extractBearerPAT(r *http.Request, tokenPrefix string) string {
 
 // patValidator is the one *apitoken.TokenManager method the PAT bridge calls.
 type patValidator interface {
-	ValidateToken(ctx context.Context, signed, expectedAudience string) (*apitoken.TokenData, error)
+	ValidateTokenForAudiences(ctx context.Context, signed string, audiences []string) (*apitoken.TokenData, error)
 }
 
 // patCredential returns the PAT the bridge should validate for this function,
@@ -769,13 +769,9 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 					if fh.wrapPATValidator != nil {
 						validator = fh.wrapPATValidator(validator)
 					}
-					data, err := validator.ValidateToken(r.Context(), tok, expectedAuds[0])
-					for _, aud := range expectedAuds[1:] {
-						if err == nil {
-							break
-						}
-						data, err = validator.ValidateToken(r.Context(), tok, aud)
-					}
+					// One parse and signature verify, against every audience
+					// the function admits (patAudiences).
+					data, err := validator.ValidateTokenForAudiences(r.Context(), tok, expectedAuds)
 					if err != nil {
 						// Invalid / expired / revoked / audience-mismatch token:
 						// leave the request anonymous and let the gate decide.

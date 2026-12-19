@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -705,6 +706,55 @@ func (tm *TokenManager) mintKey(aud, sub string, kind kdexv1alpha1.SubjectKind, 
 //     "" in any other context is the kdex-tech/host-manager#69
 //     confused-deputy regression.
 func (tm *TokenManager) ValidateToken(ctx context.Context, signed, expectedAudience string) (*TokenData, error) {
+	var audienceRule paseto.Rule
+	if expectedAudience != "" {
+		audienceRule = paseto.ForAudience(expectedAudience)
+	}
+	return tm.validate(ctx, signed, audienceRule, expectedAudience)
+}
+
+// ValidateTokenForAudiences is ValidateToken for a token that may carry any
+// one of audiences: it passes when the token's `aud` equals some entry, with
+// a single parse and signature verify, where trying each audience in turn
+// with ValidateToken verifies the signature once per audience tried.
+//
+// It never skips the audience check: empty entries are ignored, and a list
+// with no non-empty entry is an error, so this cannot fall into
+// ValidateToken's inspect-only "" mode (#69).
+func (tm *TokenManager) ValidateTokenForAudiences(ctx context.Context, signed string, audiences []string) (*TokenData, error) {
+	auds := make([]string, 0, len(audiences))
+	for _, a := range audiences {
+		if a != "" {
+			auds = append(auds, a)
+		}
+	}
+	if len(auds) == 0 {
+		return nil, errors.New("no audience to validate the api token against")
+	}
+	return tm.validate(ctx, signed, forAnyAudience(auds), strings.Join(auds, " "))
+}
+
+// forAnyAudience is paseto.ForAudience for a set: it passes when the token's
+// `aud` equals any of audiences, compared in constant time as ForAudience
+// compares.
+func forAnyAudience(audiences []string) paseto.Rule {
+	return func(token paseto.Token) error {
+		tAud, err := token.GetAudience()
+		if err != nil {
+			return err
+		}
+		for _, a := range audiences {
+			if subtle.ConstantTimeCompare([]byte(tAud), []byte(a)) == 1 {
+				return nil
+			}
+		}
+		return fmt.Errorf("this token is not intended for any of %q. `%s' found", audiences, tAud)
+	}
+}
+
+// validate is ValidateToken's pipeline with the audience rule given
+// (nil: none). expected names the expected audience(s) in a log line.
+func (tm *TokenManager) validate(ctx context.Context, signed string, audienceRule paseto.Rule, expected string) (*TokenData, error) {
 	// Strip the application-level prefix (if any) before any PASETO parsing.
 	signed = tm.unwrap(signed)
 
@@ -733,8 +783,8 @@ func (tm *TokenManager) ValidateToken(ctx context.Context, signed, expectedAudie
 	parser.AddRule(paseto.IssuedBy(tm.issuer))
 	parser.AddRule(paseto.NotExpired())
 	parser.AddRule(paseto.ValidAt(time.Now()))
-	if expectedAudience != "" {
-		parser.AddRule(paseto.ForAudience(expectedAudience))
+	if audienceRule != nil {
+		parser.AddRule(audienceRule)
 	}
 
 	token, err := parser.ParseV4Public(*keyPair.PublicKey, signed, nil)
@@ -768,7 +818,7 @@ func (tm *TokenManager) ValidateToken(ctx context.Context, signed, expectedAudie
 	if subject == "" {
 		logf.FromContext(ctx).Error(sign.ErrSubjectlessCredential,
 			"rejecting an API token that names nobody; "+sign.SubjectlessRemedy,
-			"audience", expectedAudience)
+			"audience", expected)
 		return nil, sign.ErrSubjectlessCredential
 	}
 
