@@ -19,10 +19,15 @@ const maxCheckRequestBytes = 64 << 10
 // maxCheckStrings caps how many check strings one /check request evaluates,
 // and maxCheckStringBytes caps the length of each one. A check string longer
 // than maxCheckStringBytes, and every check after the maxCheckStrings-th, is
-// not evaluated or parsed at all -- it never reaches the entitlements library,
-// whose parse cache would otherwise intern caller-chosen strings -- and is
-// listed in Unsupported, cut to its first maxCheckStringBytes bytes on a UTF-8
-// boundary. That bounds the response too: at most maxCheckStrings evaluated
+// not evaluated or parsed at all -- it never reaches the entitlements
+// library -- and is listed in Unsupported, cut to its first
+// maxCheckStringBytes bytes on a UTF-8 boundary. A check within the caps that
+// is evaluated IS parsed, and the library's parse cache interns it: 3-part
+// identities, contextual checks and opaque scopes alike. That cache is
+// bounded at 10,000 entries of at most 512 bytes each (maxCheckStringBytes
+// equals the library's intern-key limit), it never evicts, so a full cache
+// only makes later misses parse uncached, and SetHost discards it with the
+// checker. The caps bound the response too: at most maxCheckStrings evaluated
 // entries plus an overflow, all echoed from a request body capped at
 // maxCheckRequestBytes. JSON escaping can grow an echoed byte up to 6x (the
 // encoder HTML-escapes <, > and & as \u003c etc.), so the response stays
@@ -84,19 +89,27 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// per-resource branching and no lookup of a page's or function's declared
 	// security. Consulting a resource's own requirements is the gate's job on
 	// the real request; /-/check only answers "does the caller hold this
-	// grant?" Two structured shapes are evaluated (opaque scopes are covered
-	// below):
+	// grant?" Three shapes are evaluated:
 	//
 	//   - <resource>:<resourceName>:<verb>. An empty requirement set reduces
 	//     VerifyResourceParsedEntitlements to exactly that grant check for the
 	//     given verb.
 	//   - contextual, <ctxRes>:<ctxName>@<resource>:<resourceName>:<verb>
-	//     (entitlements 0.7.0), when ValidateEntitlement accepts it. It is
-	//     evaluated by HoldsScopeParsed, which verifies it as a requirement exactly
-	//     as the gate does at request time: a flat grant (tags:t:read,
-	//     tags:*:read, tags::all) satisfies vector_stores:vs@tags:t:read; a
-	//     contextual grant never satisfies a flat check; a grant scoped to
-	//     another context name (another store) does not satisfy.
+	//     (entitlements 0.7.0), when ValidateEntitlement accepts it.
+	//   - an opaque scope: a 1-part string (no ':') ValidateRequirement
+	//     accepts, such as vector_stores_delete (#331).
+	//
+	// The contextual and opaque shapes are verified alike, by
+	// HoldsScopeParsed, as the requirement {bearer: [check]}: the verdict
+	// the gate reaches at request time for a route declaring that
+	// requirement. A caller holding no entitlements is judged against the
+	// host's anonymous entitlements, as at the gate. So a flat grant
+	// (tags:t:read, tags:*:read, tags::all) satisfies
+	// vector_stores:vs@tags:t:read; a contextual grant never satisfies a flat
+	// check; a grant scoped to another context name (another store) does not
+	// satisfy; and an opaque scope passes only for a caller holding exactly
+	// that string, never by a prefix, a wildcard, or verbs: [all] on a
+	// resource.
 	//
 	// A wildcard spelled in the CHECK string itself -- an empty or "*"
 	// resourceName (tags::read, tags:*:read) or context name
@@ -109,14 +122,6 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// for tags:one:read. A 3-part wildcard check ValidateEntitlement rejects
 	// is unsupported.
 	//
-	// An opaque scope -- a 1-part string (no ':') ValidateRequirement accepts,
-	// such as vector_stores_delete -- is evaluated by HoldsScopeParsed too:
-	// it passes iff the caller holds exactly that scope (or, for a caller
-	// holding no entitlements, the host's anonymous entitlements include it),
-	// the same verdict the gate reaches for a `security` requirement of that
-	// string. It never matches by prefix, by a wildcard, or through verbs:
-	// [all] on a resource (#331).
-	//
 	// Anything else -- a 1-part string ValidateRequirement rejects (empty,
 	// whitespace, a control character, invalid UTF-8), a 2-part short
 	// <resource>:<verb> form, a 4+-part string ValidateEntitlement rejects (no
@@ -127,6 +132,17 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// never parsed.
 	//
 	// Every evaluated check that does not pass is in neither list.
+	//
+	// Known limits, each shared by every shape:
+	//
+	//   - Only the bearer scheme is evaluated. A function that declares a
+	//     requirement only under oauth2 refuses a non-PAT caller (who has no
+	//     oauth2 bucket) that /-/check reports as passed.
+	//   - A function's own claimMappings are not applied, only the host's, so
+	//     /-/check can under-report what that function's gate admits. They
+	//     never make it over-report.
+	//   - An unauthenticated caller can learn which checks the host's
+	//     anonymous entitlements satisfy.
 	parsedUserEntitlements := checker.GetParsedEntitlements(r.Context())
 	noRequirements := checker.ParseRequirements(nil)
 	var held []string
@@ -145,6 +161,13 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	passed := []string{}
 	var unsupported []string
+	// passIfHeld verifies check as the requirement {bearer: [check]} (see
+	// above) and lists it in passed when the caller satisfies it.
+	passIfHeld := func(check string) {
+		if checker.HoldsScopeParsed(parsedUserEntitlements, check) {
+			passed = append(passed, check)
+		}
+	}
 
 	for i, check := range req.Checks {
 		if i >= maxCheckStrings || len(check) > maxCheckStringBytes {
@@ -174,22 +197,21 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		case len(parts) >= 4 && entitlements.ValidateEntitlement(check) == nil:
 			// ValidateEntitlement accepts a 4+-part string only in contextual
-			// form; any other shape is too_many_segments.
-			var holds bool
-			if hasWildcardContextOrName(check) {
-				holds = dominates(check)
-			} else {
-				holds = checker.HoldsScopeParsed(parsedUserEntitlements, check)
-			}
-			if holds {
+			// form; any other shape is too_many_segments. It, not
+			// ValidateRequirement, screens this shape because
+			// ValidateRequirement admits a {placeholder} name, and /-/check
+			// has no binding to fill one.
+			if !hasWildcardContextOrName(check) {
+				passIfHeld(check)
+			} else if dominates(check) {
 				passed = append(passed, check)
 			}
 		case len(parts) == 1 && entitlements.ValidateRequirement(check) == nil:
-			// An opaque scope: verified as the requirement {bearer: [check]},
-			// exactly as the gate verifies it.
-			if checker.HoldsScopeParsed(parsedUserEntitlements, check) {
-				passed = append(passed, check)
-			}
+			// An opaque scope. For a 1-part string the two validators accept
+			// exactly the same strings (a {placeholder} needs a ':' to be
+			// one); ValidateRequirement names what the check is, the string a
+			// route's `security` declares, which the gate verifies.
+			passIfHeld(check)
 		default:
 			unsupported = append(unsupported, check)
 		}

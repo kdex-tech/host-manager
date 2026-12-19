@@ -533,7 +533,7 @@ func (hh *HostHandler) checkHandler(mux *http.ServeMux, registeredPaths map[stri
 				path: {
 					Description: "Enables checking multiple resource entitlements for the current user in a single request.",
 					Post: &openapi.Operation{
-						Description: "POST a list of resource identifiers to check authorization. At most 256 checks of at most 512 bytes each are evaluated; the rest are reported in unsupported.",
+						Description: "POST a list of check strings; each passes iff the caller holds a grant satisfying it. Evaluated shapes: <resource>:<resourceName>:<verb>, the contextual form <ctxResource>:<ctxName>@<resource>:<resourceName>:<verb>, and an opaque scope (a 1-part string with no ':', which passes only for a caller holding exactly that scope). At most 256 checks of at most 512 bytes each are evaluated; the rest are reported in unsupported. Known limits: only the bearer scheme is evaluated, so a function that declares a requirement only under oauth2 refuses a non-PAT caller /-/check reports as passed; a function's own claimMappings are not applied, so /-/check can under-report what that function admits, never over-report; and an unauthenticated caller can learn which checks the host's anonymous entitlements satisfy.",
 						OperationID: "check-post",
 						RequestBody: &openapi.RequestBodyRef{
 							Value: &openapi.RequestBody{
@@ -579,7 +579,7 @@ func (hh *HostHandler) checkHandler(mux *http.ServeMux, registeredPaths map[stri
 											},
 											"unsupported": &openapi.SchemaRef{
 												Value: &openapi.Schema{
-													Description: "Check strings that could not be evaluated (opaque, short, malformed or non-canonical), as distinct from a deny. Also lists, unevaluated, every check after the 256th and every check longer than 512 bytes; such a string is truncated to its first 512 bytes (on a UTF-8 boundary). Omitted when empty.",
+													Description: "Check strings that could not be evaluated (an invalid 1-part string, a 2-part short form, malformed or non-canonical), as distinct from a deny. Also lists, unevaluated, every check after the 256th and every check longer than 512 bytes; such a string is truncated to its first 512 bytes (on a UTF-8 boundary). Omitted when empty.",
 													Items: &openapi.SchemaRef{
 														Value: &openapi.Schema{
 															Type: &openapi.Types{openapi.TypeString},
