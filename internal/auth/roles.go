@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 	"github.com/golang-jwt/jwt/v5"
@@ -752,34 +755,76 @@ func NewLDAPLookup(secret corev1.Secret) *ldapLookup {
 	}
 }
 
-func (ll *ldapLookup) FindInternal(subject string, password string) (bool, jwt.MapClaims, error) {
+// ldapDialTimeout bounds the TCP connect; ldapRequestTimeout bounds every bind
+// and search that follows it.
+//
+// Both are needed, and the second is the one that was missing. go-ldap's
+// DialURL with no options applies a 60s timeout to the DIAL and leaves
+// requestTimeout at zero, and it arms its timer only when that is non-zero --
+// so a Bind or a Search against a server that accepts TCP and then stalls
+// never returns at all. That is reachable from unauthenticated inbound SMTP:
+// the mail directory asks KnowsSubject on every RCPT TO cache miss, the mail
+// daemon abandons the HTTP request at its own 5s timeout, and the sender
+// retries -- leaking one goroutine and one socket here per retry, until this
+// process runs out of one or the other.
+// Variables rather than constants so a test can shrink them; nothing else
+// writes them.
+var (
+	ldapDialTimeout    = 5 * time.Second
+	ldapRequestTimeout = 10 * time.Second
+)
+
+// dialBound opens a bounded connection to the directory and binds as the
+// service account: steps 1 and 2 of FindInternal, shared with KnowsSubject so
+// that the two cannot drift. A change to the service bind, the dial or these
+// timeouts now lands in one place; when they were written twice, mail could
+// silently diverge from the browser.
+//
+// A non-nil ctx also closes the connection when the caller goes away, which is
+// what makes an abandoned HTTP request release this socket instead of holding
+// it for the request timeout.
+func (ll *ldapLookup) dialBound(ctx context.Context) (*ldap.Conn, func(), error) {
 	// 1. Dial on every auth request (or use a pool)
-	l, err := ldap.DialURL(ll.addr)
+	l, err := ldap.DialURL(ll.addr, ldap.DialWithDialer(&net.Dialer{Timeout: ldapDialTimeout}))
 	if err != nil {
 		// The server is unreachable: we learned nothing about the credential.
 		// Unmarked, this reached the token endpoint as 400 invalid_grant and
 		// told the client its credential was dead during OUR outage (#171).
-		return false, nil, fmt.Errorf("%w: ldapLookup: connection error: %w", ErrLookupUnavailable, err)
+		return nil, nil, fmt.Errorf("%w: ldapLookup: connection error: %w", ErrLookupUnavailable, err)
 	}
-	defer func() {
-		if err := l.Close(); err != nil {
-			fmt.Printf("connection error: %v\n", err)
+	l.SetTimeout(ldapRequestTimeout)
+
+	var once sync.Once
+	closeConn := func() { once.Do(func() { _ = l.Close() }) }
+	release := func() { closeConn() }
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, closeConn)
+		release = func() {
+			stop()
+			closeConn()
 		}
-	}()
+	}
 
 	// 2. Bind with the pre-configured Service Account
 	if err := l.Bind(ll.bindUser, ll.bindPass); err != nil {
+		release()
 		// OUR service account, not the caller's credential -- the caller's
 		// password has not been evaluated at this point.
-		return false, nil, fmt.Errorf("%w: ldapLookup: service bind failed: %w", ErrLookupUnavailable, err)
+		return nil, nil, fmt.Errorf("%w: ldapLookup: service bind failed: %w", ErrLookupUnavailable, err)
 	}
+	return l, release, nil
+}
 
+// searchSubject is step 3: find the subject, returning nil when the directory
+// does not know it. Asking for attrs lets the existence check ask for the DN
+// alone, keeping a subject's profile out of a question that is about existence.
+func (ll *ldapLookup) searchSubject(l *ldap.Conn, subject string, attrs []string) (*ldap.Entry, error) {
 	// 3. Search for the user
 	searchReq := ldap.NewSearchRequest(
 		ll.baseDN,
 		ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false,
 		fmt.Sprintf(ll.userFilter, ldap.EscapeFilter(subject)),
-		ll.attributeNames,
+		attrs,
 		nil,
 	)
 
@@ -790,15 +835,32 @@ func (ll *ldapLookup) FindInternal(subject string, password string) (bool, jwt.M
 		// connection or a malformed filter as a nonexistent user — so the
 		// chain fell through to the next lookup and the caller was ultimately
 		// told its credential was invalid during an LDAP outage.
-		return false, nil, fmt.Errorf("%w: ldapLookup: search for subject %q: %w", ErrLookupUnavailable, subject, err)
+		return nil, fmt.Errorf("%w: ldapLookup: search for subject %q: %w", ErrLookupUnavailable, subject, err)
 	}
 	if len(sr.Entries) != 1 {
 		// Genuinely not present here (or ambiguous): say nothing about the
-		// credential and let the chain try the next lookup.
+		// credential and let the caller try the next lookup.
+		return nil, nil
+	}
+	return sr.Entries[0], nil
+}
+
+func (ll *ldapLookup) FindInternal(subject string, password string) (bool, jwt.MapClaims, error) {
+	l, release, err := ll.dialBound(context.Background())
+	if err != nil {
+		return false, nil, err
+	}
+	defer release()
+
+	entry, err := ll.searchSubject(l, subject, ll.attributeNames)
+	if err != nil {
+		return false, nil, err
+	}
+	if entry == nil {
 		return false, nil, nil
 	}
 
-	userEntry := sr.Entries[0]
+	userEntry := entry
 
 	// 4. Verify user password
 	if err := l.Bind(userEntry.DN, password); err != nil {
