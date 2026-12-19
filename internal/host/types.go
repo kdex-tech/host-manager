@@ -12,6 +12,7 @@ import (
 	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/kdex-tech/host-manager/internal/cache"
 	"github.com/kdex-tech/host-manager/internal/host/ico"
+	"github.com/kdex-tech/host-manager/internal/mail"
 	ko "github.com/kdex-tech/host-manager/internal/openapi"
 	"github.com/kdex-tech/host-manager/internal/page"
 	"github.com/kdex-tech/host-manager/internal/sniffer"
@@ -89,7 +90,10 @@ type HostHandler struct {
 	Translations Translations
 
 	analysisCache *AnalysisCache
-	authChecker   interface {
+	// mailDir is the reconciled mail directory, or nil when this deployment
+	// hosts no mail. Published by SetMailDirectory and read per request.
+	mailDir     *mail.Directory
+	authChecker interface {
 		CalculateRequirements(string, string, []kdexv1alpha1.SecurityRequirement, ...string) ([]kdexv1alpha1.SecurityRequirement, error)
 		CheckAccess(context.Context, string, string, []kdexv1alpha1.SecurityRequirement, ...string) (bool, error)
 		BindRequirements(entitlements.ParsedRequirements, entitlements.Binding) (entitlements.ParsedRequirements, error)
@@ -143,13 +147,15 @@ type HostHandler struct {
 	// registeredPathsGen counts publishRegisteredPathsLocked calls, and
 	// published is everything derived from that generation (publishedSet).
 	// Both are guarded by hh.mu.
-	registeredPathsGen  uint64
-	published           *publishedSet
-	registerLimiter     *registerLimiter
-	registerLimiterOnce sync.Once
-	scheme              string
-	scripts             []kdexv1alpha1.ScriptDef
-	sniffer             interface {
+	registeredPathsGen        uint64
+	published                 *publishedSet
+	mailCredentialLimiter     *credentialLimiter
+	mailCredentialLimiterOnce sync.Once
+	registerLimiter           *registerLimiter
+	registerLimiterOnce       sync.Once
+	scheme                    string
+	scripts                   []kdexv1alpha1.ScriptDef
+	sniffer                   interface {
 		Analyze(*http.Request) (*sniffer.AnalysisResult, error)
 		DocsHandler(http.ResponseWriter, *http.Request)
 	}

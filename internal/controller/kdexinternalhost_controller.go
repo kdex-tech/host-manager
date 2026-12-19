@@ -33,6 +33,7 @@ import (
 	"github.com/kdex-tech/host-manager/internal/host"
 	"github.com/kdex-tech/host-manager/internal/keys"
 
+	"github.com/kdex-tech/host-manager/internal/mail"
 	ko "github.com/kdex-tech/host-manager/internal/openapi"
 	"github.com/kdex-tech/host-manager/internal/sniffer"
 	appsv1 "k8s.io/api/apps/v1"
@@ -819,6 +820,23 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		translationOrder = append(translationOrder, ref.Name)
 	}
 	r.HostHandler.SetTranslationOrder(translationOrder)
+
+	// The mail directory, when this deployment hosts mail. A malformed
+	// document degrades the host rather than being ignored: an SMTP server
+	// reading a half-loaded directory refuses mail for domains it should
+	// serve, and that failure is silent at the only place it would be seen.
+	// No Secret at all is not a fault -- most hosts serve no mail.
+	mailSecret := secrets.Find(func(s corev1.Secret) bool {
+		return s.Annotations["kdex.dev/secret-type"] == mail.SecretType
+	})
+	var mailDir *mail.Directory
+	if mailSecret != nil {
+		mailDir, err = mail.Load(*mailSecret)
+		if err != nil {
+			return ctrl.Result{}, r.returnDegraged(&internalHost, err)
+		}
+	}
+	r.HostHandler.SetMailDirectory(mailDir)
 
 	r.HostHandler.SetHost(
 		ctx,

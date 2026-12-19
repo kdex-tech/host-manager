@@ -1590,6 +1590,7 @@ func (hh *HostHandler) muxWithDefaultsLocked(registeredPaths map[string]ko.PathI
 	hh.kdexRolesHandler(mux, registeredPaths)
 	hh.roleBindingsHandler(mux, registeredPaths)
 	hh.loginHandler(mux, registeredPaths)
+	hh.mailDirectoryHandler(mux, registeredPaths)
 	hh.navigationHandler(mux, registeredPaths)
 	hh.oauthHandler(mux, registeredPaths)
 	hh.openapiHandler(mux, registeredPaths)

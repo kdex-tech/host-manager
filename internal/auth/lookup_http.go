@@ -104,6 +104,17 @@ type resolveClaimsResponse struct {
 // configured, so a host without the endpoint wired simply gets no fresh backend
 // claims. See kdex-tech/host-manager#138.
 func (hl *httpLookup) ResolveClaims(subject string) (jwt.MapClaims, error) {
+	return hl.resolveClaims(context.Background(), subject)
+}
+
+// resolveClaims is ResolveClaims for a caller that has a context.
+//
+// The Lookup interface's ResolveClaims takes no context and has three
+// implementations and a dozen callers, so it keeps its signature; this is the
+// same request with the caller's own context on it, for a caller whose request
+// can be abandoned before the backend answers and should not leave a socket
+// held open for the full timeout after it is.
+func (hl *httpLookup) resolveClaims(ctx context.Context, subject string) (jwt.MapClaims, error) {
 	if hl.resolveURL == "" || subject == "" {
 		return nil, nil
 	}
@@ -118,7 +129,9 @@ func (hl *httpLookup) ResolveClaims(subject string) (jwt.MapClaims, error) {
 	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	sig := computeSignature(hl.sharedSecret, ts, body)
 
-	ctx, cancel := context.WithTimeout(context.Background(), hl.timeout)
+	// The timeout bounds the request whether or not the caller's context has
+	// a deadline of its own; the caller's cancellation ends it sooner.
+	ctx, cancel := context.WithTimeout(ctx, hl.timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hl.resolveURL, bytes.NewReader(body))
