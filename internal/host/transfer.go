@@ -218,6 +218,10 @@ func (hh *HostHandler) TransferGet(w http.ResponseWriter, r *http.Request) {
 	if rec.JTI != "" {
 		ac[auth.ClaimClientID] = capabilityClientID(rec.JTI)
 	}
+	// The link is a capability, as its bearer twin is, though its context
+	// carries no kdx_cap: the FAT minted for it must not be exchangeable
+	// (#332).
+	ac.MarkAttenuated()
 	// The link is a credential, so it is vetoed (#255) like every other: the
 	// kind its context resolves to and its issue time, before a use is spent,
 	// so a refused link keeps its budget. The answer is the same 410; the

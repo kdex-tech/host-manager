@@ -331,9 +331,11 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 				if err != nil {
 					return AuthContext{}, err
 				}
-				// The withheld-grants marker is the host's, set per
-				// request; a token never supplies it (#313).
-				delete(claims, sign.ClaimGrantsWithheld)
+				// The host's markers are the host's, set per request; a
+				// token never supplies one (#313, #332).
+				for _, marker := range sign.HostMarkerClaims() {
+					delete(claims, marker)
+				}
 				return claims, nil
 			}
 

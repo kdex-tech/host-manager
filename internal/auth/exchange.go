@@ -527,6 +527,14 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken string, target ExchangeTar
 	if marker, _ := claims[CapUsesClaim].(bool); marker {
 		return TokenSet{}, fmt.Errorf("subject_token is a bounded-use capability and cannot be exchanged")
 	}
+	// A FAT the proxy minted for an attenuated credential (a capability, a
+	// scope-narrowed token, a resource-bound API token) is refused for the
+	// same reason: the exchanged token would carry the subject's full
+	// grants. Only the proxy mint sets the marker, and no rule can clear it
+	// (sign.ClaimAttenuated). See kdex-tech/host-manager#332.
+	if marker, _ := claims[ClaimAttenuated].(bool); marker {
+		return TokenSet{}, fmt.Errorf("subject_token was minted for an attenuated credential and cannot be exchanged")
+	}
 	// A client_credentials-minted token (including a resource-audience token
 	// from the client_credentials + `resource` path) is a from-scratch M2M
 	// credential gated by the client's allowed-resources allowlist, NOT a
@@ -2128,8 +2136,11 @@ var reservedMintClaims = func() map[string]struct{} {
 	for _, claim := range sign.ReservedClaims() {
 		reserved[claim] = struct{}{}
 	}
-	// The host's own per-request marker: no source may set it (#313).
-	reserved[sign.ClaimGrantsWithheld] = struct{}{}
+	// The host's own per-request markers: no source may set them (#313,
+	// #332).
+	for _, claim := range sign.HostMarkerClaims() {
+		reserved[claim] = struct{}{}
+	}
 	return reserved
 }()
 

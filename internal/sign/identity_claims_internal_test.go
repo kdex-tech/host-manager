@@ -13,7 +13,7 @@ import (
 // the projection later. See kdex-tech/host-manager#311.
 func TestProjectedIdentityClaimsAreIdentityClaims(t *testing.T) {
 	for _, claim := range projectedClaims {
-		if slices.Contains(reservedClaims, claim) || claim == "roles" || claim == "entitlements" {
+		if slices.Contains(reservedClaims, claim) || slices.Contains(hostMarkerClaims, claim) || claim == "roles" || claim == "entitlements" {
 			continue
 		}
 		assert.Contains(t, IdentityClaims(), claim, "%q is projected but not an identity claim", claim)

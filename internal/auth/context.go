@@ -72,6 +72,11 @@ const ClaimAuthMethod = sign.ClaimAuthMethod
 // (sign.ClaimIDP): IDPOIDC for an OIDC login and its refreshes.
 const ClaimIDP = sign.ClaimIDP
 
+// ClaimAttenuated marks a context, and the FAT minted from it, whose
+// credential is narrower than its subject (sign.ClaimAttenuated). Token
+// exchange refuses a FAT carrying it (#332).
+const ClaimAttenuated = sign.ClaimAttenuated
+
 // SetAuthContext sets the auth context in the context.
 func SetAuthContext(ctx context.Context, ac AuthContext) context.Context {
 	return context.WithValue(ctx, authContextKey, ac)
@@ -116,6 +121,25 @@ func (ac AuthContext) GetEntitlements() ([]string, error) {
 func (ac AuthContext) IsPATBridge() bool {
 	b, _ := ac[PATBridgeClaim].(bool)
 	return b
+}
+
+// IsAttenuated reports whether this context's credential is narrower than
+// its subject: a bearer capability (CapUsesClaim), or a context the host
+// marked (ClaimAttenuated: a /-/transfer/ link, a token whose scope
+// withholds a grant family, a resource-bound API token). The proxy marks the
+// FAT it mints for such a context, and token exchange refuses that FAT
+// (#332).
+func (ac AuthContext) IsAttenuated() bool {
+	capability, _ := ac[CapUsesClaim].(bool)
+	marked, _ := ac[ClaimAttenuated].(bool)
+	return capability || marked
+}
+
+// MarkAttenuated marks ac attenuated (ClaimAttenuated). Only the host calls
+// it, where it builds a context from a credential it knows to be narrower
+// than its subject.
+func (ac AuthContext) MarkAttenuated() {
+	ac[ClaimAttenuated] = true
 }
 
 // ClientCredentialsSubject returns the subject of a client_credentials token,

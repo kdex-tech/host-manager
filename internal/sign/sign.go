@@ -117,7 +117,7 @@ var mintDecidedClaims = []string{ClaimAuthMethod, ClaimSubjectKind, ClaimClientI
 // context (see Project): every mint-decided claim, every identity claim,
 // plus the rest.
 var projectedClaims = slices.Concat(mintDecidedClaims, identityClaims,
-	[]string{"entitlements", ClaimIDP, "roles", "scope", "scp", "grant_type", "act"})
+	[]string{"entitlements", ClaimIDP, "roles", "scope", "scp", "grant_type", "act", ClaimAttenuated})
 
 // emailClaims is the OIDC email-scope family. email_verified rides with email.
 var emailClaims = []string{"email", "email_verified"}
@@ -165,6 +165,27 @@ func ReservedClaims() []string {
 // a claim a token carries: it is the host's own, per request.
 const ClaimGrantsWithheld = "kdx_grants_withheld"
 
+// ClaimAttenuated marks a FAT minted for a caller whose credential is
+// narrower than its subject: a capability (a bearer kdx_cap token or a
+// /-/transfer/ link), a token whose scope withholds a grant family, or an
+// API token bound to one resource. Token exchange refuses such a FAT, as it
+// refuses a capability, since the exchanged token would carry the subject's
+// full grants (#332). Only the host sets it, on the request's auth context;
+// the gate drops it from every token it parses, Project carries it into the
+// FAT, and DropReservedClaims drops it from every claimMappings result, so
+// neither a token, a rule nor a backend Lookup can set or clear it. Like
+// ClaimGrantsWithheld it is not one of kdex-crds' ReservedClaimTargets.
+const ClaimAttenuated = "kdx_attenuated"
+
+// hostMarkerClaims are the host's own per-request markers: reserved
+// alongside reservedClaims, and dropped from every claimMappings result.
+var hostMarkerClaims = []string{ClaimGrantsWithheld, ClaimAttenuated}
+
+// HostMarkerClaims returns a copy of hostMarkerClaims.
+func HostMarkerClaims() []string {
+	return slices.Clone(hostMarkerClaims)
+}
+
 // GrantsWithheld reports whether claims carry ClaimGrantsWithheld.
 func GrantsWithheld(claims map[string]any) bool {
 	withheld, _ := claims[ClaimGrantsWithheld].(bool)
@@ -174,13 +195,16 @@ func GrantsWithheld(claims map[string]any) bool {
 // DropReservedClaims deletes every reserved claim from a claimMappings
 // result, so whatever the mapping's input held for it stands. A mapper's
 // result is keyed by each rule's top-level target, so a rule writing beneath
-// a reserved claim (act.sub) is dropped with it. ClaimGrantsWithheld goes
-// with them: no rule may set or clear it.
+// a reserved claim (act.sub) is dropped with it. The host's markers
+// (hostMarkerClaims: ClaimGrantsWithheld, ClaimAttenuated) go with them: no
+// rule may set or clear one.
 func DropReservedClaims(mapped map[string]any) {
 	for _, claim := range reservedClaims {
 		delete(mapped, claim)
 	}
-	delete(mapped, ClaimGrantsWithheld)
+	for _, claim := range hostMarkerClaims {
+		delete(mapped, claim)
+	}
 }
 
 // DropForbiddenMapped deletes from a claimMappings result (mapped) every

@@ -299,6 +299,13 @@ func (fh *KDexFunctionHandler) bridgePAT(r *http.Request, authConfig *auth.Confi
 	if fh.mirrorsOAuth2(data.Audience) {
 		ac[auth.PATBridgeClaim] = true
 	}
+	// A PAT bound to this function's resource (RFC 8707) reaches only this
+	// function, so it is narrower than its subject: the FAT minted for it
+	// must not be exchangeable for another function (#332). Only this bridge
+	// admits a non-host audience.
+	if data.Audience != authConfig.Audience {
+		ac.MarkAttenuated()
+	}
 	return r.WithContext(auth.SetAuthContext(r.Context(), ac))
 }
 
@@ -443,6 +450,15 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 				}
 				if len(headers) > 0 {
 					authContext["headers"] = headers
+				}
+
+				// A capability's context carries kdx_cap, which the
+				// projection does not; the FAT carries the host's own
+				// attenuation marker instead, which no rule can clear, so
+				// token exchange refuses it (#332). Contexts the host
+				// marked already carry it.
+				if authContext.IsAttenuated() {
+					authContext.MarkAttenuated()
 				}
 
 				// Cache key derived from the DETERMINISTIC PROJECTION of the

@@ -145,6 +145,16 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 	if marker, _ := ac[CapUsesClaim].(bool); marker {
 		return // never re-inflate an attenuated capability token
 	}
+	// A token whose scope withholds a grant family acts here with fewer
+	// grants than its subject holds, so it is attenuated: the FAT minted for
+	// it is marked and cannot be exchanged up to the full set (#332). The
+	// marker is decided here, from the token's scope, never carried from
+	// the token (the gate drops it on parse).
+	if s := jwtGrantScope(ac); !s.allows("roles") || !s.allows("entitlements") {
+		ac.MarkAttenuated()
+	} else {
+		delete(ac, ClaimAttenuated)
+	}
 	subject, err := ac.GetSubject()
 	if err != nil || subject == "" {
 		// The gate refuses a subjectless credential (ErrSubjectlessCredential);
@@ -485,7 +495,7 @@ func (e *Exchanger) cacheGrants(reqCtx context.Context, key string, grants *reso
 // projection does not depend on: its timing and id, the grants the resolve
 // replaces, the marker, and the per-request snapshots the proxy adds later.
 var grantKeyIgnoredClaims = slices.Concat([]string{
-	"exp", "iat", "nbf", "jti", "auth_time", sign.ClaimGrantsWithheld, "headers", "cookies",
+	"exp", "iat", "nbf", "jti", "auth_time", sign.ClaimGrantsWithheld, sign.ClaimAttenuated, "headers", "cookies",
 }, grantClaims)
 
 // grantCacheKey is the grant cache's key for a credential's context: the
