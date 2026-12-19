@@ -72,6 +72,9 @@ type liveRoutesOptions struct {
 	fnMappings   []dmapper.MappingRule
 	jwtClaims    jwt.MapClaims
 	anonymous    []string
+	// clients are the host's configured auth clients, so a test can mint a
+	// real client_credentials token (Exchanger.LoginClient).
+	clients map[string]auth.AuthClient
 }
 
 func newLiveRoutesFixtureWith(t *testing.T, o liveRoutesOptions) *liveRoutesFixture {
@@ -83,7 +86,12 @@ func newLiveRoutesFixtureWith(t *testing.T, o liveRoutesOptions) *liveRoutesFixt
 		cm.GetCache("revocation", cache.CacheOptions{}))
 	require.NoError(t, err)
 	cfg, err := auth.NewConfigBuilder().
-		WithAuthClientLoader(func() (map[string]auth.AuthClient, error) { return map[string]auth.AuthClient{}, nil }).
+		WithAuthClientLoader(func() (map[string]auth.AuthClient, error) {
+			if o.clients == nil {
+				return map[string]auth.AuthClient{}, nil
+			}
+			return maps.Clone(o.clients), nil
+		}).
 		WithKeyLoader(func() (*keys.KeyPairs, error) { return keys.GenerateECDSAKeyPair(), nil }).
 		WithOIDCClientConfigLoader(func() (*auth.OIDCClientConfig, error) { return nil, nil }).
 		WithAPITokenManagerLoader(func() (*apitoken.TokenManager, error) { return tm, nil }).

@@ -302,13 +302,14 @@ func TestCheck_Issue310Repro(t *testing.T) {
 func TestCheck_UnsupportedChecksAreReported(t *testing.T) {
 	held := []string{
 		"email",
+		"e mail",
 		"pages::all",
 		"vector_stores::all",
 		"tags::all",
 		"a:b:c:d",
 	}
 	unsupported := []string{
-		"email",                             // opaque: not evaluated by /-/check
+		"e mail",                            // whitespace: not a valid opaque scope (#331)
 		"pages:read",                        // 2-part short form: not evaluated
 		"vector_stores:{vs}@tags:t:read",    // placeholder: not a concrete grant
 		"vector_stores:vs_a@tags:café:read", // non-canonically encoded name
@@ -317,8 +318,9 @@ func TestCheck_UnsupportedChecksAreReported(t *testing.T) {
 		"tags:t:",                           // ditto, held via tags::all
 	}
 	// pages::read is a wildcard check, evaluated by dominance: pages::all
-	// dominates it.
-	evaluable := []string{"vector_stores:vs_a@tags:t:read", "pages::read"}
+	// dominates it. email is an opaque scope, evaluated by exact match
+	// (#331): held, so it passes.
+	evaluable := []string{"vector_stores:vs_a@tags:t:read", "pages::read", "email"}
 
 	resp, _ := runRealCheck(t, held, append(append([]string{}, unsupported...), evaluable...))
 

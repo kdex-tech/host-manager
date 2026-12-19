@@ -84,7 +84,8 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// per-resource branching and no lookup of a page's or function's declared
 	// security. Consulting a resource's own requirements is the gate's job on
 	// the real request; /-/check only answers "does the caller hold this
-	// grant?" Two shapes are evaluated:
+	// grant?" Two structured shapes are evaluated (opaque scopes are covered
+	// below):
 	//
 	//   - <resource>:<resourceName>:<verb>. An empty requirement set reduces
 	//     VerifyResourceParsedEntitlements to exactly that grant check for the
@@ -108,12 +109,24 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 	// for tags:one:read. A 3-part wildcard check ValidateEntitlement rejects
 	// is unsupported.
 	//
-	// Anything else -- opaque and short (1- or 2-part) strings, a 4+-part
-	// string ValidateEntitlement rejects (no context, a {placeholder}, a
-	// non-canonically encoded name), a 3-part string with an empty verb or
-	// whose verify errors -- is reported in Unsupported, so it is
-	// distinguishable from a deny. So is a string over maxCheckStringBytes or
-	// past the maxCheckStrings-th check, truncated and never parsed.
+	// An opaque scope -- a 1-part string (no ':') ValidateRequirement accepts,
+	// such as vector_stores_delete -- is evaluated by HoldsScopeParsed too:
+	// it passes iff the caller holds exactly that scope (or, for a caller
+	// holding no entitlements, the host's anonymous entitlements include it),
+	// the same verdict the gate reaches for a `security` requirement of that
+	// string. It never matches by prefix, by a wildcard, or through verbs:
+	// [all] on a resource (#331).
+	//
+	// Anything else -- a 1-part string ValidateRequirement rejects (empty,
+	// whitespace, a control character, invalid UTF-8), a 2-part short
+	// <resource>:<verb> form, a 4+-part string ValidateEntitlement rejects (no
+	// context, a {placeholder}, a non-canonically encoded name), a 3-part
+	// string with an empty verb or whose verify errors -- is reported in
+	// Unsupported, so it is distinguishable from a deny. So is a string over
+	// maxCheckStringBytes or past the maxCheckStrings-th check, truncated and
+	// never parsed.
+	//
+	// Every evaluated check that does not pass is in neither list.
 	parsedUserEntitlements := checker.GetParsedEntitlements(r.Context())
 	noRequirements := checker.ParseRequirements(nil)
 	var held []string
@@ -169,6 +182,12 @@ func (hh *HostHandler) CheckHandler(w http.ResponseWriter, r *http.Request) {
 				holds = checker.HoldsScopeParsed(parsedUserEntitlements, check)
 			}
 			if holds {
+				passed = append(passed, check)
+			}
+		case len(parts) == 1 && entitlements.ValidateRequirement(check) == nil:
+			// An opaque scope: verified as the requirement {bearer: [check]},
+			// exactly as the gate verifies it.
+			if checker.HoldsScopeParsed(parsedUserEntitlements, check) {
 				passed = append(passed, check)
 			}
 		default:
