@@ -137,6 +137,9 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 		functions:     []kdexv1alpha1.KDexFunction{functionA, functionB},
 		authConfig:    authConfig,
 		authExchanger: ex,
+		// The gate's checker, which the exchange targets' grant check
+		// uses (#332). No anonymous entitlements.
+		authChecker: auth.NewAuthorizationChecker(nil, logr.Discard()),
 	}
 
 	m := http.NewServeMux()

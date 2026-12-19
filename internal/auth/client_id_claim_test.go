@@ -74,7 +74,7 @@ func TestIssuedTokens_CarryClientID(t *testing.T) {
 	})
 
 	t.Run("client credentials for a resource", func(t *testing.T) {
-		ts, err := ex.LoginClientResource(ctx, kindsClientID, "s3cret", "", "https://fn-a.example")
+		ts, err := ex.LoginClientResource(ctx, kindsClientID, "s3cret", "", permitAll("https://fn-a.example"))
 		require.NoError(t, err)
 		expect(t, ts.AccessToken, kindsClientID)
 	})
@@ -90,7 +90,7 @@ func TestIssuedTokens_CarryClientID(t *testing.T) {
 			"sub": "alice", ClaimSubjectKind: string(v1alpha1.SubjectKindUser), ClaimClientID: kindsAppClientID,
 		})
 		require.NoError(t, err)
-		ts, err := ex.ExchangeSubjectToken(fat, "https://fn-b.example")
+		ts, err := ex.ExchangeSubjectToken(fat, permitAll("https://fn-b.example"))
 		require.NoError(t, err)
 		assert.Equal(t, kindsAppClientID, claimsOf(t, ts.AccessToken)[ClaimClientID])
 	})

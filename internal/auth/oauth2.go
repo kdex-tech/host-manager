@@ -22,6 +22,16 @@ import (
 // pushed the literal's occurrence count past goconst's threshold.
 const tokenTypeBearer = "Bearer"
 
+// unknownResourceDescription and resourceNotPermittedDescription are the
+// invalid_target descriptions of the token-exchange and the
+// client_credentials grants. Each answers both an unknown resource and a
+// known one whose function grant the caller lacks, so the two cannot be told
+// apart (#332).
+const (
+	unknownResourceDescription      = "unknown resource"
+	resourceNotPermittedDescription = "requested resource is not permitted for this client"
+)
+
 type OAuth2 struct {
 	AuthConfig    *Config
 	AuthExchanger *Exchanger
@@ -32,10 +42,10 @@ type OAuth2 struct {
 	// PAT as the access_token instead of the standard JWT.
 	ResourceAudiences map[string]bool
 	// ExchangeTargets maps a token-exchange `resource` value (basePath or
-	// issuer+basePath) to the target function's audience. Includes internal
-	// functions. Snapshot handed in by the host, same pattern as
-	// ResourceAudiences.
-	ExchangeTargets map[string]string
+	// issuer+basePath) to the target function: its audience, and the
+	// predicate that applies its function grant (ExchangeTarget). Snapshot
+	// handed in by the host, same pattern as ResourceAudiences.
+	ExchangeTargets map[string]ExchangeTarget
 	// AccessTokenTTL is the lifetime applied to a minted resource PAT.
 	AccessTokenTTL time.Duration
 	// RenderConsent renders the consent page for a dynamically registered
@@ -462,13 +472,21 @@ func (o *OAuth2) clientCredentialsGrant(w http.ResponseWriter, r *http.Request, 
 		return ts, true, err
 	}
 	if resource != "" {
-		targetAudience, isTarget := o.ExchangeTargets[resource]
+		target, isTarget := o.ExchangeTargets[resource]
 		if !isTarget || !slices.Contains(client.AllowedResources, resource) {
 			err = fmt.Errorf("resource %q not permitted for client %q", resource, clientId)
-			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, "requested resource is not permitted for this client")
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, resourceNotPermittedDescription)
 			return ts, true, err
 		}
-		ts, err = o.AuthExchanger.LoginClientResource(r.Context(), clientId, clientSecret, scope, targetAudience)
+		ts, err = o.AuthExchanger.LoginClientResource(r.Context(), clientId, clientSecret, scope, target)
+		if errors.Is(err, ErrTargetNotPermitted) {
+			// Answered as the allowlist refusal above: the client cannot
+			// tell a function it lacks the grant for from one it may not
+			// name (#332).
+			err = fmt.Errorf("resource %q not permitted for client %q: %w", resource, clientId, err)
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, resourceNotPermittedDescription)
+			return ts, true, err
+		}
 		return ts, false, err
 	}
 	ts, err = o.AuthExchanger.LoginClient(r.Context(), clientId, clientSecret, scope)
@@ -797,14 +815,20 @@ func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetAudience, ok := o.ExchangeTargets[resource]
+	target, ok := o.ExchangeTargets[resource]
 	if !ok {
-		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, "unknown resource")
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, unknownResourceDescription)
 		return
 	}
 
-	ts, err := o.AuthExchanger.ExchangeSubjectToken(subjectToken, targetAudience)
+	ts, err := o.AuthExchanger.ExchangeSubjectToken(subjectToken, target)
 	if err != nil {
+		// A target whose grant the subject lacks is answered as one this
+		// host does not know, so the refusal reveals no function (#332).
+		if errors.Is(err, ErrTargetNotPermitted) {
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, unknownResourceDescription)
+			return
+		}
 		// Subject-token faults are the client's; resolver/signer faults are ours.
 		if errors.Is(err, ErrServerError) {
 			writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, genericServerErrorDescription)

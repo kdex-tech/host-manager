@@ -97,7 +97,7 @@ func TestExchangeSubjectToken_RejectsCapabilityToken(t *testing.T) {
 		"entitlements": []string{"vector_stores:vs1:read"},
 	})
 
-	ts, err := e.ExchangeSubjectToken(cap, "https://fn-b.ns.svc.cluster.local")
+	ts, err := e.ExchangeSubjectToken(cap, permitAll("https://fn-b.ns.svc.cluster.local"))
 	require.Error(t, err, "an attenuated capability token must not be exchangeable")
 	assert.Empty(t, ts.AccessToken)
 }
@@ -120,7 +120,7 @@ func TestExchangeSubjectToken_RejectsHostAudienceToken(t *testing.T) {
 		"iat": time.Now().Unix(),
 	})
 
-	ts, err := e.ExchangeSubjectToken(session, "https://fn-b.ns.svc.cluster.local")
+	ts, err := e.ExchangeSubjectToken(session, permitAll("https://fn-b.ns.svc.cluster.local"))
 	require.Error(t, err, "a host-audience session token is not a FAT and must not be exchangeable")
 	assert.Empty(t, ts.AccessToken)
 }
@@ -143,7 +143,7 @@ func TestExchangeSubjectToken_RejectsAudiencelessAndMultiAudTokens(t *testing.T)
 			"exp": time.Now().Add(time.Hour).Unix(),
 			"iat": time.Now().Unix(),
 		})
-		ts, err := e.ExchangeSubjectToken(noAud, "https://fn-b.ns.svc.cluster.local")
+		ts, err := e.ExchangeSubjectToken(noAud, permitAll("https://fn-b.ns.svc.cluster.local"))
 		require.Error(t, err, "an audience-less token is not a FAT and must not be exchangeable")
 		assert.Empty(t, ts.AccessToken)
 	})
@@ -156,7 +156,7 @@ func TestExchangeSubjectToken_RejectsAudiencelessAndMultiAudTokens(t *testing.T)
 			"exp": time.Now().Add(time.Hour).Unix(),
 			"iat": time.Now().Unix(),
 		})
-		ts, err := e.ExchangeSubjectToken(multiAud, "https://fn-b.ns.svc.cluster.local")
+		ts, err := e.ExchangeSubjectToken(multiAud, permitAll("https://fn-b.ns.svc.cluster.local"))
 		require.Error(t, err, "a multi-audience token is not a single-function FAT")
 		assert.Empty(t, ts.AccessToken)
 	})
@@ -187,7 +187,7 @@ func TestExchangeSubjectToken_IncludesBackendAndMapperGrants(t *testing.T) {
 	fat, err := fatSigner.Sign(jwt.MapClaims{"sub": "alice"})
 	require.NoError(t, err)
 
-	ts, err := e.ExchangeSubjectToken(fat, "https://fn-b.ns.svc.cluster.local")
+	ts, err := e.ExchangeSubjectToken(fat, permitAll("https://fn-b.ns.svc.cluster.local"))
 	require.NoError(t, err)
 
 	claims := parseClaims(t, ts.AccessToken, &cs)

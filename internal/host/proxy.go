@@ -966,8 +966,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 			reqs = boundReqs
 
 			parsedUserEntitlements := authChecker.GetParsedEntitlements(r.Context())
-			authorized, err := authChecker.VerifyResourceParsedEntitlements(
-				"functions", fn.Spec.API.BasePath, parsedUserEntitlements, reqs)
+			authorized, err := verifyFunctionAccess(authChecker, fn.Spec.API.BasePath, parsedUserEntitlements, reqs)
 
 			// A CHECK THAT FAILED TO RUN IS A SERVER FAULT, NOT A DENIAL.
 			// The contract governs denials; a fault is neither a denial nor an
@@ -1081,6 +1080,25 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	})
 
 	return fh
+}
+
+// functionAccessChecker is the part of the host's authorization checker the
+// function gate uses.
+type functionAccessChecker interface {
+	GetParsedEntitlements(context.Context) entitlements.ParsedEntitlements
+	ParseRequirements([]kdexv1alpha1.SecurityRequirement) entitlements.ParsedRequirements
+	VerifyResourceParsedEntitlements(string, string, entitlements.ParsedEntitlements, entitlements.ParsedRequirements, ...string) (bool, error)
+}
+
+// verifyFunctionAccess is the gate's verdict on a caller for the function at
+// basePath: the function-level grant (functions:<basePath>) plus reqs, the
+// bound requirements of the operation called. The proxy runs it on every
+// request; a function-audience mint (token exchange, client_credentials with
+// a resource) runs it with no requirements, as it names no operation
+// (functionGrantPermits), so neither mint can reach a function the gate
+// refuses (#332).
+func verifyFunctionAccess(checker functionAccessChecker, basePath string, held entitlements.ParsedEntitlements, reqs entitlements.ParsedRequirements) (bool, error) {
+	return checker.VerifyResourceParsedEntitlements("functions", basePath, held, reqs)
 }
 
 // Defaults applied to zero-valued ProxyTimeouts fields. ResponseHeaderTimeout

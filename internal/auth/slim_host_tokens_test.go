@@ -112,7 +112,7 @@ func TestResourceAudienceTokens_KeepGrants(t *testing.T) {
 	_, ex, _, cs := newKindsSiteExchanger(t, slimGrantProvider{})
 
 	t.Run("client_credentials with a resource", func(t *testing.T) {
-		ts, err := ex.LoginClientResource(context.Background(), kindsClientID, "s3cret", "", "https://fn-b.example")
+		ts, err := ex.LoginClientResource(context.Background(), kindsClientID, "s3cret", "", permitAll("https://fn-b.example"))
 		require.NoError(t, err)
 		assertGrants(t, ts.AccessToken)
 	})
@@ -122,7 +122,7 @@ func TestResourceAudienceTokens_KeepGrants(t *testing.T) {
 		require.NoError(t, err)
 		fat, err := fatSigner.Sign(jwt.MapClaims{"sub": "alice", ClaimSubjectKind: "User"})
 		require.NoError(t, err)
-		ts, err := ex.ExchangeSubjectToken(fat, "https://fn-b.example")
+		ts, err := ex.ExchangeSubjectToken(fat, permitAll("https://fn-b.example"))
 		require.NoError(t, err)
 		assertGrants(t, ts.AccessToken)
 	})

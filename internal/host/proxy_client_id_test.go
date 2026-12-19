@@ -56,7 +56,7 @@ func TestProxyFAT_BridgedPATCarriesClientID(t *testing.T) {
 
 	ex, err := auth.NewExchanger(t.Context(), exCfg, nil, idp, nil)
 	require.NoError(t, err)
-	ts, err := ex.ExchangeSubjectToken(strings.TrimPrefix(*fatHeader, "Bearer "), "https://fn-b.example")
+	ts, err := ex.ExchangeSubjectToken(strings.TrimPrefix(*fatHeader, "Bearer "), permitAllTarget("https://fn-b.example"))
 	require.NoError(t, err)
 	assert.Equal(t, want, decodeFAT(t, "Bearer "+ts.AccessToken)[auth.ClaimClientID],
 		"the exchanged token carries the client on")

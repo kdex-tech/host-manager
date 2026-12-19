@@ -145,7 +145,7 @@ func TestBindingKeyRecord_TokenExchangeVetoesFirst(t *testing.T) {
 	t.Run("a vetoed subject is refused before any lookup", func(t *testing.T) {
 		f, store, _ := memoFixture(t, "binding-key-record-exchange-veto")
 		// A User FAT whose sub names a configured client.
-		_, err := f.ex.ExchangeSubjectToken(fat(t, f, rbcClientID), "https://fn-b.example")
+		_, err := f.ex.ExchangeSubjectToken(fat(t, f, rbcClientID), permitAll("https://fn-b.example"))
 		require.ErrorIs(t, err, ErrCredentialKindRefused)
 		assert.ErrorContains(t, err, "invalid subject_token")
 		assert.EqualValues(t, 0, store.gets.Load(), "the record is not read")
@@ -156,7 +156,7 @@ func TestBindingKeyRecord_TokenExchangeVetoesFirst(t *testing.T) {
 		f := newRecordFixture(t, cm, nil)
 		require.NoError(t, f.ex.bindingKeyCache.Set(context.Background(), rbcOpaqueSub, rbcClientID))
 
-		_, err = f.ex.ExchangeSubjectToken(fat(t, f, rbcOpaqueSub), "https://fn-b.example")
+		_, err = f.ex.ExchangeSubjectToken(fat(t, f, rbcOpaqueSub), permitAll("https://fn-b.example"))
 		require.ErrorIs(t, err, ErrSubjectNamesClient)
 		assert.ErrorContains(t, err, "invalid subject_token")
 	})

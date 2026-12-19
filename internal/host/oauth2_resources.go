@@ -11,6 +11,7 @@ You may obtain a copy of the License at
 package host
 
 import (
+	"context"
 	"slices"
 
 	"github.com/kdex-tech/host-manager/internal/auth"
@@ -157,19 +158,22 @@ func (hh *HostHandler) oauth2ResourceAudiences() map[string]bool {
 	return out
 }
 
-// exchangeTargetAudiences maps a token-exchange `resource` value to the target
-// function's minted audience. Unlike oauth2ProtectedResources, it includes
-// spec.Internal functions (the primary direct B-to-B targets) and does NOT
-// require oauth2 protection — a token-exchange target only needs a resolvable
-// audience, which every Ready function has. Both the basePath and the full
-// issuer+basePath form are keys so a caller may send either as `resource`.
-// The mapped value is fatAudienceFor(fn), the single source of truth the proxy
-// FAT mint also uses, so exchange-minted and proxy-minted audiences never drift.
+// exchangeTargetAudiences maps a token-exchange (or client_credentials)
+// `resource` value to the target function. Unlike oauth2ProtectedResources, it
+// includes spec.Internal functions (the primary direct B-to-B targets) and does
+// NOT require oauth2 protection — a token-exchange target only needs a
+// resolvable audience, which every Ready function has. Both the basePath and
+// the full issuer+basePath form are keys so a caller may send either as
+// `resource`. The audience is fatAudienceFor(fn), the single source of truth
+// the proxy FAT mint also uses, so exchange-minted and proxy-minted audiences
+// never drift. Permits is the proxy's function grant check for fn
+// (functionGrantPermits), so neither mint reaches a function the proxy would
+// refuse the caller (#332).
 //
-// Caller must hold hh.mu: it reads hh.functions and (via issuerAddressLocked)
-// hh.host and hh.scheme.
-func (hh *HostHandler) exchangeTargetAudiences() map[string]string {
-	out := map[string]string{}
+// Caller must hold hh.mu: it reads hh.functions, hh.authChecker and (via
+// issuerAddressLocked) hh.host and hh.scheme.
+func (hh *HostHandler) exchangeTargetAudiences() map[string]auth.ExchangeTarget {
+	out := map[string]auth.ExchangeTarget{}
 	issuer := hh.issuerAddressLocked()
 	if issuer == "" {
 		return out
@@ -183,8 +187,31 @@ func (hh *HostHandler) exchangeTargetAudiences() map[string]string {
 		if aud == "" {
 			continue
 		}
-		out[fn.Spec.API.BasePath] = aud
-		out[issuer+fn.Spec.API.BasePath] = aud
+		target := auth.ExchangeTarget{
+			Audience: aud,
+			Permits:  functionGrantPermits(hh.authChecker, fn.Spec.API.BasePath),
+		}
+		out[fn.Spec.API.BasePath] = target
+		out[issuer+fn.Spec.API.BasePath] = target
 	}
 	return out
+}
+
+// functionGrantPermits is the proxy's function grant check
+// (verifyFunctionAccess) for the function at basePath, as an
+// auth.ExchangeTarget predicate over a token's entitlements. A mint names no
+// operation, so no operation requirement applies: only the function-level
+// grant, functions:<basePath>, judged as the gate judges it (the entitlements
+// bucketed by GetParsedEntitlements, the anonymous entitlements for a caller
+// holding none). A nil checker gives a nil predicate, which refuses every
+// mint, as the proxy refuses every request without one.
+func functionGrantPermits(checker functionAccessChecker, basePath string) func([]string) (bool, error) {
+	if checker == nil {
+		return nil
+	}
+	noRequirements := checker.ParseRequirements(nil)
+	return func(ents []string) (bool, error) {
+		ctx := auth.SetAuthContext(context.Background(), auth.AuthContext{"entitlements": ents})
+		return verifyFunctionAccess(checker, basePath, checker.GetParsedEntitlements(ctx), noRequirements)
+	}
 }

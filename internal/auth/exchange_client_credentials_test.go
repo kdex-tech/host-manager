@@ -252,7 +252,7 @@ func TestLoginClientResource_MintsTargetAudienceWithSameAuthority(t *testing.T) 
 
 	host, err := e.LoginClient(context.Background(), "eum-blobsqlite", "s3cret", "")
 	g.Expect(err).ToNot(HaveOccurred())
-	res, err := e.LoginClientResource(context.Background(), "eum-blobsqlite", "s3cret", "", target)
+	res, err := e.LoginClientResource(context.Background(), "eum-blobsqlite", "s3cret", "", permitAll(target))
 	g.Expect(err).ToNot(HaveOccurred())
 
 	// Same subject + authority, different audience.
@@ -269,6 +269,6 @@ func TestLoginClientResource_MintsTargetAudienceWithSameAuthority(t *testing.T) 
 	g.Expect(claimJSON(t, host.AccessToken, "entitlements")).To(Equal("null"), "the host token carries none (#313)")
 
 	// Bad secret still rejected on the resource path.
-	_, err = e.LoginClientResource(context.Background(), "eum-blobsqlite", "wrong", "", target)
+	_, err = e.LoginClientResource(context.Background(), "eum-blobsqlite", "wrong", "", permitAll(target))
 	g.Expect(err).To(HaveOccurred())
 }

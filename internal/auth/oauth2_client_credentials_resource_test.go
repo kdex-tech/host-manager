@@ -83,9 +83,9 @@ func newClientCredentialsResourceOAuth2(t *testing.T) *OAuth2 {
 		AuthConfig:        &ex.config,
 		AuthExchanger:     ex,
 		ResourceAudiences: map[string]bool{},
-		ExchangeTargets: map[string]string{
-			"/db/v1":    "aud-db",
-			"/other/v1": "aud-other",
+		ExchangeTargets: map[string]ExchangeTarget{
+			"/db/v1":    permitAll("aud-db"),
+			"/other/v1": permitAll("aud-other"),
 		},
 		AccessTokenTTL: time.Hour,
 	}

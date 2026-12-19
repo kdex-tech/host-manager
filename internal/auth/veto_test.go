@@ -142,7 +142,7 @@ func TestVeto_LogNamesRuleAndSite(t *testing.T) {
 		require.NoError(t, err)
 		fat, err := fatSigner.Sign(jwt.MapClaims{"sub": email, ClaimSubjectKind: "Client"})
 		require.NoError(t, err)
-		_, err = ex.ExchangeSubjectToken(fat, "https://fn-b.example")
+		_, err = ex.ExchangeSubjectToken(fat, permitAll("https://fn-b.example"))
 		require.ErrorIs(t, err, ErrCredentialKindRefused)
 		assert.NotErrorIs(t, err, ErrServerError)
 		expectOneLine(t, c, SiteTokenExchange)

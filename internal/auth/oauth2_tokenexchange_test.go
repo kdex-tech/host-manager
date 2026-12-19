@@ -75,8 +75,8 @@ func newTestOAuth2(t *testing.T) *OAuth2 {
 		AuthConfig:        &ex.config,
 		AuthExchanger:     ex,
 		ResourceAudiences: map[string]bool{},
-		ExchangeTargets: map[string]string{
-			"/v1/internal": "https://fn-b.ns.svc.cluster.local",
+		ExchangeTargets: map[string]ExchangeTarget{
+			"/v1/internal": permitAll("https://fn-b.ns.svc.cluster.local"),
 		},
 		AccessTokenTTL: time.Hour,
 	}
@@ -223,8 +223,8 @@ func newTestOAuth2WithErroringIdentityProvider(t *testing.T) *OAuth2 {
 		AuthConfig:        &ex.config,
 		AuthExchanger:     ex,
 		ResourceAudiences: map[string]bool{},
-		ExchangeTargets: map[string]string{
-			"/v1/internal": "https://fn-b.ns.svc.cluster.local",
+		ExchangeTargets: map[string]ExchangeTarget{
+			"/v1/internal": permitAll("https://fn-b.ns.svc.cluster.local"),
 		},
 		AccessTokenTTL: time.Hour,
 	}

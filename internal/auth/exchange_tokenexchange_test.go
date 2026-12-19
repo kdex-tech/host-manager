@@ -106,7 +106,7 @@ func TestExchangeSubjectToken_MintsForTargetAudienceWithReResolvedEntitlements(t
 
 	e := newTokenExchangeExchanger(t, &cs, "kid-1", "https://host.example") // resolver returns ents ["functions:/v1/internal:read"] for "alice"
 
-	ts, err := e.ExchangeSubjectToken(fat, "https://fn-b.ns.svc.cluster.local")
+	ts, err := e.ExchangeSubjectToken(fat, permitAll("https://fn-b.ns.svc.cluster.local"))
 	require.NoError(t, err)
 	require.Equal(t, "alice", ts.Subject)
 
@@ -138,7 +138,7 @@ func TestExchangeSubjectToken_RejectsForgedOrExpiredOrSubjectless(t *testing.T) 
 		forged, err := forgedSigner.Sign(jwt.MapClaims{"sub": "alice"})
 		require.NoError(t, err)
 
-		ts, err := e.ExchangeSubjectToken(forged, "https://fn-b.ns.svc.cluster.local")
+		ts, err := e.ExchangeSubjectToken(forged, permitAll("https://fn-b.ns.svc.cluster.local"))
 		require.Error(t, err)
 		assert.Empty(t, ts.AccessToken)
 	})
@@ -150,7 +150,7 @@ func TestExchangeSubjectToken_RejectsForgedOrExpiredOrSubjectless(t *testing.T) 
 		require.NoError(t, err)
 		time.Sleep(10 * time.Millisecond)
 
-		ts, err := e.ExchangeSubjectToken(expired, "https://fn-b.ns.svc.cluster.local")
+		ts, err := e.ExchangeSubjectToken(expired, permitAll("https://fn-b.ns.svc.cluster.local"))
 		require.Error(t, err)
 		assert.Empty(t, ts.AccessToken)
 	})
@@ -169,7 +169,7 @@ func TestExchangeSubjectToken_RejectsForgedOrExpiredOrSubjectless(t *testing.T) 
 		signed, err := token.SignedString(cs)
 		require.NoError(t, err)
 
-		ts, err := e.ExchangeSubjectToken(signed, "https://fn-b.ns.svc.cluster.local")
+		ts, err := e.ExchangeSubjectToken(signed, permitAll("https://fn-b.ns.svc.cluster.local"))
 		require.Error(t, err)
 		assert.Empty(t, ts.AccessToken)
 	})

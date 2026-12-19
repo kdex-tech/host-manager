@@ -172,9 +172,9 @@ func TestExchangeTargetAudiences_IncludesInternal(t *testing.T) {
 	got := hh.exchangeTargetAudiences()
 
 	// internal function resolves by basePath -> its cluster-local audience
-	assert.Equal(t, "https://internal-fn.ns.svc.cluster.local", got["/v1/internal"])
+	assert.Equal(t, "https://internal-fn.ns.svc.cluster.local", got["/v1/internal"].Audience)
 	// public function too
-	assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["/v1/public"])
+	assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["/v1/public"].Audience)
 	// pending function is excluded
 	_, ok := got["/v1/pending"]
 	assert.False(t, ok, "non-Ready functions must not be resolvable targets")

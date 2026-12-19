@@ -358,7 +358,7 @@ func TestVeto_RemovedClientFATExchangeRefused(t *testing.T) {
 	fat := h.fatFor(h.pat(vetoClient, kdexv1alpha1.SubjectKindClient))
 	h.setClient(vetoClient, false)
 
-	_, err := h.hh.authExchanger.ExchangeSubjectToken(fat, vetoExchangeTo)
+	_, err := h.hh.authExchanger.ExchangeSubjectToken(fat, permitAllTarget(vetoExchangeTo))
 	require.ErrorIs(t, err, auth.ErrCredentialKindRefused)
 	assert.NotErrorIs(t, err, auth.ErrServerError,
 		"the token endpoint answers it as it answers an invalid subject_token")
@@ -519,7 +519,7 @@ func TestVeto_ConfiguredClientAccepted(t *testing.T) {
 		assert.Equal(t, vetoClient, ac["sub"])
 	})
 	t.Run("a FAT exchange", func(t *testing.T) {
-		ts, err := h.hh.authExchanger.ExchangeSubjectToken(fat, vetoExchangeTo)
+		ts, err := h.hh.authExchanger.ExchangeSubjectToken(fat, permitAllTarget(vetoExchangeTo))
 		require.NoError(t, err)
 		assert.NotEmpty(t, ts.AccessToken)
 	})
@@ -643,7 +643,7 @@ func TestVeto_ReaddedClientIsACleanSlate(t *testing.T) {
 		assert.Nil(t, ac)
 	})
 	t.Run("a FAT issued before the removal", func(t *testing.T) {
-		_, err := h.hh.authExchanger.ExchangeSubjectToken(oldFAT, vetoExchangeTo)
+		_, err := h.hh.authExchanger.ExchangeSubjectToken(oldFAT, permitAllTarget(vetoExchangeTo))
 		require.ErrorIs(t, err, auth.ErrCredentialKindRefused)
 	})
 

@@ -216,7 +216,7 @@ func TestBindingKeyRecord_TokenExchangeReadsTheRecord(t *testing.T) {
 			"sub": rbcOpaqueSub, ClaimSubjectKind: string(v1alpha1.SubjectKindUser),
 		})
 		require.NoError(t, err)
-		ts, err := f.ex.ExchangeSubjectToken(fat, "https://fn-b.example")
+		ts, err := f.ex.ExchangeSubjectToken(fat, permitAll("https://fn-b.example"))
 		require.NoError(t, err)
 		assert.Equal(t, rbcOpaqueSub, claimsOf(t, ts.AccessToken)["sub"], "identity stays the sub")
 		return accessTokenRoles(t, ts.AccessToken)

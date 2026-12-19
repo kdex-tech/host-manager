@@ -482,7 +482,12 @@ func decodeRefreshTokenClaims(raw string) (RefreshTokenClaims, bool) {
 // the subject's re-resolved entitlements (never the subject_token's), so the
 // target function's own entitlement checks remain authoritative. An `act` claim
 // records the calling function (the subject_token's audience) for audit.
-func (e *Exchanger) ExchangeSubjectToken(subjectToken, targetAudience string) (TokenSet, error) {
+//
+// The re-resolved entitlements must pass the target's function grant
+// (target.Permits), the check the proxy runs before it mints a FAT for that
+// function; otherwise the exchange is refused with ErrTargetNotPermitted,
+// which the token endpoint answers as an unknown target (#332).
+func (e *Exchanger) ExchangeSubjectToken(subjectToken string, target ExchangeTarget) (TokenSet, error) {
 	if e == nil || !e.config.IsAuthEnabled() {
 		return TokenSet{}, fmt.Errorf("%w: auth not enabled", ErrServerError)
 	}
@@ -581,18 +586,6 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken, targetAudience string) (T
 		return TokenSet{}, fmt.Errorf("%w: failed to resolve entitlements for %s: %v", ErrServerError, sub, rerr)
 	}
 
-	signer, err := sign.NewSigner(
-		targetAudience,
-		e.config.TokenTTL,
-		e.config.Issuer,
-		&e.config.ActivePair.Private,
-		e.config.ActivePair.KeyId,
-		e.config.ClaimMapper,
-	)
-	if err != nil {
-		return TokenSet{}, fmt.Errorf("%w: failed to build signer for %s: %v", ErrServerError, targetAudience, err)
-	}
-
 	signingContext := jwt.MapClaims{
 		"sub":            sub,
 		"roles":          roles,
@@ -612,9 +605,9 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken, targetAudience string) (T
 	// ClaimMappings mapper over the enriched context.
 	mergeBackendClaims(signingContext, backend)
 
-	accessToken, err := signer.Sign(signingContext)
+	accessToken, err := e.signForTarget(signingContext, target)
 	if err != nil {
-		return TokenSet{}, fmt.Errorf("%w: failed to sign exchanged token: %v", ErrServerError, err)
+		return TokenSet{}, err
 	}
 
 	return TokenSet{AccessToken: accessToken, Subject: sub}, nil
@@ -1271,27 +1264,20 @@ func (e *Exchanger) LoginClient(ctx context.Context, clientID, clientSecret, sco
 // ExchangeTargets[resource] -- AllowedResources authorizes the request, it
 // plays no part in resolving the audience. No `act` -- the client is itself
 // the subject.
-func (e *Exchanger) LoginClientResource(ctx context.Context, clientID, clientSecret, scope, targetAudience string) (TokenSet, error) {
+//
+// AllowedResources is the operator's allowlist, not the function's grant: the
+// client's resolved entitlements must also pass the target's function grant
+// (target.Permits), as the proxy requires of every caller, or the mint is
+// refused with ErrTargetNotPermitted (#332).
+func (e *Exchanger) LoginClientResource(ctx context.Context, clientID, clientSecret, scope string, target ExchangeTarget) (TokenSet, error) {
 	signingContext, grantedScopeStr, err := e.buildClientSigningContext(ctx, clientID, clientSecret, scope)
 	if err != nil {
 		return clientTokenSetForContextFailure(clientID, err)
 	}
 
-	signer, err := sign.NewSigner(
-		targetAudience,
-		e.config.TokenTTL,
-		e.config.Issuer,
-		&e.config.ActivePair.Private,
-		e.config.ActivePair.KeyId,
-		e.config.ClaimMapper,
-	)
+	accessToken, err := e.signForTarget(signingContext, target)
 	if err != nil {
-		return TokenSet{Subject: clientID}, fmt.Errorf("%w: failed to build signer for %s: %v", ErrServerError, targetAudience, err)
-	}
-
-	accessToken, err := signer.Sign(signingContext)
-	if err != nil {
-		return TokenSet{Subject: clientID}, fmt.Errorf("%w: failed to sign resource token: %v", ErrServerError, err)
+		return TokenSet{Subject: clientID}, err
 	}
 
 	return TokenSet{

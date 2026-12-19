@@ -226,7 +226,7 @@ func TestResolutionSites_PassKinds(t *testing.T) {
 			t.Helper()
 			fat, err := fatSigner.Sign(claims)
 			require.NoError(t, err)
-			return ex.ExchangeSubjectToken(fat, "https://fn-b.example")
+			return ex.ExchangeSubjectToken(fat, permitAll("https://fn-b.example"))
 		}
 		for _, tc := range carried {
 			t.Run(tc.name, func(t *testing.T) {

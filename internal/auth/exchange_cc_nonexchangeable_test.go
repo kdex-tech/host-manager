@@ -112,14 +112,14 @@ func TestExchangeSubjectToken_RejectsClientCredentialsMintedToken(t *testing.T) 
 	// resource "eum-blobsqlite" is allowlisted for. This is exactly what
 	// LoginClientResource produces -- the same call the token handler makes
 	// after checking allowed-resources.
-	t1, err := e.LoginClientResource(ctx, "eum-blobsqlite", "s3cret", "", dbAudience)
+	t1, err := e.LoginClientResource(ctx, "eum-blobsqlite", "s3cret", "", permitAll(dbAudience))
 	require.NoError(t, err)
 	require.NotEmpty(t, t1.AccessToken)
 	require.Equal(t, []string{dbAudience}, audOf(t, t1.AccessToken))
 
 	// The pivot: present T1 as a subject_token, asking to exchange it for a
 	// DIFFERENT audience the client was never allowlisted for.
-	t2, err := e.ExchangeSubjectToken(t1.AccessToken, otherAudience)
+	t2, err := e.ExchangeSubjectToken(t1.AccessToken, permitAll(otherAudience))
 
 	require.Error(t, err, "a client_credentials-minted token must not be exchangeable")
 	assert.Contains(t, err.Error(), "client_credentials",
@@ -148,7 +148,7 @@ func TestExchangeSubjectToken_RejectsClientCredentialsHostAudienceToken(t *testi
 	claims := decodeUnverified(t, host.AccessToken)
 	require.Equal(t, "client_credentials", claims["grant_type"])
 
-	ts, err := e.ExchangeSubjectToken(host.AccessToken, "https://fn-other.ns.svc.cluster.local")
+	ts, err := e.ExchangeSubjectToken(host.AccessToken, permitAll("https://fn-other.ns.svc.cluster.local"))
 	require.Error(t, err)
 	assert.Empty(t, ts.AccessToken)
 }

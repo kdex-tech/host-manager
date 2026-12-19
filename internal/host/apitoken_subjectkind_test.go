@@ -318,7 +318,7 @@ func TestProxyFAT_CarriesKind(t *testing.T) {
 
 	ex, err := auth.NewExchanger(t.Context(), exCfg, nil, idp, nil)
 	require.NoError(t, err)
-	ts, err := ex.ExchangeSubjectToken(strings.TrimPrefix(*fatHeader, "Bearer "), "https://fn-b.example")
+	ts, err := ex.ExchangeSubjectToken(strings.TrimPrefix(*fatHeader, "Bearer "), permitAllTarget("https://fn-b.example"))
 	require.NoError(t, err)
 	exchanged := decodeFAT(t, "Bearer "+ts.AccessToken)
 	assert.Equal(t, []string{kindsCliRole}, stringSliceFromClaim(exchanged["roles"]))
