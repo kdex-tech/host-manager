@@ -175,6 +175,14 @@ func liveClaims(t *testing.T, token string) jwt.MapClaims {
 // serve sends r, bearing credential, through the gate to the routes.
 func (f *liveRoutesFixture) serve(t *testing.T, r *http.Request, credential string) *httptest.ResponseRecorder {
 	t.Helper()
+	r.Header.Set("Authorization", "Bearer "+credential)
+	return f.serveAsBuilt(t, r)
+}
+
+// serveAsBuilt sends r through the gate to the routes exactly as the request
+// was built: unlike serve, it sets no Authorization header.
+func (f *liveRoutesFixture) serveAsBuilt(t *testing.T, r *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
 	mux := http.NewServeMux()
 	paths := map[string]ko.PathInfo{}
 	f.hh.stateHandler(mux, paths)
@@ -184,7 +192,6 @@ func (f *liveRoutesFixture) serve(t *testing.T, r *http.Request, credential stri
 	f.hh.resourceNamesHandler(mux, paths)
 	fn := f.hh.functions[0]
 	mux.Handle(liveFnPath, f.hh.reverseProxyHandler(&fn, liveHost))
-	r.Header.Set("Authorization", "Bearer "+credential)
 	w := httptest.NewRecorder()
 	f.cfg.WithAuthentication(f.ex)(mux).ServeHTTP(w, r)
 	return w

@@ -107,15 +107,14 @@ func extractAPIToken(r *http.Request) string {
 }
 
 // extractBearerPAT returns the PASETO API token carried as
-// `Authorization: Bearer <pat>`, but only when the bearer credential looks
-// like a PASETO PAT (bare "v4.public." or this host's brand prefix), so a
-// host-audience JWT on the Authorization header is never mistaken for a PAT
-// and never costs a PASETO parse (#103). Returns "" otherwise.
+// `Authorization: Bearer <pat>` (the scheme in any case, auth.BearerToken),
+// but only when the bearer credential looks like a PASETO PAT (bare
+// "v4.public." or this host's brand prefix), so a host-audience JWT on the
+// Authorization header is never mistaken for a PAT and never costs a PASETO
+// parse (#103). Returns "" otherwise.
 func extractBearerPAT(r *http.Request, tokenPrefix string) string {
-	if rest, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-		if auth.LooksLikePAT(rest, tokenPrefix) {
-			return rest
-		}
+	if tok, err := auth.BearerToken(r); err == nil && tok != "" && auth.LooksLikePAT(tok, tokenPrefix) {
+		return tok
 	}
 	return ""
 }

@@ -1,7 +1,9 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -319,6 +321,34 @@ func TestProxyPAT_BearerOnlyFunctionExpiredOrRevokedPATIsAnonymous(t *testing.T)
 		r.Header.Set("Authorization", "Bearer "+f.pat)
 		require.Equal(t, http.StatusOK, f.serveFn(t, r).Code)
 	})
+}
+
+// TestProxyPAT_BearerSchemeIsCaseInsensitive (#331 quad 2): the auth scheme
+// is case-insensitive (RFC 7235 §2.1), and the route and /-/check read it
+// with the one parser (auth.BearerToken), so they agree on every spelling:
+// the PAT is bridged at the route and is an identity at /-/check.
+func TestProxyPAT_BearerSchemeIsCaseInsensitive(t *testing.T) {
+	f := bearerOnlyPATFixture(t)
+	for _, scheme := range []string{"Bearer", "bearer", "BEARER"} {
+		t.Run(scheme, func(t *testing.T) {
+			*f.fat = ""
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set("Authorization", scheme+" "+f.pat)
+			w := f.serveAsBuilt(t, r)
+			require.Equal(t, http.StatusOK, w.Code, "the route bridges the PAT: %s", w.Body.String())
+			assert.Equal(t, "alice", liveClaims(t, *f.fat)["sub"])
+
+			body, err := json.Marshal(CheckRequest{Checks: []string{liveVSGrant}})
+			require.NoError(t, err)
+			r = httptest.NewRequest(http.MethodPost, "/-/check", bytes.NewReader(body))
+			r.Header.Set("Authorization", scheme+" "+f.pat)
+			w = f.serveAsBuilt(t, r)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var resp CheckResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, []string{liveVSGrant}, resp.Passed, "/-/check reads the same identity")
+		})
+	}
 }
 
 // withOperations replaces the fixture function's operations on liveFnPath:

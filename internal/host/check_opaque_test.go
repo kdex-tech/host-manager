@@ -215,7 +215,8 @@ func TestCheck_OpaqueScopeFromAKDexRole(t *testing.T) {
 	//
 	// The PAT rows include the bearer-only shape: a PAT on Authorization:
 	// Bearer is bridged on every secured function, whether or not it
-	// declares an apiKey* or oauth2 scheme (#331).
+	// declares an apiKey* or oauth2 scheme (#331). The auth scheme is
+	// case-insensitive (RFC 7235), so a PAT on `bearer` agrees too.
 	t.Run("matches a real gated route", func(t *testing.T) {
 		scopeClaims := []string{"openid email roles entitlements", "openid", "openid email", "openid entitlements", "openid roles"}
 		shapes := []struct {
@@ -249,18 +250,28 @@ func TestCheck_OpaqueScopeFromAKDexRole(t *testing.T) {
 						require.NoError(t, err)
 						for _, cred := range []struct {
 							name, token string
-							holds       bool // the credential presents entitlements
+							holds       bool   // the credential presents entitlements
+							scheme      string // the Authorization scheme; "" is Bearer
 						}{
-							{"bearer jwt", g.jwt, slices.Contains(strings.Fields(claim), "entitlements")},
-							{"pat", g.pat, true},
-							{"client_credentials", gcc.AccessToken, true},
-							{"none", "", false},
+							{"bearer jwt", g.jwt, slices.Contains(strings.Fields(claim), "entitlements"), ""},
+							{"pat", g.pat, true, ""},
+							{"pat, lowercase scheme", g.pat, true, "bearer"},
+							{"client_credentials", gcc.AccessToken, true, ""},
+							{"none", "", false, ""},
 						} {
+							scheme := cred.scheme
+							if scheme == "" {
+								scheme = "Bearer"
+							}
+							send := func(r *http.Request) *httptest.ResponseRecorder {
+								r.Header.Set("Authorization", scheme+" "+cred.token)
+								return g.serveAsBuilt(t, r)
+							}
 							name := fmt.Sprintf("%s/%s/anon=%v/scope=%s/%s", shape.name, s, withAnon, strings.ReplaceAll(claim, " ", "+"), cred.name)
 							t.Run(name, func(t *testing.T) {
 								body, err := json.Marshal(CheckRequest{Checks: []string{s}})
 								require.NoError(t, err)
-								w := g.serve(t, httptest.NewRequest(http.MethodPost, "/-/check", bytes.NewReader(body)), cred.token)
+								w := send(httptest.NewRequest(http.MethodPost, "/-/check", bytes.NewReader(body)))
 								require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 								var resp checkWire
 								require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
@@ -268,7 +279,7 @@ func TestCheck_OpaqueScopeFromAKDexRole(t *testing.T) {
 								want := (cred.holds && granted) || (!cred.holds && withAnon)
 								assert.Equal(t, want, passed, "the expected verdict")
 
-								fw := g.serve(t, httptest.NewRequest(http.MethodPost, liveFnPath, nil), cred.token)
+								fw := send(httptest.NewRequest(http.MethodPost, liveFnPath, nil))
 								require.Contains(t, []int{http.StatusOK, http.StatusUnauthorized, http.StatusForbidden}, fw.Code, fw.Body.String())
 								assert.Equal(t, fw.Code == http.StatusOK, passed,
 									"/-/check must pass %s exactly when the route answers 200 (route %d)", s, fw.Code)

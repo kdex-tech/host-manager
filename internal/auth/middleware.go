@@ -39,6 +39,35 @@ func LooksLikePAT(token, tokenPrefix string) bool {
 	return looksLikePAT(token, tokenPrefix)
 }
 
+// ErrMalformedAuthorization reports an Authorization header that is not
+// exactly "<scheme> <credential>", one space apart.
+var ErrMalformedAuthorization = errors.New("invalid Authorization header format")
+
+// BearerToken returns the credential of an `Authorization: Bearer <token>`
+// header. It is the one parser of that header: WithAuthentication,
+// WithAPITokenIdentity and the function proxy's PAT bridge all read the
+// header through it, so they cannot disagree on what a bearer credential is.
+//
+// The scheme is compared case-insensitively (RFC 7235 §2.1): Bearer, bearer
+// and BEARER are one scheme. It returns ("", nil) when the request has no
+// Authorization header or one of another scheme (Basic, which /-/token reads
+// for client credentials), and ErrMalformedAuthorization when the header is
+// not exactly two fields separated by a single space.
+func BearerToken(r *http.Request) (string, error) {
+	h := r.Header.Get("Authorization")
+	if h == "" {
+		return "", nil
+	}
+	scheme, token, ok := strings.Cut(h, " ")
+	if !ok || strings.Contains(token, " ") {
+		return "", ErrMalformedAuthorization
+	}
+	if !strings.EqualFold(scheme, "bearer") {
+		return "", nil
+	}
+	return token, nil
+}
+
 // WithAPITokenIdentity is OPT-IN: it authenticates a host-audience PASETO PAT
 // into an identity for the single route it wraps. Apply it only to endpoints
 // that should treat an API key as the caller, and never to the mux as a whole —
@@ -55,14 +84,12 @@ func (c *Config) WithAPITokenIdentity(exchanger *Exchanger) func(http.Handler) h
 				next.ServeHTTP(w, r)
 				return
 			}
-			authHeader := r.Header.Get("Authorization")
-			parts := strings.Split(authHeader, " ")
-			if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" ||
-				!looksLikePAT(parts[1], c.TokenPrefix()) {
+			token, err := BearerToken(r)
+			if err != nil || token == "" || !looksLikePAT(token, c.TokenPrefix()) {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if ac, ok := c.hostPATIdentity(r.Context(), parts[1], exchanger); ok {
+			if ac, ok := c.hostPATIdentity(r.Context(), token, exchanger); ok {
 				r = r.WithContext(SetAuthContext(r.Context(), ac))
 			}
 			next.ServeHTTP(w, r)
@@ -203,20 +230,20 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			log := logf.FromContext(r.Context())
 
-			authHeader := r.Header.Get("Authorization")
 			var tokenString string
 
 			var authSource string
-			if authHeader != "" {
-				parts := strings.Split(authHeader, " ")
-				if len(parts) != 2 {
+			if r.Header.Get("Authorization") != "" {
+				// Basic (another scheme) leaves tokenString empty: it may
+				// carry an OAuth2 client_id and client_secret.
+				bearer, err := BearerToken(r)
+				if err != nil {
 					log.Info("Invalid Authorization header format")
 					http.Error(w, "Invalid Authorization header format", http.StatusBadRequest)
 					return
 				}
-				// We are ignoreing basic auth because it may be used for OAuth2 client_id and client_secret
-				if strings.ToLower(parts[0]) == "bearer" {
-					tokenString = parts[1]
+				if bearer != "" {
+					tokenString = bearer
 					authSource = "header"
 				}
 			} else {
