@@ -493,3 +493,72 @@ func TestProxyPAT_HostAudiencePATDoesNotOutreachTheJWT(t *testing.T) {
 		}
 	})
 }
+
+// TestProxyPAT_BadAPIKeyLocationDoesNotShadowABearerPAT (#331 quad 2): on a
+// function declaring an apiKey* scheme the bridge tries every PAT the request
+// carries, the apiKey locations first and then Authorization: Bearer, and
+// stops at the first that validates. A stale or invalid X-API-TOKEN no longer
+// leaves a caller with a valid bearer PAT anonymous, and each candidate costs
+// at most one validation.
+func TestProxyPAT_BadAPIKeyLocationDoesNotShadowABearerPAT(t *testing.T) {
+	f := bearerOnlyPATFixture(t, "bearer", "apiKeyCookie", "apiKeyHeader", "apiKeyQuery")
+	// A distinct key name: revocation covers every key of one name.
+	revoked, err := f.tm.MintStatelessKey(liveHost, "alice", kdexv1alpha1.SubjectKindUser, "revoked-key", "", time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, f.tm.RevokeToken(t.Context(), revoked))
+	mallory, err := f.tm.MintStatelessKey(liveHost, "mallory", kdexv1alpha1.SubjectKindUser, "read", "", time.Hour)
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		build func() *http.Request
+		sub   string
+		calls int32
+	}{
+		"invalid header, valid bearer": {func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set(apiTokenName, "v4.public.not-a-real-token")
+			r.Header.Set("Authorization", "Bearer "+f.pat)
+			return r
+		}, "alice", 2},
+		"revoked cookie, valid bearer": {func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.AddCookie(&http.Cookie{Name: apiTokenName, Value: revoked})
+			r.Header.Set("Authorization", "Bearer "+f.pat)
+			return r
+		}, "alice", 2},
+		"invalid cookie and header, valid query": {func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath+"?"+apiTokenQueryParam+"="+url.QueryEscape(f.pat), nil)
+			r.AddCookie(&http.Cookie{Name: apiTokenName, Value: revoked})
+			r.Header.Set(apiTokenName, "v4.public.not-a-real-token")
+			return r
+		}, "alice", 3},
+		"valid header wins, bearer not tried": {func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set(apiTokenName, f.pat)
+			r.Header.Set("Authorization", "Bearer "+mallory)
+			return r
+		}, "alice", 1},
+		"the same PAT in two places is tried once": {func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, liveFnPath, nil)
+			r.Header.Set(apiTokenName, revoked)
+			r.Header.Set("Authorization", "Bearer "+revoked)
+			return r
+		}, "", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			*f.fat = ""
+			counter := &countingPATValidator{}
+			w := f.serveFnWith(t, tc.build(), func(next patValidator) patValidator {
+				counter.next = next
+				return counter
+			})
+			if tc.sub == "" {
+				assertAnonymous(t, f, w)
+			} else {
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Equal(t, tc.sub, liveClaims(t, *f.fat)["sub"])
+			}
+			assert.Equal(t, tc.calls, counter.calls.Load(), "PASETO validations attempted")
+		})
+	}
+}

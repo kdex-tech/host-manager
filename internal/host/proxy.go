@@ -89,21 +89,21 @@ func isAPIKeyScheme(name string) bool {
 	}
 }
 
-// extractAPIToken returns the PASETO API token carried on the request, checking
-// (in order) the X-API-TOKEN cookie, the X-API-TOKEN header, and the api_token
-// query parameter — the three apiKey* scheme locations the host advertises.
-// Returns "" when none is present.
-func extractAPIToken(r *http.Request) string {
+// appendAPITokens appends the PASETO API tokens carried on the request in
+// the three apiKey* scheme locations the host advertises, in order: the
+// X-API-TOKEN cookie, the X-API-TOKEN header and the api_token query
+// parameter. Empty locations are skipped.
+func appendAPITokens(dst []string, r *http.Request) []string {
 	if c, err := r.Cookie(apiTokenName); err == nil && c.Value != "" {
-		return c.Value
+		dst = append(dst, c.Value)
 	}
 	if h := r.Header.Get(apiTokenName); h != "" {
-		return h
+		dst = append(dst, h)
 	}
 	if q := r.URL.Query().Get(apiTokenQueryParam); q != "" {
-		return q
+		dst = append(dst, q)
 	}
-	return ""
+	return dst
 }
 
 // extractBearerPAT returns the PASETO API token carried as
@@ -124,24 +124,41 @@ type patValidator interface {
 	ValidateTokenForAudiences(ctx context.Context, signed string, audiences []string) (*apitoken.TokenData, error)
 }
 
-// patCredential returns the PAT the bridge should validate for this function,
-// or "" when the request carries none the function admits.
+// patCredentials returns the PATs the bridge should try for this function,
+// in order, each at most once; nil when the request carries none the
+// function admits.
 //
 // `bearer` is the scheme for every host-issued credential, so a PAT on
 // `Authorization: Bearer` is read for every function the gate checks (#331). The
 // X-API-TOKEN cookie and header and the api_token query are the apiKey*
 // locations: they are read only when the function declares an apiKey*
-// scheme (#103), and are tried first, as they always were.
-func (fh *KDexFunctionHandler) patCredential(r *http.Request, tokenPrefix string) string {
+// scheme (#103), and are tried first, as they always were. The bridge stops
+// at the first that validates, so a stale or invalid X-API-TOKEN does not
+// shadow a valid bearer PAT (#331 quad 2). There are at most four
+// candidates, so a request costs at most four validations.
+func (fh *KDexFunctionHandler) patCredentials(r *http.Request, tokenPrefix string) []string {
 	if !fh.secured {
-		return ""
+		return nil
 	}
+	var toks []string
 	if fh.acceptsAPIKey {
-		if tok := extractAPIToken(r); tok != "" {
-			return tok
-		}
+		toks = appendAPITokens(toks, r)
 	}
-	return extractBearerPAT(r, tokenPrefix)
+	if tok := extractBearerPAT(r, tokenPrefix); tok != "" {
+		toks = append(toks, tok)
+	}
+	if len(toks) > 1 {
+		// The same PAT in two locations fails or passes the same way, so it
+		// is validated once. Order is kept: the first occurrence stays.
+		seen := toks[:0]
+		for _, tok := range toks {
+			if !slices.Contains(seen, tok) {
+				seen = append(seen, tok)
+			}
+		}
+		toks = seen
+	}
+	return toks
 }
 
 // patAudiences returns the audiences a PAT may carry at this function, most
@@ -729,7 +746,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		// PASETO -> authContext bridge. Fires only when (a) the gate runs
 		// (authChecker is set; fh.secured: the function declares an
 		// operation, each of which the gate checks), (b) the request carries
-		// a PAT the function admits (patCredential), and
+		// a PAT the function admits (patCredentials), and
 		// (c) WithAuthentication did not already populate authContext (JWT
 		// wins on mixed-token requests). On success the request carries a
 		// structured authContext (sub/roles/entitlements/scp) derived from the
@@ -747,7 +764,7 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		// cookie and header and the api_token query are read only when an
 		// apiKey* scheme opts the function in. A JWT or session-cookie caller,
 		// or one with no credential, never reaches ValidateToken: either
-		// authContext is already set, or patCredential finds no PAT-looking
+		// authContext is already set, or patCredentials finds no PAT-looking
 		// token, so they pay no PASETO cost (#103).
 		//
 		// Resource binding is a property of the TOKEN, not of the function. Only
@@ -764,19 +781,26 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 		if fh.secured && authChecker != nil && authConfig != nil && authConfig.TokenManager != nil {
 			if _, alreadyLoggedIn := auth.GetAuthContext(r.Context()); !alreadyLoggedIn {
 				expectedAuds := fh.patAudiences(authConfig.Audience)
-				if tok := fh.patCredential(r, authConfig.TokenPrefix()); tok != "" && len(expectedAuds) > 0 {
+				if toks := fh.patCredentials(r, authConfig.TokenPrefix()); len(toks) > 0 && len(expectedAuds) > 0 {
 					var validator patValidator = authConfig.TokenManager
 					if fh.wrapPATValidator != nil {
 						validator = fh.wrapPATValidator(validator)
 					}
-					// One parse and signature verify, against every audience
-					// the function admits (patAudiences).
-					data, err := validator.ValidateTokenForAudiences(r.Context(), tok, expectedAuds)
-					if err != nil {
-						// Invalid / expired / revoked / audience-mismatch token:
-						// leave the request anonymous and let the gate decide.
+					// One parse and signature verify per candidate, against
+					// every audience the function admits (patAudiences),
+					// stopping at the first that validates.
+					var data *apitoken.TokenData
+					var err error
+					for _, tok := range toks {
+						if data, err = validator.ValidateTokenForAudiences(r.Context(), tok, expectedAuds); err == nil {
+							break
+						}
+						// Invalid / expired / revoked / audience-mismatch:
+						// try the next candidate, and with none left leave
+						// the request anonymous and let the gate decide.
 						log.V(1).Info("api token rejected", "function", fn.Name, "err", err.Error())
-					} else {
+					}
+					if err == nil {
 						// The same context the host PAT middleware builds, resolved
 						// with the kind the PAT records, so PASETO and JWT callers
 						// get identical structured entitlements.
