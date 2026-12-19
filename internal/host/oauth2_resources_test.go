@@ -144,12 +144,12 @@ func TestOAuth2ProtectedResources(t *testing.T) {
 	}
 }
 
-// TestExchangeTargetAudiences_IncludesInternal pins the internal-inclusive
-// contract: exchangeTargetAudiences (unlike oauth2ProtectedResources) must
-// resolve a spec.Internal function, since internal functions are the primary
-// direct B-to-B token-exchange targets. Non-Ready functions must never be
-// resolvable, regardless of Internal.
-func TestExchangeTargetAudiences_IncludesInternal(t *testing.T) {
+// TestExchangeTargetAudiences_ExcludesInternal pins the target set: every
+// Ready function except a spec.Internal one, which the host does not route
+// (host.go) and so is no token-exchange or client_credentials target either
+// (#332): the same map answers both grants. Non-Ready functions are never
+// resolvable.
+func TestExchangeTargetAudiences_ExcludesInternal(t *testing.T) {
 	hh := newTestHostHandlerWithDomain(t, "dev.knowdrive.ai")
 	hh.functions = []kdexv1alpha1.KDexFunction{
 		{
@@ -171,11 +171,15 @@ func TestExchangeTargetAudiences_IncludesInternal(t *testing.T) {
 
 	got := hh.exchangeTargetAudiences()
 
-	// internal function resolves by basePath -> its cluster-local audience
-	assert.Equal(t, "https://internal-fn.ns.svc.cluster.local", got["/v1/internal"].Audience)
-	// public function too
+	// an internal function is no target, in either form
+	_, ok := got["/v1/internal"]
+	assert.False(t, ok, "an internal function must not be a target")
+	_, ok = got["https://dev.knowdrive.ai/v1/internal"]
+	assert.False(t, ok, "an internal function must not be a target")
+	// a public function is
 	assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["/v1/public"].Audience)
+	assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["https://dev.knowdrive.ai/v1/public"].Audience)
 	// pending function is excluded
-	_, ok := got["/v1/pending"]
+	_, ok = got["/v1/pending"]
 	assert.False(t, ok, "non-Ready functions must not be resolvable targets")
 }

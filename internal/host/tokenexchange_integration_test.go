@@ -43,12 +43,16 @@ const (
 	texE2EKeyID   = "tex-e2e-kid"
 )
 
-// texStubIdentityProvider grants texE2ESubject exactly one entitlement:
-// functions:/v1/internal:read. It is what proves the token-exchange handler
-// RE-RESOLVES the subject's entitlements at exchange time (via the real
-// HostHandler -> auth.Exchanger wiring) rather than trusting whatever the
-// inbound FAT happened to carry.
+// texStubIdentityProvider grants texE2ESubject functions:/v1/internal:read
+// and the grant of the internal function at texE2EInternalBasePath. It is
+// what proves the token-exchange handler RE-RESOLVES the subject's
+// entitlements at exchange time (via the real HostHandler -> auth.Exchanger
+// wiring) rather than trusting whatever the inbound FAT happened to carry.
 type texStubIdentityProvider struct{}
+
+// texE2EInternalBasePath is a spec.Internal function's basePath: never an
+// exchange target, though texE2ESubject holds its grant (#332).
+const texE2EInternalBasePath = "/v1/hidden"
 
 func (texStubIdentityProvider) FindInternal(string, string) (jwt.MapClaims, error) {
 	return jwt.MapClaims{}, nil
@@ -58,13 +62,14 @@ func (texStubIdentityProvider) FindInternalRolesAndEntitlements(bs auth.BindingS
 	if bs.Key != texE2ESubject {
 		return nil, nil, nil
 	}
-	return []string{"internal-reader"}, []string{"functions:/v1/internal:read"}, nil
+	return []string{"internal-reader"}, []string{"functions:/v1/internal:read", "functions:" + texE2EInternalBasePath + ":read"}, nil
 }
 
 // newTokenExchangeE2EMux builds a REAL HostHandler (mirroring
-// mcp_oauth2_e2e_test.go's newE2EHarness) with two Ready functions -- a public
-// function A at /v1/public and a spec.Internal function B at /v1/internal --
-// and returns the mux the host itself wires /-/token onto via hh.tokenHandler.
+// mcp_oauth2_e2e_test.go's newE2EHarness) with three Ready functions -- a
+// function A at /v1/public, a peer function B at /v1/internal, and a
+// spec.Internal function at texE2EInternalBasePath -- and returns the mux the
+// host itself wires /-/token onto via hh.tokenHandler.
 // This drives the actual exchangeTargetAudiences() snapshot (Task 1) and the
 // 3 ResourceAudiences/ExchangeTargets wiring sites in handlers.go, not a
 // hand-built auth.OAuth2{ExchangeTargets: ...}.
@@ -92,10 +97,18 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 	}
 	functionB = kdexv1alpha1.KDexFunction{
 		ObjectMeta: metav1.ObjectMeta{Name: "fn-b"},
-		Spec:       kdexv1alpha1.KDexFunctionSpec{Internal: true, API: kdexv1alpha1.API{BasePath: "/v1/internal"}},
+		Spec:       kdexv1alpha1.KDexFunctionSpec{API: kdexv1alpha1.API{BasePath: "/v1/internal"}},
 		Status: kdexv1alpha1.KDexFunctionStatus{
 			State: kdexv1alpha1.KDexFunctionStateReady,
 			URL:   "https://fn-b.ns.svc.cluster.local",
+		},
+	}
+	internalFunction := kdexv1alpha1.KDexFunction{
+		ObjectMeta: metav1.ObjectMeta{Name: "fn-hidden"},
+		Spec:       kdexv1alpha1.KDexFunctionSpec{Internal: true, API: kdexv1alpha1.API{BasePath: texE2EInternalBasePath}},
+		Status: kdexv1alpha1.KDexFunctionStatus{
+			State: kdexv1alpha1.KDexFunctionStateReady,
+			URL:   "https://fn-hidden.ns.svc.cluster.local",
 		},
 	}
 
@@ -134,7 +147,7 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 		host: &kdexv1alpha1.KDexHostSpec{
 			Routing: kdexv1alpha1.Routing{Domains: []string{texE2EDomain}},
 		},
-		functions:     []kdexv1alpha1.KDexFunction{functionA, functionB},
+		functions:     []kdexv1alpha1.KDexFunction{functionA, functionB, internalFunction},
 		authConfig:    authConfig,
 		authExchanger: ex,
 		// The gate's checker, which the exchange targets' grant check
@@ -152,8 +165,8 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 	return m, functionA, functionB, signer, signerKey
 }
 
-// TestTokenExchange_EndToEnd_InternalTarget drives the real /-/token mux: mint a
-// FAT for function A, POST an RFC 8693 exchange for an INTERNAL function B's
+// TestTokenExchange_EndToEnd_PeerTarget drives the real /-/token mux: mint a
+// FAT for function A, POST an RFC 8693 exchange for peer function B's
 // basePath, and assert the returned JWT is addressed to B's fatAudienceFor and
 // carries the subject's re-resolved entitlements. This exercises the full
 // wiring chain -- HostHandler.exchangeTargetAudiences() -> the
@@ -161,7 +174,7 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 // auth.OAuth2.handleTokenExchange -> Exchanger.ExchangeSubjectToken -- rather
 // than a test-only auth.OAuth2{ExchangeTargets: ...} built by hand, so it
 // catches drift the isolated per-task tests cannot.
-func TestTokenExchange_EndToEnd_InternalTarget(t *testing.T) {
+func TestTokenExchange_EndToEnd_PeerTarget(t *testing.T) {
 	mux, functionA, functionB, fatSigner, verifyKey := newTokenExchangeE2EMux(t)
 
 	// 1. Mint a FAT: aud = function A (the calling function), sub = alice.
