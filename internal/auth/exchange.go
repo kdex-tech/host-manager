@@ -1352,7 +1352,7 @@ func (e *Exchanger) LoginClient(ctx context.Context, clientID, clientSecret, sco
 // confidential client can call a peer function without an RFC 8693 exchange.
 // The caller (token handler) has already checked the resource against the
 // client's AllowedResources gate and resolved targetAudience solely from
-// ClientCredentialsTargets[resource] -- AllowedResources authorizes the request, it
+// ExchangeTargets[resource] (internal functions included) -- AllowedResources authorizes the request, it
 // plays no part in resolving the audience. No `act` -- the client is itself
 // the subject.
 //

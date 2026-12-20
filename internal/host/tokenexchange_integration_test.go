@@ -85,7 +85,7 @@ func (texStubIdentityProvider) FindInternalRolesAndEntitlements(bs auth.BindingS
 // spec.Internal function at texE2EInternalBasePath -- and two confidential
 // clients, and returns the mux the host itself wires /-/token onto via
 // hh.tokenHandler.
-// This drives the actual exchangeTargetAudiences() snapshot (Task 1) and the
+// This drives the actual functionTargets() snapshot (Task 1) and the
 // 3 ResourceAudiences/ExchangeTargets wiring sites in handlers.go, not a
 // hand-built auth.OAuth2{ExchangeTargets: ...}.
 //
@@ -226,7 +226,7 @@ func newTokenExchangeE2EMuxWith(t *testing.T, opts texE2EOptions) (mux http.Hand
 // FAT for function A, POST an RFC 8693 exchange for peer function B's
 // basePath, and assert the returned JWT is addressed to B's fatAudienceFor and
 // carries the subject's re-resolved entitlements. This exercises the full
-// wiring chain -- HostHandler.exchangeTargetAudiences() -> the
+// wiring chain -- HostHandler.functionTargets() -> the
 // ResourceAudiences:/ExchangeTargets: wiring site in tokenHandler ->
 // auth.OAuth2.handleTokenExchange -> Exchanger.ExchangeSubjectToken -- rather
 // than a test-only auth.OAuth2{ExchangeTargets: ...} built by hand, so it
@@ -284,7 +284,7 @@ func TestTokenExchange_EndToEnd_PeerTarget(t *testing.T) {
 	require.NoError(t, err)
 	iat, err := claims.GetIssuedAt()
 	require.NoError(t, err)
-	assert.Equal(t, signerDuration, exp.Sub(iat.Time))
+	assert.Equal(t, auth.FunctionAccessTokenTTL, exp.Sub(iat.Time))
 
 	// entitlements were RE-RESOLVED for this exchange (Task 2), not copied off
 	// the inbound FAT (which carried none).

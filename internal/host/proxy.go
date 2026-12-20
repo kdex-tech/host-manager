@@ -346,9 +346,14 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	// proxied through with NO Function Access Token, and an authenticated one
 	// dereferenced nil in Project. Fail closed here, exactly as the bad-URL and
 	// bad-mapper paths above already do.
+	//
+	// The FAT lives auth.FunctionTokenTTL: 5 minutes, or the host's TokenTTL
+	// where that is shorter, the one lifetime of every function-audience
+	// token (#332).
+	fatTTL := auth.FunctionTokenTTL(hh.authConfig.TokenTTL)
 	signer, err := sign.NewSigner(
 		fatAudienceFor(fn),
-		signerDuration,
+		fatTTL,
 		issuer,
 		&hh.authConfig.ActivePair.Private,
 		hh.authConfig.ActivePair.KeyId,
@@ -363,9 +368,9 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 
 	// Downscoped Function Access Token (FAT) Cache. TTL is slightly less
 	// than the signer duration so a cache hit always yields a token with
-	// meaningful remaining life downstream — see fatCacheTTLSkew below.
+	// meaningful remaining life downstream — see fatCacheTTL below.
 	tokenCache := hh.cacheManager.GetCache("token", cache.CacheOptions{
-		TTL:      new(signerDuration - fatCacheTTLSkew),
+		TTL:      new(fatCacheTTL(fatTTL)),
 		Uncycled: true,
 	})
 
@@ -1114,6 +1119,17 @@ func verifyFunctionAccess(checker functionAccessChecker, basePath string, held e
 	return checker.VerifyResourceParsedEntitlements("functions", basePath, held, reqs)
 }
 
+// fatCacheTTL is how long a minted FAT of lifetime fatTTL stays cached:
+// fatCacheTTLSkew short of its exp, so a hit has that much life left, or
+// half its life where the token is too short-lived for the skew (a host
+// TokenTTL under a minute, #332).
+func fatCacheTTL(fatTTL time.Duration) time.Duration {
+	if ttl := fatTTL - fatCacheTTLSkew; ttl >= fatTTL/2 {
+		return ttl
+	}
+	return fatTTL / 2
+}
+
 // Defaults applied to zero-valued ProxyTimeouts fields. ResponseHeaderTimeout
 // covers a typical Knative scale-from-zero cold start of a Go function with
 // gRPC + cloudsqlconn + OpenTelemetry deps (~20–40s on observed workloads);
@@ -1124,12 +1140,6 @@ const (
 	defaultProxyResponseHeaderTimeout = 60 * time.Second
 	defaultProxyIdleConnTimeout       = 90 * time.Second
 	defaultProxyKeepAlive             = 30 * time.Second
-
-	// signerDuration is the lifetime of every minted FAT (Function Access
-	// Token). The signer attaches exp = iat + signerDuration to each token.
-	// It is auth.FunctionAccessTokenTTL, which token exchange and
-	// client_credentials for a function resource also cap at (#332).
-	signerDuration = auth.FunctionAccessTokenTTL
 
 	// fatCacheTTLSkew shrinks the cache entry's lifetime below the token's
 	// own exp so a cache hit always yields a token with at least this much

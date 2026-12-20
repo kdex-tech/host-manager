@@ -32,12 +32,18 @@ func permitAllTarget(aud string) auth.ExchangeTarget {
 	return auth.ExchangeTarget{Audience: aud, Permits: func([]string) (bool, error) { return true, nil }}
 }
 
+// checkerNow wraps checker as the per-mint checker source functionGrantPermits
+// reads.
+func checkerNow(checker functionAccessChecker) func() functionAccessChecker {
+	return func() functionAccessChecker { return checker }
+}
+
 // functionGrantPermits judges a token's entitlements as the proxy gate
 // judges a caller's for the function: the function-level grant
 // functions:<basePath>, wildcards and anonymous entitlements included. #332.
 func TestFunctionGrantPermits_IsTheGatesFunctionGrant(t *testing.T) {
 	checker := auth.NewAuthorizationChecker(nil, logr.Discard())
-	permits := functionGrantPermits(checker, "/v1/internal")
+	permits := functionGrantPermits(checkerNow(checker), "/v1/internal")
 	require.NotNil(t, permits)
 
 	for _, tc := range []struct {
@@ -59,14 +65,27 @@ func TestFunctionGrantPermits_IsTheGatesFunctionGrant(t *testing.T) {
 	}
 
 	t.Run("a caller holding nothing gets the anonymous entitlements, as at the gate", func(t *testing.T) {
-		anon := functionGrantPermits(auth.NewAuthorizationChecker([]string{"functions:/v1/internal:read"}, logr.Discard()), "/v1/internal")
+		anon := functionGrantPermits(checkerNow(auth.NewAuthorizationChecker([]string{"functions:/v1/internal:read"}, logr.Discard())), "/v1/internal")
 		got, err := anon(nil)
 		require.NoError(t, err)
 		assert.True(t, got)
 	})
 
-	t.Run("no checker, no predicate: every mint is refused", func(t *testing.T) {
-		assert.Nil(t, functionGrantPermits(nil, "/v1/internal"))
+	t.Run("no checker at the time of the mint: refused", func(t *testing.T) {
+		got, err := functionGrantPermits(checkerNow(nil), "/v1/internal")([]string{"functions:/v1/internal:read"})
+		require.NoError(t, err)
+		assert.False(t, got)
+	})
+
+	t.Run("the checker is read per mint, not when the target is built", func(t *testing.T) {
+		var current functionAccessChecker
+		permits := functionGrantPermits(func() functionAccessChecker { return current }, "/v1/internal")
+		got, _ := permits(nil)
+		assert.False(t, got, "no checker yet")
+		current = auth.NewAuthorizationChecker([]string{"functions:/v1/internal:read"}, logr.Discard())
+		got, err := permits(nil)
+		require.NoError(t, err)
+		assert.True(t, got, "the checker installed since judges")
 	})
 }
 

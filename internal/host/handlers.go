@@ -402,12 +402,12 @@ func (hh *HostHandler) newOAuth2() *auth.OAuth2 {
 		AuthConfig:        hh.authConfig,
 		AuthExchanger:     hh.authExchanger,
 		ResourceAudiences: hh.oauth2ResourceAudiences(),
-		// Exchange never reaches an internal function; client_credentials
-		// does, bounded by each client's AllowedResources (#332).
-		ExchangeTargets:          hh.exchangeTargetAudiences(false),
-		ClientCredentialsTargets: hh.exchangeTargetAudiences(true),
-		AccessTokenTTL:           hh.authConfig.TokenTTL,
-		RenderConsent:            hh.renderConsentPage,
+		// One map for both grants: exchange ignores its Internal entries;
+		// client_credentials reaches them, bounded by each client's
+		// AllowedResources (#332).
+		ExchangeTargets: hh.functionTargets(),
+		AccessTokenTTL:  hh.authConfig.TokenTTL,
+		RenderConsent:   hh.renderConsentPage,
 		ConsentOriginAllowed: func(r *http.Request) bool {
 			return consentOriginAllowed(r, scheme, domains)
 		},

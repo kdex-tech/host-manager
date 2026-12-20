@@ -159,28 +159,30 @@ func (hh *HostHandler) oauth2ResourceAudiences() map[string]bool {
 	return out
 }
 
-// exchangeTargetAudiences maps a token-exchange or client_credentials
-// `resource` value to the target function. It does NOT require oauth2
-// protection — a target only needs a resolvable audience, which every Ready
-// function has. includeInternal decides spec.Internal functions:
-//   - false, for RFC 8693 exchange: an internal function is skipped, as the
-//     host's routing skips it (host.go), so no exchange mints a token for
-//     one (#332);
-//   - true, for client_credentials with a resource: an internal function
-//     stays a target, because each confidential client's AllowedResources
-//     already bounds what it may name, and internal functions are what
-//     direct service-to-service callers reach (e.g. a store behind /db/v1).
+// functionTargets maps a token-exchange or client_credentials `resource`
+// value to the target function: one map, built in one walk of hh.functions,
+// for both grants. It does NOT require oauth2 protection — a target only
+// needs a resolvable audience, which every Ready function has. A
+// spec.Internal function is marked Internal: token exchange ignores it, as
+// the host's routing does (host.go), and client_credentials reaches it,
+// because each confidential client's AllowedResources already bounds what it
+// may name, and internal functions are what direct service-to-service
+// callers reach (e.g. a store behind /db/v1) (#332).
 //
 // Both the basePath and the full issuer+basePath form are keys so a caller
-// may send either as `resource`. The audience is fatAudienceFor(fn), the
-// single source of truth the proxy FAT mint also uses, so exchange-minted
-// and proxy-minted audiences never drift. Permits is the proxy's function
-// grant check for fn (functionGrantPermits), so neither mint reaches a
-// function the proxy would refuse the caller (#332).
+// may send either as `resource`. Where functions share a basePath, the
+// non-internal one is the target for both grants, as it is the one the host
+// routes that path to; between two of a kind, the first listed is. The
+// audience is fatAudienceFor(fn), the single source of truth the proxy FAT
+// mint also uses, so exchange-minted and proxy-minted audiences never drift.
+// Permits is the proxy's function grant check for fn (functionGrantPermits),
+// so neither mint reaches a function the proxy would refuse the caller
+// (#332).
 //
-// Caller must hold hh.mu: it reads hh.functions, hh.authChecker and (via
-// issuerAddressLocked) hh.host and hh.scheme.
-func (hh *HostHandler) exchangeTargetAudiences(includeInternal bool) map[string]auth.ExchangeTarget {
+// Caller must hold hh.mu: it reads hh.functions, hh.authConfig and (via
+// issuerAddressLocked) hh.host and hh.scheme. Permits reads hh.authChecker
+// itself, per call, under hh.mu.
+func (hh *HostHandler) functionTargets() map[string]auth.ExchangeTarget {
 	out := map[string]auth.ExchangeTarget{}
 	issuer := hh.issuerAddressLocked()
 	if issuer == "" {
@@ -192,14 +194,14 @@ func (hh *HostHandler) exchangeTargetAudiences(includeInternal bool) map[string]
 	}
 	for i := range hh.functions {
 		fn := &hh.functions[i]
-		if fn.Status.State != kdexv1alpha1.KDexFunctionStateReady || (fn.Spec.Internal && !includeInternal) {
+		if fn.Status.State != kdexv1alpha1.KDexFunctionStateReady {
 			continue
 		}
 		aud := fatAudienceFor(fn)
 		if aud == "" {
 			continue
 		}
-		target := auth.ExchangeTarget{Audience: aud}
+		target := auth.ExchangeTarget{Audience: aud, Internal: fn.Spec.Internal}
 		// The mapper the proxy gates fn's callers on and signs its FAT
 		// through: a mint for fn checks and signs the same claims (#332).
 		// One that does not build refuses every mint (a nil Permits), as
@@ -208,12 +210,29 @@ func (hh *HostHandler) exchangeTargetAudiences(includeInternal bool) map[string]
 			hh.log.Error(err, "failed to create mapper; the function is no token target", "function", fn.Name)
 		} else {
 			target.ClaimMapper = mapper
-			target.Permits = functionGrantPermits(hh.authChecker, fn.Spec.API.BasePath)
+			target.Permits = functionGrantPermits(hh.functionAccessCheckerNow, fn.Spec.API.BasePath)
 		}
-		out[fn.Spec.API.BasePath] = target
-		out[issuer+fn.Spec.API.BasePath] = target
+		for _, key := range []string{fn.Spec.API.BasePath, issuer + fn.Spec.API.BasePath} {
+			if prev, taken := out[key]; taken && !(prev.Internal && !target.Internal) {
+				hh.log.V(1).Info("functions share a token target; keeping the first, or the non-internal one",
+					"resource", key, "kept", prev.Audience, "skipped", target.Audience)
+				continue
+			}
+			out[key] = target
+		}
 	}
 	return out
+}
+
+// functionAccessCheckerNow is the gate's current checker, read under hh.mu
+// as the proxy reads it per request; nil when the host has none.
+func (hh *HostHandler) functionAccessCheckerNow() functionAccessChecker {
+	hh.mu.RLock()
+	defer hh.mu.RUnlock()
+	if hh.authChecker == nil {
+		return nil
+	}
+	return hh.authChecker
 }
 
 // functionClaimMapper is the mapper of fn's FAT: the host's claimMappings,
@@ -236,15 +255,17 @@ func functionClaimMapper(hostRules []dmapper.MappingRule, fn *kdexv1alpha1.KDexF
 // operation, so no operation requirement applies: only the function-level
 // grant, functions:<basePath>, judged as the gate judges it (the entitlements
 // bucketed by GetParsedEntitlements, the anonymous entitlements for a caller
-// holding none). A nil checker gives a nil predicate, which refuses every
-// mint, as the proxy refuses every request without one.
-func functionGrantPermits(checker functionAccessChecker, basePath string) func([]string) (bool, error) {
-	if checker == nil {
-		return nil
-	}
-	noRequirements := checker.ParseRequirements(nil)
+// holding none). checker yields the gate's checker at the time of the mint,
+// as the proxy reads it per request, so a mux built before the checker
+// changed still judges by the current one. No checker refuses the mint, as
+// the proxy refuses every request without one.
+func functionGrantPermits(checker func() functionAccessChecker, basePath string) func([]string) (bool, error) {
 	return func(ents []string) (bool, error) {
+		c := checker()
+		if c == nil {
+			return false, nil
+		}
 		ctx := auth.SetAuthContext(context.Background(), auth.AuthContext{"entitlements": ents})
-		return verifyFunctionAccess(checker, basePath, checker.GetParsedEntitlements(ctx), noRequirements)
+		return verifyFunctionAccess(c, basePath, c.GetParsedEntitlements(ctx), c.ParseRequirements(nil))
 	}
 }

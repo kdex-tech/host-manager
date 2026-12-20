@@ -103,6 +103,9 @@ func TestTokenExchange_RefusalsAreLoggedWithTheSubjectAndResource(t *testing.T) 
 		Audience: "https://fn-denied.ns.svc.cluster.local",
 		Permits:  func([]string) (bool, error) { return false, nil },
 	}
+	internal := permitAll("https://fn-hidden.ns.svc.cluster.local")
+	internal.Internal = true
+	o.ExchangeTargets["/v1/hidden"] = internal
 	var logs bytes.Buffer
 	ctx := logf.IntoContext(t.Context(), funcr.New(func(prefix, args string) {
 		logs.WriteString(args + "\n")
@@ -115,6 +118,7 @@ func TestTokenExchange_RefusalsAreLoggedWithTheSubjectAndResource(t *testing.T) 
 		{"grant refusal", mintTestFAT(t, o, "alice", "https://fn-a.ns.svc.cluster.local"), "/v1/denied"},
 		{"attenuated subject_token", attenuated, "/v1/internal"},
 		{"unknown target", mintTestFAT(t, o, "alice", "https://fn-a.ns.svc.cluster.local"), "/v1/nope"},
+		{"internal target", mintTestFAT(t, o, "alice", "https://fn-a.ns.svc.cluster.local"), "/v1/hidden"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs.Reset()

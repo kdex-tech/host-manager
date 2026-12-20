@@ -34,10 +34,16 @@ import (
 // The mint projects through it, so the grant it checks and the claims it
 // signs are the ones the proxy would. Nil means the host's mapper alone
 // (Config.ClaimMapper).
+//
+// Internal marks a spec.Internal function. The host does not route one, so
+// token exchange never targets it (#332); client_credentials does, bounded
+// by each client's AllowedResources, as internal functions are what direct
+// service-to-service callers reach.
 type ExchangeTarget struct {
 	Audience    string
 	Permits     func(entitlements []string) (bool, error)
 	ClaimMapper *dmapper.Mapper
+	Internal    bool
 }
 
 // ErrTargetNotPermitted refuses a mint whose entitlements do not pass the
@@ -57,17 +63,26 @@ const (
 	resourceNotPermittedDescription = "requested resource is not permitted for this client"
 )
 
-// FunctionAccessTokenTTL is the lifetime of a function-audience token: every
-// FAT the host's proxy mints, and every token exchange or client_credentials
-// mint for a function resource (FunctionTokenTTL), so no path hands a
-// function a longer-lived token than the proxy does (#332).
+// FunctionAccessTokenTTL is the longest a function-audience token lives:
+// every FAT the host's proxy mints, and every token exchange or
+// client_credentials mint for a function resource, lives FunctionTokenTTL,
+// this capped by the host's TokenTTL (#332).
 const FunctionAccessTokenTTL = 5 * time.Minute
 
 // FunctionTokenTTL is the lifetime of a function-audience token minted here:
 // FunctionAccessTokenTTL, or the host's TokenTTL where that is shorter.
 func (e *Exchanger) FunctionTokenTTL() time.Duration {
-	if ttl := e.config.TokenTTL; ttl > 0 && ttl < FunctionAccessTokenTTL {
-		return ttl
+	return FunctionTokenTTL(e.config.TokenTTL)
+}
+
+// FunctionTokenTTL is the lifetime of every function-audience token on a
+// host whose TokenTTL is tokenTTL: FunctionAccessTokenTTL, or tokenTTL where
+// that is shorter (and set). The proxy's FAT and the token endpoint's
+// function-audience mints all take it from here, so no path hands a
+// function a longer-lived token than another (#332).
+func FunctionTokenTTL(tokenTTL time.Duration) time.Duration {
+	if tokenTTL > 0 && tokenTTL < FunctionAccessTokenTTL {
+		return tokenTTL
 	}
 	return FunctionAccessTokenTTL
 }

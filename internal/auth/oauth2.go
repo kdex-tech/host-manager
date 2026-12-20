@@ -41,18 +41,15 @@ type OAuth2 struct {
 	// this set, the authorization_code grant mints an audience-bound PASETO
 	// PAT as the access_token instead of the standard JWT.
 	ResourceAudiences map[string]bool
-	// ExchangeTargets maps a token-exchange `resource` value (basePath or
-	// issuer+basePath) to the target function: its audience, and the
-	// predicate that applies its function grant (ExchangeTarget). Snapshot
-	// handed in by the host, same pattern as ResourceAudiences. It holds no
-	// spec.Internal function: an RFC 8693 exchange never reaches one (#332).
+	// ExchangeTargets maps a token-exchange or client_credentials `resource`
+	// value (basePath or issuer+basePath) to the target function: its
+	// audience, mapper, and the predicate that applies its function grant
+	// (ExchangeTarget). Snapshot handed in by the host, same pattern as
+	// ResourceAudiences. It holds spec.Internal functions, marked Internal:
+	// an RFC 8693 exchange ignores them (#332), and client_credentials
+	// reaches them, as each confidential client's AllowedResources already
+	// bounds what it may name.
 	ExchangeTargets map[string]ExchangeTarget
-	// ClientCredentialsTargets is ExchangeTargets for the client_credentials
-	// grant with a `resource`. It also holds spec.Internal functions: each
-	// confidential client's AllowedResources already bounds what it may
-	// name, and internal functions are what direct service-to-service
-	// callers reach (#332).
-	ClientCredentialsTargets map[string]ExchangeTarget
 	// AccessTokenTTL is the lifetime applied to a minted resource PAT.
 	AccessTokenTTL time.Duration
 	// RenderConsent renders the consent page for a dynamically registered
@@ -469,7 +466,8 @@ func (o *OAuth2) OAuthGet(w http.ResponseWriter, r *http.Request) {
 
 // clientCredentialsGrant handles the client_credentials case: it rejects public
 // clients, and when a `resource` is requested, gates it against the client's
-// AllowedResources and the host's ClientCredentialsTargets before minting a
+// AllowedResources and the host's ExchangeTargets (internal functions
+// included) before minting a
 // resource-audience token (else host-audience). It writes the OAuth error and
 // returns handled=true when it has already responded.
 func (o *OAuth2) clientCredentialsGrant(w http.ResponseWriter, r *http.Request, client AuthClient, clientId, clientSecret, scope, resource string) (ts TokenSet, handled bool, err error) {
@@ -479,7 +477,7 @@ func (o *OAuth2) clientCredentialsGrant(w http.ResponseWriter, r *http.Request, 
 		return ts, true, err
 	}
 	if resource != "" {
-		target, isTarget := o.ClientCredentialsTargets[resource]
+		target, isTarget := o.ExchangeTargets[resource]
 		if !isTarget || !slices.Contains(client.AllowedResources, resource) {
 			err = fmt.Errorf("resource %q not permitted for client %q", resource, clientId)
 			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, resourceNotPermittedDescription)
@@ -849,8 +847,14 @@ func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) (st
 	}
 
 	target, ok := o.ExchangeTargets[resource]
-	if !ok {
+	if !ok || target.Internal {
+		// An internal function gets the unknown-resource answer too: the
+		// host does not route one, and token exchange does not reach one
+		// (#332). Only the log says which.
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, unknownResourceDescription)
+		if ok {
+			return subject.Subject(), fmt.Errorf("resource %q is an internal function, no exchange target", resource)
+		}
 		return subject.Subject(), fmt.Errorf("resource %q is no exchange target", resource)
 	}
 

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -144,16 +145,14 @@ func TestOAuth2ProtectedResources(t *testing.T) {
 	}
 }
 
-// TestExchangeTargetAudiences_InternalOnlyForClientCredentials pins the two
-// target sets (#332):
-//   - exchange (includeInternal=false): every Ready function except a
-//     spec.Internal one, which the host does not route (host.go);
-//   - client_credentials (includeInternal=true): every Ready function,
-//     internal included, since each client's AllowedResources bounds what
-//     it may name.
+// TestFunctionTargets_InternalFunctionsAreMarked pins the one target map
+// (#332): every Ready function is a target, in both key forms; a
+// spec.Internal one is marked Internal (token exchange ignores it, as the
+// host does not route it; client_credentials reaches it, since each
+// client's AllowedResources bounds what it may name).
 //
 // Non-Ready functions are never resolvable.
-func TestExchangeTargetAudiences_InternalOnlyForClientCredentials(t *testing.T) {
+func TestFunctionTargets_InternalFunctionsAreMarked(t *testing.T) {
 	hh := newTestHostHandlerWithDomain(t, "dev.knowdrive.ai")
 	hh.functions = []kdexv1alpha1.KDexFunction{
 		{
@@ -173,23 +172,20 @@ func TestExchangeTargetAudiences_InternalOnlyForClientCredentials(t *testing.T) 
 		},
 	}
 
-	for _, includeInternal := range []bool{false, true} {
-		got := hh.exchangeTargetAudiences(includeInternal)
+	got := hh.functionTargets()
 
-		// an internal function is a target, in either form, only for
-		// client_credentials
-		for _, key := range []string{"/v1/internal", "https://dev.knowdrive.ai/v1/internal"} {
-			target, ok := got[key]
-			assert.Equal(t, includeInternal, ok, "includeInternal=%v key=%s", includeInternal, key)
-			if includeInternal {
-				assert.Equal(t, "https://internal-fn.ns.svc.cluster.local", target.Audience)
-			}
-		}
-		// a public function is, for both
-		assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["/v1/public"].Audience)
-		assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["https://dev.knowdrive.ai/v1/public"].Audience)
-		// pending function is excluded from both
-		_, ok := got["/v1/pending"]
-		assert.False(t, ok, "non-Ready functions must not be resolvable targets")
+	// an internal function is a target, in either form, marked Internal
+	for _, key := range []string{"/v1/internal", "https://dev.knowdrive.ai/v1/internal"} {
+		target, ok := got[key]
+		require.True(t, ok, key)
+		assert.True(t, target.Internal, key)
+		assert.Equal(t, "https://internal-fn.ns.svc.cluster.local", target.Audience)
 	}
+	// a public function is, unmarked
+	assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["/v1/public"].Audience)
+	assert.False(t, got["/v1/public"].Internal)
+	assert.Equal(t, "https://public-fn.ns.svc.cluster.local", got["https://dev.knowdrive.ai/v1/public"].Audience)
+	// pending function is excluded
+	_, ok := got["/v1/pending"]
+	assert.False(t, ok, "non-Ready functions must not be resolvable targets")
 }

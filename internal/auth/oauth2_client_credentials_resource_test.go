@@ -39,7 +39,7 @@ const (
 // *Exchanger with:
 //   - one confidential client (ccrClientID), AllowedGrantTypes
 //     ["client_credentials"], AllowedResources ["/db/v1", "/unregistered/v1"]
-//   - ClientCredentialsTargets mapping "/db/v1" -> "aud-db" and "/other/v1" -> "aud-other"
+//   - ExchangeTargets mapping "/db/v1" -> "aud-db" and "/other/v1" -> "aud-other"
 //
 // so the four cases in this file (allowed+registered, not-allowed,
 // allowed-but-unregistered, no-resource) can each be driven by picking a
@@ -83,7 +83,7 @@ func newClientCredentialsResourceOAuth2(t *testing.T) *OAuth2 {
 		AuthConfig:        &ex.config,
 		AuthExchanger:     ex,
 		ResourceAudiences: map[string]bool{},
-		ClientCredentialsTargets: map[string]ExchangeTarget{
+		ExchangeTargets: map[string]ExchangeTarget{
 			"/db/v1":    permitAll("aud-db"),
 			"/other/v1": permitAll("aud-other"),
 		},
