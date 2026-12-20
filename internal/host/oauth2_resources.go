@@ -213,7 +213,8 @@ func (hh *HostHandler) functionTargets() map[string]auth.ExchangeTarget {
 			target.Permits = functionGrantPermits(hh.functionAccessCheckerNow, fn.Spec.API.BasePath)
 		}
 		for _, key := range []string{fn.Spec.API.BasePath, issuer + fn.Spec.API.BasePath} {
-			if prev, taken := out[key]; taken && !(prev.Internal && !target.Internal) {
+			// Keep what is there unless it is internal and this is not.
+			if prev, taken := out[key]; taken && (!prev.Internal || target.Internal) {
 				hh.log.V(1).Info("functions share a token target; keeping the first, or the non-internal one",
 					"resource", key, "kept", prev.Audience, "skipped", target.Audience)
 				continue
