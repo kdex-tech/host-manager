@@ -41,9 +41,10 @@ type ExchangeTarget struct {
 }
 
 // ErrTargetNotPermitted refuses a mint whose entitlements do not pass the
-// target's grant. The token endpoint answers it exactly as it answers a
-// resource it does not know, so a refusal never reveals that the function
-// exists. See kdex-tech/host-manager#332.
+// target's grant. The token endpoint answers it with the status and body it
+// gives a resource it does not know (or, for client_credentials, one the
+// client may not name), so the response does not reveal that the function
+// exists; the timing is not hidden. See kdex-tech/host-manager#332.
 var ErrTargetNotPermitted = errors.New("resource not permitted")
 
 // FunctionAccessTokenTTL is the lifetime of a function-audience token: every

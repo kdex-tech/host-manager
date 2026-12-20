@@ -507,8 +507,11 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken string, target ExchangeTar
 	return e.ExchangeForSubject(subject, target)
 }
 
-// ExchangeSubject is a subject_token VerifySubjectToken accepted: what
-// ExchangeForSubject needs to mint for it. Only VerifySubjectToken makes one.
+// ExchangeSubject is a subject_token VerifySubjectToken checked: what
+// ExchangeForSubject needs to mint for it. Only VerifySubjectToken makes
+// one, and only one it accepted (a nil error) can be minted for; a refused
+// one names its subject, once the signature is verified, for the refusal's
+// log line alone.
 type ExchangeSubject struct {
 	claims         jwt.MapClaims
 	sub            string
@@ -516,9 +519,11 @@ type ExchangeSubject struct {
 	bindingSubject BindingSubject
 	actorAud       string
 	expiresAt      time.Time
+	accepted       bool
 }
 
-// Subject is the verified subject_token's subject, for logs.
+// Subject is the subject_token's verified subject, for logs; empty when the
+// token was refused before its signature verified.
 func (s ExchangeSubject) Subject() string { return s.sub }
 
 // VerifySubjectToken runs every check on a token-exchange subject_token that
@@ -554,6 +559,8 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	if sub == "" {
 		return ExchangeSubject{}, fmt.Errorf("subject_token has no subject")
 	}
+	// A refusal from here on names the verified subject, for its log line.
+	refused := ExchangeSubject{sub: sub}
 
 	// Only a genuine FAT may be exchanged. Gatekeep the INPUT rather than
 	// attenuate the output, so a legitimate function access token still receives
@@ -569,7 +576,7 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	//     `aud` is a function -- this enforces it.
 	// See kdex-tech/host-manager#206 quad (DI-1 / SEC-1).
 	if marker, _ := claims[CapUsesClaim].(bool); marker {
-		return ExchangeSubject{}, fmt.Errorf("subject_token is a bounded-use capability and cannot be exchanged")
+		return refused, fmt.Errorf("subject_token is a bounded-use capability and cannot be exchanged")
 	}
 	// A FAT the proxy minted for an attenuated credential (a capability, a
 	// scope-narrowed token, a resource-bound API token) is refused for the
@@ -577,7 +584,7 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	// grants. Only the proxy mint sets the marker, and no rule can clear it
 	// (sign.ClaimAttenuated). See kdex-tech/host-manager#332.
 	if marker, _ := claims[ClaimAttenuated].(bool); marker {
-		return ExchangeSubject{}, fmt.Errorf("subject_token was minted for an attenuated credential and cannot be exchanged")
+		return refused, fmt.Errorf("subject_token was minted for an attenuated credential and cannot be exchanged")
 	}
 	// A client_credentials-minted token (including a resource-audience token
 	// from the client_credentials + `resource` path) is a from-scratch M2M
@@ -588,7 +595,7 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	// Only the client_credentials mint stamps grant_type; genuine proxy FATs and
 	// exchanged tokens carry none (it is a reservedMintClaim). Reject it.
 	if gt, _ := claims["grant_type"].(string); gt == GRANT_TYPE_CLIENT_CREDENTIALS {
-		return ExchangeSubject{}, fmt.Errorf("subject_token minted via client_credentials is not exchangeable")
+		return refused, fmt.Errorf("subject_token minted via client_credentials is not exchangeable")
 	}
 	// A genuine FAT carries exactly ONE audience -- the target function, never the
 	// host. Gate positively and fail CLOSED: reject an absent/empty, multi-valued,
@@ -597,10 +604,10 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	// licence to skip the check). See the #206 quad re-review (RR-3).
 	auds, _ := claims.GetAudience()
 	if e.config.Audience == "" {
-		return ExchangeSubject{}, fmt.Errorf("%w: token exchange requires a configured host audience", ErrServerError)
+		return refused, fmt.Errorf("%w: token exchange requires a configured host audience", ErrServerError)
 	}
 	if len(auds) != 1 || auds[0] == e.config.Audience {
-		return ExchangeSubject{}, fmt.Errorf("subject_token is not a function access token")
+		return refused, fmt.Errorf("subject_token is not a function access token")
 	}
 
 	// The calling function is the subject_token's audience (the FAT aud).
@@ -627,7 +634,7 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	// its client's last removal or re-add, is an invalid subject_token,
 	// answered as one: not an ErrServerError.
 	if err := e.VetoCredential(sub, kind, issuedAtOf(AuthContext(claims)), SiteTokenExchange); err != nil {
-		return ExchangeSubject{}, fmt.Errorf("invalid subject_token: %w", err)
+		return refused, fmt.Errorf("invalid subject_token: %w", err)
 	}
 	// The revocation cutoff (#257): a FAT that authenticated at or before
 	// its subject was revoked on this host (/-/apitokens/revoke with all)
@@ -636,14 +643,14 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	// veto refuses; a store that cannot be read is this host's fault (#332).
 	revoked, err := e.config.CredentialPredatesRevocation(ctx, AuthContext(claims))
 	if err != nil {
-		return ExchangeSubject{}, fmt.Errorf("%w: could not check the subject's revocation: %v", ErrServerError, err)
+		return refused, fmt.Errorf("%w: could not check the subject's revocation: %v", ErrServerError, err)
 	}
 	if revoked {
-		return ExchangeSubject{}, fmt.Errorf("invalid subject_token: it predates the subject's revocation")
+		return refused, fmt.Errorf("invalid subject_token: it predates the subject's revocation")
 	}
 	bs, err := e.RecordedBindingSubject(sub, kind, SiteTokenExchange)
 	if err != nil {
-		return ExchangeSubject{}, fmt.Errorf("invalid subject_token: %w", err)
+		return refused, fmt.Errorf("invalid subject_token: %w", err)
 	}
 	return ExchangeSubject{
 		claims:         claims,
@@ -652,6 +659,7 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 		bindingSubject: bs,
 		actorAud:       actorAud,
 		expiresAt:      exp.Time,
+		accepted:       true,
 	}, nil
 }
 
@@ -660,8 +668,8 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 // re-resolved grants, checked against target's function grant, living
 // FunctionTokenTTL and never past the subject_token (ExchangeSubjectToken).
 func (e *Exchanger) ExchangeForSubject(subject ExchangeSubject, target ExchangeTarget) (TokenSet, error) {
-	if subject.sub == "" {
-		return TokenSet{}, fmt.Errorf("subject_token has no subject")
+	if !subject.accepted || subject.sub == "" {
+		return TokenSet{}, fmt.Errorf("invalid subject_token: not accepted")
 	}
 	sub, kind, actorAud := subject.sub, subject.kind, subject.actorAud
 	roles, ents, backend, rerr := e.subjectSigningContext(sub, subject.bindingSubject)

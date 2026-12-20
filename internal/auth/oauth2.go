@@ -497,9 +497,10 @@ func (o *OAuth2) clientCredentialsGrant(w http.ResponseWriter, r *http.Request, 
 		}
 		ts, err = o.AuthExchanger.LoginClientResource(r.Context(), clientId, clientSecret, scope, target)
 		if errors.Is(err, ErrTargetNotPermitted) {
-			// Answered as the allowlist refusal above: the client cannot
-			// tell a function it lacks the grant for from one it may not
-			// name (#332).
+			// The allowlist refusal's status and body above, so the
+			// response does not tell a function the client lacks the
+			// grant for from one it may not name (#332). The timing
+			// differs: this refusal ran a grant resolve.
 			err = fmt.Errorf("resource %q not permitted for client %q: %w", resource, clientId, err)
 			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, resourceNotPermittedDescription)
 			return ts, true, err
@@ -563,7 +564,10 @@ func (o *OAuth2) OAuth2TokenHandler(w http.ResponseWriter, r *http.Request) {
 	// so no client is required.
 	grantType = r.FormValue("grant_type")
 	if grantType == GRANT_TYPE_TOKEN_EXCHANGE {
-		o.handleTokenExchange(w, r)
+		// Logged by the line above, as every other grant is: its
+		// resource, the verified subject and why it was refused (#332).
+		resource = r.FormValue("resource")
+		ts.Subject, err = o.handleTokenExchange(w, r)
 		return
 	}
 
@@ -817,46 +821,62 @@ type TokenResponse struct {
 // handleTokenExchange implements the RFC 8693 token-exchange grant. It is
 // clientless: the subject_token (a host-issued FAT) is the authentication, so
 // this path deliberately runs before OAuth2TokenHandler's client-auth block.
-func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
+// It returns the subject_token's verified subject (empty when the token did
+// not verify) and why the exchange was refused, for the token endpoint's
+// log line; the response is already written.
+//
+// The subject_token is checked before the resource is looked up, so a
+// caller without a valid one gets the same status and body whatever it
+// names, and cannot probe which functions exist (#332). Past that, an
+// unknown resource and one whose grant the subject lacks get the same
+// status and body too. The timing is not the same: a refused grant check
+// costs a grant resolve that an unknown resource does not.
+func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) (string, error) {
 	subjectToken := r.FormValue("subject_token")
 	subjectTokenType := r.FormValue("subject_token_type")
 	resource := r.FormValue("resource")
 
 	if subjectToken == "" || resource == "" {
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "subject_token and resource are required")
-		return
+		return "", fmt.Errorf("subject_token and resource are required")
 	}
 	// Accept the access_token subject type (JWT). Reject others explicitly.
 	if subjectTokenType != "" && subjectTokenType != "urn:ietf:params:oauth:token-type:access_token" {
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "unsupported subject_token_type")
-		return
+		return "", fmt.Errorf("unsupported subject_token_type %q", subjectTokenType)
+	}
+
+	subject, err := o.AuthExchanger.VerifySubjectToken(r.Context(), subjectToken)
+	if err != nil {
+		// Subject-token faults are the client's; resolver faults are ours.
+		if errors.Is(err, ErrServerError) {
+			writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, genericServerErrorDescription)
+			return subject.Subject(), err
+		}
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid subject_token")
+		return subject.Subject(), err
 	}
 
 	target, ok := o.ExchangeTargets[resource]
 	if !ok {
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, unknownResourceDescription)
-		return
+		return subject.Subject(), fmt.Errorf("resource %q is no exchange target", resource)
 	}
 
-	var ts TokenSet
-	subject, err := o.AuthExchanger.VerifySubjectToken(r.Context(), subjectToken)
-	if err == nil {
-		ts, err = o.AuthExchanger.ExchangeForSubject(subject, target)
-	}
+	ts, err := o.AuthExchanger.ExchangeForSubject(subject, target)
 	if err != nil {
-		// A target whose grant the subject lacks is answered as one this
-		// host does not know, so the refusal reveals no function (#332).
+		// A target whose grant the subject lacks is answered with the
+		// unknown-resource status and body above (#332).
 		if errors.Is(err, ErrTargetNotPermitted) {
 			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, unknownResourceDescription)
-			return
+			return subject.Subject(), fmt.Errorf("resource %q not permitted for subject: %w", resource, err)
 		}
-		// Subject-token faults are the client's; resolver/signer faults are ours.
 		if errors.Is(err, ErrServerError) {
 			writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, genericServerErrorDescription)
-			return
+			return subject.Subject(), err
 		}
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid subject_token")
-		return
+		return subject.Subject(), err
 	}
 
 	resp := TokenResponse{
@@ -864,8 +884,8 @@ func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		IssuedTokenType: "urn:ietf:params:oauth:token-type:access_token",
 		TokenType:       tokenTypeBearer,
 		// The lifetime signed into this token: a function-audience
-		// token's (ExchangeSubjectToken sets ts.ExpiresIn to
-		// FunctionTokenTTL, #332), not o.AccessTokenTTL -- that field is
+		// token's (ExchangeForSubject sets ts.ExpiresIn to its signed
+		// exp - iat, #332), not o.AccessTokenTTL -- that field is
 		// the resource-PAT lifetime used by writeResourcePATResponse's
 		// audience-bound PATs, an entirely different grant path.
 		ExpiresIn: expiresInSeconds(o.AuthExchanger, ts),
@@ -875,5 +895,7 @@ func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Pragma", "no-cache")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, genericServerErrorDescription)
+		return ts.Subject, fmt.Errorf("failed to encode token response: %w", err)
 	}
+	return ts.Subject, nil
 }
