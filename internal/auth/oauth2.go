@@ -838,7 +838,11 @@ func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ts, err := o.AuthExchanger.ExchangeSubjectToken(subjectToken, target)
+	var ts TokenSet
+	subject, err := o.AuthExchanger.VerifySubjectToken(r.Context(), subjectToken)
+	if err == nil {
+		ts, err = o.AuthExchanger.ExchangeForSubject(subject, target)
+	}
 	if err != nil {
 		// A target whose grant the subject lacks is answered as one this
 		// host does not know, so the refusal reveals no function (#332).
