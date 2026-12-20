@@ -491,6 +491,10 @@ func decodeRefreshTokenClaims(raw string) (RefreshTokenClaims, bool) {
 // (target.Permits), the check the proxy runs before it mints a FAT for that
 // function; otherwise the exchange is refused with ErrTargetNotPermitted,
 // which the token endpoint answers as an unknown target (#332).
+//
+// The minted token lives FunctionTokenTTL and never past the subject_token's
+// own exp, so exchanging an exchanged token again cannot extend the
+// credential beyond the FAT it started from (#332).
 func (e *Exchanger) ExchangeSubjectToken(subjectToken string, target ExchangeTarget) (TokenSet, error) {
 	if e == nil || !e.config.IsAuthEnabled() {
 		return TokenSet{}, fmt.Errorf("%w: auth not enabled", ErrServerError)
@@ -617,12 +621,19 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken string, target ExchangeTar
 	// ClaimMappings mapper over the enriched context.
 	mergeBackendClaims(signingContext, backend)
 
-	accessToken, err := e.signForTarget(signingContext, target)
+	// The exchanged token never outlives the subject_token (signForTarget),
+	// so a chain of exchanges cannot extend a credential (#332). The parse
+	// above requires exp; a token without one is refused regardless.
+	sourceExp, err := claims.GetExpirationTime()
+	if err != nil || sourceExp == nil {
+		return TokenSet{}, fmt.Errorf("invalid subject_token: no expiry")
+	}
+	accessToken, lifetime, err := e.signForTarget(signingContext, target, sourceExp.Time)
 	if err != nil {
 		return TokenSet{}, err
 	}
 
-	return TokenSet{AccessToken: accessToken, Subject: sub, ExpiresIn: e.FunctionTokenTTL()}, nil
+	return TokenSet{AccessToken: accessToken, Subject: sub, ExpiresIn: lifetime}, nil
 }
 
 // ResolveSubjectClaims resolves a subject's data-driven backend claims (e.g.
@@ -1287,7 +1298,7 @@ func (e *Exchanger) LoginClientResource(ctx context.Context, clientID, clientSec
 		return clientTokenSetForContextFailure(clientID, err)
 	}
 
-	accessToken, err := e.signForTarget(signingContext, target)
+	accessToken, lifetime, err := e.signForTarget(signingContext, target, time.Time{})
 	if err != nil {
 		return TokenSet{Subject: clientID}, err
 	}
@@ -1296,7 +1307,7 @@ func (e *Exchanger) LoginClientResource(ctx context.Context, clientID, clientSec
 		AccessToken: accessToken,
 		Scope:       grantedScopeStr,
 		Subject:     clientID,
-		ExpiresIn:   e.FunctionTokenTTL(),
+		ExpiresIn:   lifetime,
 	}, nil
 }
 

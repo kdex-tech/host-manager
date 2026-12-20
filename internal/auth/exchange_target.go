@@ -54,12 +54,28 @@ func (e *Exchanger) FunctionTokenTTL() time.Duration {
 }
 
 // signForTarget signs signingContext for target, addressed to its audience
-// through the host ClaimMappings mapper, for FunctionTokenTTL, and only if
-// the entitlements the signed token would carry pass target.Permits: the
-// grant is checked on the projection, the very claims the target function
-// will read. A failed check is ErrTargetNotPermitted; a check that could not
-// run, or a signer fault, is ErrServerError.
-func (e *Exchanger) signForTarget(signingContext jwt.MapClaims, target ExchangeTarget) (string, error) {
+// through the host ClaimMappings mapper, and only if the entitlements the
+// signed token would carry pass target.Permits: the grant is checked on the
+// projection, the very claims the target function will read. A failed check
+// is ErrTargetNotPermitted; a check that could not run, or a signer fault, is
+// ErrServerError.
+//
+// The token lives FunctionTokenTTL, and never past notAfter when that is set:
+// a token exchange passes its subject_token's exp, so an exchanged token
+// never outlives its source and a chain of exchanges cannot extend a
+// credential (#332). A cap at or before now is refused as an expired
+// subject_token. The returned lifetime is the signed exp - iat, for
+// expires_in.
+func (e *Exchanger) signForTarget(signingContext jwt.MapClaims, target ExchangeTarget, notAfter time.Time) (string, time.Duration, error) {
+	now := time.Now()
+	iat := now.Unix()
+	exp := now.Add(e.FunctionTokenTTL()).Unix()
+	if !notAfter.IsZero() {
+		exp = min(exp, notAfter.Unix())
+	}
+	if exp <= iat {
+		return "", 0, fmt.Errorf("invalid subject_token: it expires at %d, no later than now", exp)
+	}
 	signer, err := sign.NewSigner(
 		target.Audience,
 		e.FunctionTokenTTL(),
@@ -69,20 +85,25 @@ func (e *Exchanger) signForTarget(signingContext jwt.MapClaims, target ExchangeT
 		e.config.ClaimMapper,
 	)
 	if err != nil {
-		return "", fmt.Errorf("%w: failed to build signer for %s: %v", ErrServerError, target.Audience, err)
+		return "", 0, fmt.Errorf("%w: failed to build signer for %s: %v", ErrServerError, target.Audience, err)
 	}
 	projected, err := signer.Project(signingContext)
 	if err != nil {
-		return "", fmt.Errorf("%w: failed to project token for %s: %v", ErrServerError, target.Audience, err)
+		return "", 0, fmt.Errorf("%w: failed to project token for %s: %v", ErrServerError, target.Audience, err)
 	}
 	if err := permitTarget(projected, target); err != nil {
-		return "", err
+		return "", 0, err
 	}
+	// The projection has the last word on iat and exp (SignProjected), and
+	// neither is a claim Project carries or a rule may write (both are
+	// reserved), so these are the token's.
+	projected["iat"] = iat
+	projected["exp"] = exp
 	token, err := signer.SignProjected(projected)
 	if err != nil {
-		return "", fmt.Errorf("%w: failed to sign token for %s: %v", ErrServerError, target.Audience, err)
+		return "", 0, fmt.Errorf("%w: failed to sign token for %s: %v", ErrServerError, target.Audience, err)
 	}
-	return token, nil
+	return token, time.Duration(exp-iat) * time.Second, nil
 }
 
 // permitTarget applies target's grant to the entitlements of projected, the
