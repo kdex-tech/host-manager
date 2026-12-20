@@ -1359,6 +1359,16 @@ func (e *Exchanger) LoginClientResource(ctx context.Context, clientID, clientSec
 	if err != nil {
 		return clientTokenSetForContextFailure(clientID, err)
 	}
+	// The proxy admits a client_credentials caller on the grants its live
+	// resolve derives: membership plus the client's backend Lookup claims,
+	// through the host's claimMappings (resolveLiveGrants). Fold the same
+	// Lookup claims in, as the exchange does, so a grant a rule derives
+	// from them passes here as it passes there (#332). Only where the
+	// client's scope lets it act with entitlements: the proxy overlays a
+	// mapped grant only then.
+	if _, wantEntitlements := signingContext["entitlements"]; wantEntitlements {
+		mergeBackendClaims(signingContext, e.ResolveSubjectClaims(clientID))
+	}
 
 	accessToken, lifetime, err := e.signForTarget(signingContext, target, time.Time{})
 	if err != nil {

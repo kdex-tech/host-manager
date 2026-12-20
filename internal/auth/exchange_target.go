@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kdex-tech/dmapper"
 	"github.com/kdex-tech/host-manager/internal/sign"
 )
 
@@ -27,9 +28,16 @@ import (
 // host supplies both, so the auth package never sees a KDexFunction. A nil
 // Permits refuses every mint: a target the host cannot check is no target.
 // See kdex-tech/host-manager#332.
+//
+// ClaimMapper is the mapper the proxy signs that function's FAT through, and
+// gates its callers on: the host's claimMappings, then the function's own.
+// The mint projects through it, so the grant it checks and the claims it
+// signs are the ones the proxy would. Nil means the host's mapper alone
+// (Config.ClaimMapper).
 type ExchangeTarget struct {
-	Audience string
-	Permits  func(entitlements []string) (bool, error)
+	Audience    string
+	Permits     func(entitlements []string) (bool, error)
+	ClaimMapper *dmapper.Mapper
 }
 
 // ErrTargetNotPermitted refuses a mint whose entitlements do not pass the
@@ -54,7 +62,8 @@ func (e *Exchanger) FunctionTokenTTL() time.Duration {
 }
 
 // signForTarget signs signingContext for target, addressed to its audience
-// through the host ClaimMappings mapper, and only if the entitlements the
+// through target's mapper (the host's and the function's claimMappings, as
+// the proxy's FAT for that function), and only if the entitlements the
 // signed token would carry pass target.Permits: the grant is checked on the
 // projection, the very claims the target function will read. A failed check
 // is ErrTargetNotPermitted; a check that could not run, or a signer fault, is
@@ -76,13 +85,17 @@ func (e *Exchanger) signForTarget(signingContext jwt.MapClaims, target ExchangeT
 	if exp <= iat {
 		return "", 0, fmt.Errorf("invalid subject_token: it expires at %d, no later than now", exp)
 	}
+	mapper := e.config.ClaimMapper
+	if target.ClaimMapper != nil {
+		mapper = target.ClaimMapper
+	}
 	signer, err := sign.NewSigner(
 		target.Audience,
 		e.FunctionTokenTTL(),
 		e.config.Issuer,
 		&e.config.ActivePair.Private,
 		e.config.ActivePair.KeyId,
-		e.config.ClaimMapper,
+		mapper,
 	)
 	if err != nil {
 		return "", 0, fmt.Errorf("%w: failed to build signer for %s: %v", ErrServerError, target.Audience, err)

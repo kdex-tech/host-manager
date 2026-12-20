@@ -16,6 +16,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kdex-tech/dmapper"
 	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/kdex-tech/host-manager/internal/keys"
 	ko "github.com/kdex-tech/host-manager/internal/openapi"
@@ -91,6 +93,20 @@ func (texStubIdentityProvider) FindInternalRolesAndEntitlements(bs auth.BindingS
 // mints FATs with the SAME key/issuer the HostHandler's auth.Exchanger
 // verifies subject_token against.
 func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, functionB kdexv1alpha1.KDexFunction, fatSigner *sign.Signer, verifyKey crypto.Signer) {
+	return newTokenExchangeE2EMuxWith(t, texE2EOptions{})
+}
+
+// texE2EOptions extends newTokenExchangeE2EMux's host: more functions, more
+// clients, host claimMappings, and an identity provider in place of
+// texStubIdentityProvider.
+type texE2EOptions struct {
+	functions    []kdexv1alpha1.KDexFunction
+	clients      map[string]auth.AuthClient
+	hostMappings []dmapper.MappingRule
+	idp          auth.InternalIdentityProvider
+}
+
+func newTokenExchangeE2EMuxWith(t *testing.T, opts texE2EOptions) (mux http.Handler, functionA, functionB kdexv1alpha1.KDexFunction, fatSigner *sign.Signer, verifyKey crypto.Signer) {
 	t.Helper()
 	logf.SetLogger(logr.Discard())
 
@@ -154,7 +170,19 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 			},
 		},
 	}
-	ex, err := auth.NewExchanger(t.Context(), exCfg, nil, texStubIdentityProvider{}, nil)
+	maps.Copy(exCfg.Clients, opts.clients)
+	var hostMapper *dmapper.Mapper
+	if len(opts.hostMappings) > 0 {
+		hostMapper, err = dmapper.NewMapper(opts.hostMappings)
+		require.NoError(t, err)
+		exCfg.ClaimMappings = opts.hostMappings
+		exCfg.ClaimMapper = hostMapper
+	}
+	var idp auth.InternalIdentityProvider = texStubIdentityProvider{}
+	if opts.idp != nil {
+		idp = opts.idp
+	}
+	ex, err := auth.NewExchanger(t.Context(), exCfg, nil, idp, nil)
 	require.NoError(t, err)
 
 	// authConfig drives the HTTP endpoints: ActivePair gates IsAuthEnabled
@@ -165,7 +193,9 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 			KeyId:     texE2EKeyID,
 			Private:   signerKey,
 		},
-		TokenTTL: ttl,
+		TokenTTL:      ttl,
+		ClaimMappings: opts.hostMappings,
+		ClaimMapper:   hostMapper,
 	}
 
 	hh := &HostHandler{
@@ -174,7 +204,7 @@ func newTokenExchangeE2EMux(t *testing.T) (mux http.Handler, functionA, function
 		host: &kdexv1alpha1.KDexHostSpec{
 			Routing: kdexv1alpha1.Routing{Domains: []string{texE2EDomain}},
 		},
-		functions:     []kdexv1alpha1.KDexFunction{functionA, functionB, internalFunction},
+		functions:     append([]kdexv1alpha1.KDexFunction{functionA, functionB, internalFunction}, opts.functions...),
 		authConfig:    authConfig,
 		authExchanger: ex,
 		// The gate's checker, which the exchange targets' grant check

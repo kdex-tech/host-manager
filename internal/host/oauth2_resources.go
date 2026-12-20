@@ -14,6 +14,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/kdex-tech/dmapper"
 	"github.com/kdex-tech/host-manager/internal/auth"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 )
@@ -185,6 +186,10 @@ func (hh *HostHandler) exchangeTargetAudiences(includeInternal bool) map[string]
 	if issuer == "" {
 		return out
 	}
+	var hostRules []dmapper.MappingRule
+	if hh.authConfig != nil {
+		hostRules = hh.authConfig.ClaimMappings
+	}
 	for i := range hh.functions {
 		fn := &hh.functions[i]
 		if fn.Status.State != kdexv1alpha1.KDexFunctionStateReady || (fn.Spec.Internal && !includeInternal) {
@@ -194,14 +199,35 @@ func (hh *HostHandler) exchangeTargetAudiences(includeInternal bool) map[string]
 		if aud == "" {
 			continue
 		}
-		target := auth.ExchangeTarget{
-			Audience: aud,
-			Permits:  functionGrantPermits(hh.authChecker, fn.Spec.API.BasePath),
+		target := auth.ExchangeTarget{Audience: aud}
+		// The mapper the proxy gates fn's callers on and signs its FAT
+		// through: a mint for fn checks and signs the same claims (#332).
+		// One that does not build refuses every mint (a nil Permits), as
+		// the proxy answers every request to fn.
+		if mapper, _, err := functionClaimMapper(hostRules, fn); err != nil {
+			hh.log.Error(err, "failed to create mapper; the function is no token target", "function", fn.Name)
+		} else {
+			target.ClaimMapper = mapper
+			target.Permits = functionGrantPermits(hh.authChecker, fn.Spec.API.BasePath)
 		}
 		out[fn.Spec.API.BasePath] = target
 		out[issuer+fn.Spec.API.BasePath] = target
 	}
 	return out
+}
+
+// functionClaimMapper is the mapper of fn's FAT: the host's claimMappings,
+// then fn's own, compiled (host rules first; function rules refine, #138).
+// The proxy gates and signs through it, and so does every token endpoint
+// mint for fn (#332). No rules give a nil mapper. The rules are returned
+// for the caller's error log.
+func functionClaimMapper(hostRules []dmapper.MappingRule, fn *kdexv1alpha1.KDexFunction) (*dmapper.Mapper, []dmapper.MappingRule, error) {
+	rules := append(slices.Clone(hostRules), fn.Spec.ClaimMappings...)
+	if len(rules) == 0 {
+		return nil, nil, nil
+	}
+	mapper, err := dmapper.NewMapper(rules)
+	return mapper, rules, err
 }
 
 // functionGrantPermits is the proxy's function grant check

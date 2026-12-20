@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/kdex-tech/dmapper"
 	entitlements "github.com/kdex-tech/entitlements/go"
 	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
@@ -325,23 +324,21 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 	// rules run first; function rules refine. Without this, a host rule that
 	// merges bridge-resolved grants never runs at FAT mint and the grant is
 	// dropped by the projection allowlist. See kdex-tech/host-manager#138.
-	var mapper *dmapper.Mapper
+	// The token endpoint's mints for this function use the same mapper
+	// (functionClaimMapper, #332).
+	// The host's own rules were reported when its auth config was built.
+	sign.WarnReservedTargets(fn.Spec.ClaimMappings, "source", "KDexFunction spec.claimMappings", "function", fn.Name)
+	mapper, claimMappings, err := functionClaimMapper(hh.authConfig.ClaimMappings, fn)
+	if err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hh.log.Error(err, "failed to create mapper", "mapper", claimMappings)
+			http.Error(w, "invalid mapper", http.StatusInternalServerError)
+		})
+	}
+
 	// The host's session cookie name, which its other credential cookies are
 	// named from; see hostCredentialCookie.
 	sessionCookie := hh.authConfig.CookieName
-
-	// The host's own rules were reported when its auth config was built.
-	sign.WarnReservedTargets(fn.Spec.ClaimMappings, "source", "KDexFunction spec.claimMappings", "function", fn.Name)
-	claimMappings := append(slices.Clone(hh.authConfig.ClaimMappings), fn.Spec.ClaimMappings...)
-	if len(claimMappings) > 0 {
-		mapper, err = dmapper.NewMapper(claimMappings)
-		if err != nil {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hh.log.Error(err, "failed to create mapper", "mapper", claimMappings)
-				http.Error(w, "invalid mapper", http.StatusInternalServerError)
-			})
-		}
-	}
 
 	// NewSigner refuses an empty audience, a zero duration, an empty issuer, a
 	// nil key or an empty key id. The error was assigned and never read, so a
