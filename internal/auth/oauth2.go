@@ -22,16 +22,6 @@ import (
 // pushed the literal's occurrence count past goconst's threshold.
 const tokenTypeBearer = "Bearer"
 
-// unknownResourceDescription and resourceNotPermittedDescription are the
-// invalid_target descriptions of the token-exchange and the
-// client_credentials grants. Each answers both an unknown resource and a
-// known one whose function grant the caller lacks, so the two cannot be told
-// apart (#332).
-const (
-	unknownResourceDescription      = "unknown resource"
-	resourceNotPermittedDescription = "requested resource is not permitted for this client"
-)
-
 // expiresInSeconds is a token response's expires_in for ts: the lifetime its
 // mint reported (a function-audience token's, #332), else the host's
 // TokenTTL, which every other standard JWT is signed for.
@@ -500,8 +490,9 @@ func (o *OAuth2) clientCredentialsGrant(w http.ResponseWriter, r *http.Request, 
 			// The allowlist refusal's status and body above, so the
 			// response does not tell a function the client lacks the
 			// grant for from one it may not name (#332). The timing
-			// differs: this refusal ran a grant resolve.
-			err = fmt.Errorf("resource %q not permitted for client %q: %w", resource, clientId, err)
+			// differs: this refusal ran a grant resolve. The log text
+			// is the allowlist refusal's too.
+			err = fmt.Errorf("resource %q not permitted for client %q", resource, clientId)
 			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, resourceNotPermittedDescription)
 			return ts, true, err
 		}

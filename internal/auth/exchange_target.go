@@ -47,6 +47,16 @@ type ExchangeTarget struct {
 // exists; the timing is not hidden. See kdex-tech/host-manager#332.
 var ErrTargetNotPermitted = errors.New("resource not permitted")
 
+// unknownResourceDescription and resourceNotPermittedDescription are the
+// invalid_target descriptions of the token-exchange and the
+// client_credentials grants. Each answers both an unknown resource and a
+// known one whose function grant the caller lacks (ErrTargetNotPermitted),
+// with the same status and body (#332).
+const (
+	unknownResourceDescription      = "unknown resource"
+	resourceNotPermittedDescription = "requested resource is not permitted for this client"
+)
+
 // FunctionAccessTokenTTL is the lifetime of a function-audience token: every
 // FAT the host's proxy mints, and every token exchange or client_credentials
 // mint for a function resource (FunctionTokenTTL), so no path hands a

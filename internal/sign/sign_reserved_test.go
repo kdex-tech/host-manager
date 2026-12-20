@@ -88,6 +88,16 @@ func TestReservedTargets(t *testing.T) {
 	assert.Empty(t, sign.ReservedTargets(nil))
 }
 
+// A rule writing a host marker is dropped like one writing a reserved
+// claim, so the reconcile reports it too (#332 quad G5).
+func TestReservedTargets_NamesTheHostMarkers(t *testing.T) {
+	for _, marker := range sign.HostMarkerClaims() {
+		assert.Equal(t, []string{marker}, sign.ReservedTargets([]dmapper.MappingRule{
+			{SourceExpression: `true`, TargetPropPath: marker},
+		}), marker)
+	}
+}
+
 // kdex-tech/host-manager#295: client_id names the client a token was issued
 // to. It is mint-decided, so Project carries it from the signing context into
 // every FAT, and reserved, so a claimMappings rule can neither override it

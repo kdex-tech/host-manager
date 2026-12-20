@@ -142,7 +142,7 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 	if ac == nil || e == nil {
 		return
 	}
-	if marker, _ := ac[CapUsesClaim].(bool); marker {
+	if ac.IsCapability() {
 		return // never re-inflate an attenuated capability token
 	}
 	// A token whose scope withholds a grant family acts here with fewer
@@ -493,10 +493,17 @@ func (e *Exchanger) cacheGrants(reqCtx context.Context, key string, grants *reso
 
 // grantKeyIgnoredClaims are the claims of a credential's context a cached
 // projection does not depend on: its timing and id, the grants the resolve
-// replaces, the marker, and the per-request snapshots the proxy adds later.
-var grantKeyIgnoredClaims = slices.Concat([]string{
-	"exp", "iat", "nbf", "jti", "auth_time", sign.ClaimGrantsWithheld, sign.ClaimAttenuated, "headers", "cookies",
-}, grantClaims)
+// replaces, the host's markers, and the per-request snapshots the proxy adds
+// later. ClaimAttenuated is among the markers: whether a context is
+// attenuated does not change which grants resolve. The FAT cache keys on it
+// separately (it is a projected claim), so an attenuated and a normal caller
+// never share a FAT.
+var grantKeyIgnoredClaims = slices.Concat(
+	[]string{"exp", "iat", "nbf", "jti", "auth_time"},
+	sign.HostMarkerClaims(),
+	[]string{"headers", "cookies"},
+	grantClaims,
+)
 
 // grantCacheKey is the grant cache's key for a credential's context: the
 // generation, the subject, the client (a rule deriving a grant from it must

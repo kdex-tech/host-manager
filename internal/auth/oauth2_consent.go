@@ -39,7 +39,7 @@ func isBrowserSession(ctx context.Context, ac AuthContext) bool {
 	if AuthSourceFromContext(ctx) != COOKIE {
 		return false
 	}
-	if capability, _ := ac[CapUsesClaim].(bool); capability {
+	if ac.IsCapability() {
 		return false
 	}
 	method, _ := ac.GetAuthMethod()

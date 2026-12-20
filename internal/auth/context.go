@@ -123,21 +123,38 @@ func (ac AuthContext) IsPATBridge() bool {
 	return b
 }
 
-// IsAttenuated reports whether this context's credential is narrower than
-// its subject: a bearer capability (CapUsesClaim), or a context the host
-// marked (ClaimAttenuated: a /-/transfer/ link, a token whose scope
-// withholds a grant family, a resource-bound API token). The proxy marks the
-// FAT it mints for such a context, and token exchange refuses that FAT
-// (#332).
-func (ac AuthContext) IsAttenuated() bool {
+// IsCapability reports whether this context's credential is a bearer
+// capability (CapUsesClaim): bounded-use, its attenuated entitlements its
+// whole authority. The one reading of the claim; IsAttenuated covers it.
+func (ac AuthContext) IsCapability() bool {
 	capability, _ := ac[CapUsesClaim].(bool)
+	return capability
+}
+
+// IsAttenuated reports whether this context's credential is narrower than
+// its subject: a bearer capability (IsCapability), or a context the host
+// marked (MarkAttenuated). The proxy marks the FAT it mints for such a
+// context, and token exchange refuses that FAT (#332).
+func (ac AuthContext) IsAttenuated() bool {
 	marked, _ := ac[ClaimAttenuated].(bool)
-	return capability || marked
+	return ac.IsCapability() || marked
 }
 
 // MarkAttenuated marks ac attenuated (ClaimAttenuated). Only the host calls
 // it, where it builds a context from a credential it knows to be narrower
-// than its subject.
+// than its subject. Every site that marks one (#332):
+//   - refreshSessionGrants (session_grants.go): a host JWT whose scope
+//     withholds a grant family (roles or entitlements); the only place a
+//     JWT's scope becomes the marker;
+//   - KDexFunctionHandler.bridgePAT (host/proxy.go): an API token bound to
+//     a function's resource (RFC 8707), not the host;
+//   - the proxy's FAT mint (host/proxy.go): a capability (IsCapability)
+//     caller, whose FAT carries the marker in place of kdx_cap;
+//   - the /-/transfer/ link handler (host/transfer.go): a transfer link's
+//     context.
+//
+// A new attenuated credential must be marked here too, or the FAT minted
+// for it is exchangeable for the subject's full grants.
 func (ac AuthContext) MarkAttenuated() {
 	ac[ClaimAttenuated] = true
 }

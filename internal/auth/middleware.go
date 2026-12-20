@@ -508,7 +508,7 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 			// are skipped.
 			if exchanger != nil {
 				c.refreshSessionGrants(r.Context(), authContext, exchanger)
-			} else if marker, _ := authContext[CapUsesClaim].(bool); !marker {
+			} else if !authContext.IsCapability() {
 				// No exchanger, no live resolve: a token minted before
 				// #313 still carries grants, and they are never honoured.
 				clearGrants(authContext)
@@ -519,7 +519,7 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 			// counter is missing or exhausted. Ordinary tokens (no marker) are
 			// untouched. See #280.
 			if c.MintCapCache != nil {
-				if marker, _ := authContext[CapUsesClaim].(bool); marker {
+				if authContext.IsCapability() {
 					jti, _ := authContext["jti"].(string)
 					if jti == "" {
 						http.Error(w, "invalid capability token", http.StatusUnauthorized)

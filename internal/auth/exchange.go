@@ -575,16 +575,14 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	//     grants (#313). The docstring above has always assumed a FAT's
 	//     `aud` is a function -- this enforces it.
 	// See kdex-tech/host-manager#206 quad (DI-1 / SEC-1).
-	if marker, _ := claims[CapUsesClaim].(bool); marker {
-		return refused, fmt.Errorf("subject_token is a bounded-use capability and cannot be exchanged")
-	}
 	// A FAT the proxy minted for an attenuated credential (a capability, a
 	// scope-narrowed token, a resource-bound API token) is refused for the
 	// same reason: the exchanged token would carry the subject's full
 	// grants. Only the proxy mint sets the marker, and no rule can clear it
-	// (sign.ClaimAttenuated). See kdex-tech/host-manager#332.
-	if marker, _ := claims[ClaimAttenuated].(bool); marker {
-		return refused, fmt.Errorf("subject_token was minted for an attenuated credential and cannot be exchanged")
+	// (sign.ClaimAttenuated). IsAttenuated is both checks. See
+	// kdex-tech/host-manager#332.
+	if AuthContext(claims).IsAttenuated() {
+		return refused, fmt.Errorf("subject_token is attenuated (a capability, or minted for one) and cannot be exchanged")
 	}
 	// A client_credentials-minted token (including a resource-audience token
 	// from the client_credentials + `resource` path) is a from-scratch M2M

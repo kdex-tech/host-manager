@@ -199,13 +199,15 @@ func GrantsWithheld(claims map[string]any) bool {
 // (hostMarkerClaims: ClaimGrantsWithheld, ClaimAttenuated) go with them: no
 // rule may set or clear one.
 func DropReservedClaims(mapped map[string]any) {
-	for _, claim := range reservedClaims {
-		delete(mapped, claim)
-	}
-	for _, claim := range hostMarkerClaims {
+	for _, claim := range droppedClaims {
 		delete(mapped, claim)
 	}
 }
+
+// droppedClaims are the claims no claimMappings rule may write: the
+// reserved claims and the host's markers. DropReservedClaims drops them and
+// ReservedTargets warns of a rule writing one, from this one list.
+var droppedClaims = slices.Concat(reservedClaims, hostMarkerClaims)
 
 // DropForbiddenMapped deletes from a claimMappings result (mapped) every
 // claim no rule may write for the mapping's input: the reserved claims and
@@ -224,11 +226,12 @@ func DropForbiddenMapped(input, mapped map[string]any) {
 }
 
 // ReservedTargets returns the targetPropPath of every rule that writes a
-// reserved claim or beneath one -- the rules DropReservedClaims will discard.
+// reserved claim or a host marker, or beneath one -- the rules
+// DropReservedClaims will discard.
 func ReservedTargets(rules []dmapper.MappingRule) []string {
 	var targets []string
 	for _, rule := range rules {
-		if slices.Contains(reservedClaims, TargetClaim(rule)) {
+		if slices.Contains(droppedClaims, TargetClaim(rule)) {
 			targets = append(targets, rule.TargetPropPath)
 		}
 	}
@@ -256,7 +259,7 @@ func WarnReservedTargets(rules []dmapper.MappingRule, keysAndValues ...any) {
 			return
 		}
 		signerLog.Error(errReservedTarget, "claimMappings rules target a reserved claim and have no effect",
-			append([]any{"targets", targets, "reserved", reservedClaims}, keysAndValues...)...)
+			append([]any{"targets", targets, "reserved", droppedClaims}, keysAndValues...)...)
 	}
 }
 
