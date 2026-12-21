@@ -248,7 +248,9 @@ func (hh *HostHandler) functionTargets() map[string]auth.ExchangeTarget {
 // exchange admits into fn (auth.ExchangeTarget.ExchangeFrom, #334 item 6).
 // No tokenExchange is nil, admitting any source. A tokenExchange with no
 // from is an empty, non-nil list, admitting none. A listed name that does
-// not exist or is not Ready contributes nothing.
+// not exist or is not Ready contributes nothing, so a source function that
+// is rebuilding or rolling out drops out of the allowlist and its
+// still-valid FATs are refused until it is Ready again: it fails closed.
 //
 // The source of an exchange is known only by its FAT's audience, and
 // Service-backed functions on one backend share one (fatAudienceFor), so

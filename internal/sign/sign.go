@@ -99,6 +99,15 @@ const ClaimAuthMethod = "auth_method"
 // set by the mint after any IdP claim replay, and reserved.
 const ClaimIDP = "idp"
 
+// ClaimScope is the OAuth scope (RFC 8693 §4.2, RFC 9068 §2.2.3) a host JWT
+// was granted, space-separated: mint-decided and reserved. It decides which
+// grant and identity claim families the credential acts with.
+const ClaimScope = "scope"
+
+// ClaimScp is the static scope of an API token (PAT), carried under its own
+// key so it is never read as an OAuth consent: reserved.
+const ClaimScp = "scp"
+
 // mintDecidedClaims are the claims the mint decides and a claimMappings rule
 // can neither change, add nor remove: Project carries them from the signing
 // context, and they are reserved, so a rule's write to one is dropped
@@ -117,7 +126,7 @@ var mintDecidedClaims = []string{ClaimAuthMethod, ClaimSubjectKind, ClaimClientI
 // context (see Project): every mint-decided claim, every identity claim,
 // plus the rest.
 var projectedClaims = slices.Concat(mintDecidedClaims, identityClaims,
-	[]string{"entitlements", ClaimIDP, "roles", "scope", "scp", "grant_type", "act", ClaimAttenuated})
+	[]string{"entitlements", ClaimIDP, "roles", ClaimScope, ClaimScp, "grant_type", "act", ClaimAttenuated})
 
 // emailClaims is the OIDC email-scope family. email_verified rides with email.
 var emailClaims = []string{"email", "email_verified"}
@@ -627,7 +636,7 @@ func (s *Signer) SignIdentity(signingContext jwt.MapClaims, grantedScopes []stri
 	if err != nil {
 		return "", err
 	}
-	confineByScope(projected, grantedScopes)
+	ConfineToScope(projected, grantedScopes)
 	return s.signWithoutGrants(projected)
 }
 
@@ -651,37 +660,29 @@ func (s *Signer) signWithoutGrants(projected jwt.MapClaims) (string, error) {
 }
 
 // ConfineToScope deletes from claims the OAuth scope-controlled identity
-// claim families grantedScopes does not grant, exactly as SignIdentity
-// confines a token it signs (confineByScope): one family table, so a claim
-// the signer withholds for want of consent is withheld wherever else the
-// host merges one in. The host confines a subject's backend Lookup claims by
-// a host JWT's scope with it before merging them onto the request, so a
-// backend cannot hand a token back the email or profile claims its client
-// was not granted (#334 item 8).
+// claim families not present in grantedScopes: email (emailClaims) and
+// profile (profileClaims). It is the one family table: SignIdentity confines
+// a token it signs with it, and the host confines a subject's backend Lookup
+// claims by a host JWT's scope with it before merging them onto the request
+// or a token exchange, so a backend cannot hand a token back the email or
+// profile claims its client was not granted (#334 item 8). The grant
+// families (roles, entitlements) are not its concern: SignIdentity signs
+// none of them (signWithoutGrants), and the live resolve narrows them by
+// scope per request (#313). The openid scope controls id_token issuance,
+// not a claim here; any non-standard claim the mapper produced passes
+// through untouched. Deleting an absent claim is a no-op.
 func ConfineToScope(claims jwt.MapClaims, grantedScopes []string) {
-	confineByScope(claims, grantedScopes)
-}
-
-// confineByScope deletes the OAuth scope-controlled identity claim families
-// not present in grantedScopes: email (emailClaims) and profile
-// (profileClaims). The grant families (roles, entitlements) are not its
-// concern: SignIdentity signs none of them
-// (signWithoutGrants), and the live resolve narrows them by scope per
-// request (#313). The openid scope controls id_token issuance, not a claim
-// here; any non-standard claim the mapper produced passes through
-// untouched. Deleting an absent claim is a no-op.
-func confineByScope(projected jwt.MapClaims, grantedScopes []string) {
 	granted := func(scope string) bool { return slices.Contains(grantedScopes, scope) }
 	if !granted("email") {
 		// email_verified rides with email: it is meaningless (and a leak of
 		// login-time IdP state) on a token whose email scope was not granted.
 		for _, claim := range emailClaims {
-			delete(projected, claim)
+			delete(claims, claim)
 		}
 	}
 	if !granted("profile") {
 		for _, claim := range profileClaims {
-			delete(projected, claim)
+			delete(claims, claim)
 		}
 	}
 }

@@ -741,7 +741,17 @@ func priorActorChain(claims jwt.MapClaims) (map[string]any, error) {
 // (ExchangeTarget.ExchangeFrom, matched on the subject_token's audience) is
 // refused with ErrTargetNotPermitted, the grant refusal, before the subject
 // is resolved (#334 item 6). The error names the source audience and the
-// target, for the token endpoint's V(1) line.
+// target, for the token endpoint's V(1) line. A source function that is not
+// Ready (building, mid-rollout) contributes no audience to ExchangeFrom, so
+// its still-valid FATs are refused until it is Ready again: the allowlist
+// fails closed.
+//
+// It is the single enforcement point of tokenExchange.from, the grant check
+// and the backend-claim consent rule (consentedBackendClaims) for a token
+// exchange: any new caller that mints an exchanged token must go through
+// it, never around it. Today handleTokenExchange (oauth2.go) is its only
+// caller outside ExchangeSubjectToken, which wraps it; client_credentials
+// mints through LoginClientResource, which reads no ExchangeFrom.
 func (e *Exchanger) ExchangeForSubject(subject ExchangeSubject, target ExchangeTarget) (TokenSet, error) {
 	if !subject.accepted || subject.sub == "" {
 		return TokenSet{}, fmt.Errorf("invalid subject_token: not accepted")
@@ -781,7 +791,7 @@ func (e *Exchanger) ExchangeForSubject(subject ExchangeSubject, target ExchangeT
 	// subject_token has none. Both are reserved, so neither the backend merge
 	// below nor a claimMappings rule can set or widen them, and the
 	// subject_token's signature is verified, so they are the mint's.
-	for _, claim := range []string{"scope", "scp"} {
+	for _, claim := range []string{ClaimScope, ClaimScp} {
 		if v, ok := subject.claims[claim]; ok && v != nil {
 			signingContext[claim] = v
 		}
@@ -790,16 +800,15 @@ func (e *Exchanger) ExchangeForSubject(subject ExchangeSubject, target ExchangeT
 	// acts under that JWT's consent, so the backend's email and profile
 	// claims are confined by it as at the proxy (refreshSessionGrants): a
 	// hop through a function never gets a claim the user's consent withheld
-	// (#334 item 8). One without a scope (a PAT's FAT: scp, no OAuth
-	// consent) takes them unconfined, as the PAT does.
-	if _, scoped := subject.claims["scope"]; scoped {
-		scopes, _ := AuthContext(subject.claims).GetScopes()
-		backend = consentedBackendClaims(backend, scopes)
-	}
-	// Fold in the data-driven backend claims (guarded: skips reservedMintClaims,
-	// never overwrites an existing key); the signer's Project then runs the
-	// ClaimMappings mapper over the enriched context.
-	mergeBackendClaims(signingContext, backend)
+	// (#334 item 8). One without a scope takes them unconfined, as the PAT
+	// does: a user subject_token with no scope can only be a PAT's FAT (scp,
+	// no OAuth consent). A scope-less user host JWT acts with no grants and
+	// is marked attenuated (refreshSessionGrants), so the FAT minted for it
+	// is refused at verification (VerifySubjectToken) and never gets here.
+	// consentedBackendClaims is the one rule both sites decide by. The merge
+	// skips reservedMintClaims and never overwrites an existing key; the
+	// signer's Project then runs the ClaimMappings mapper over the result.
+	mergeBackendClaims(signingContext, consentedBackendClaims(backend, AuthContext(subject.claims)))
 
 	// The exchanged token never outlives the subject_token (signForTarget),
 	// so a chain of exchanges cannot extend a credential (#332).

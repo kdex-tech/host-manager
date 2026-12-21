@@ -72,6 +72,13 @@ const ClaimAuthMethod = sign.ClaimAuthMethod
 // (sign.ClaimIDP): IDPOIDC for an OIDC login and its refreshes.
 const ClaimIDP = sign.ClaimIDP
 
+// ClaimScope is a host JWT's granted OAuth scope (sign.ClaimScope).
+const ClaimScope = sign.ClaimScope
+
+// ClaimScp is an API token's static scope (sign.ClaimScp), never an OAuth
+// consent.
+const ClaimScp = sign.ClaimScp
+
 // ClaimAttenuated marks a context, and the FAT minted from it, whose
 // credential is narrower than its subject (sign.ClaimAttenuated). Token
 // exchange refuses a FAT carrying it (#332).
@@ -183,7 +190,7 @@ func (ac AuthContext) GetRoles() ([]string, error) {
 }
 
 func (ac AuthContext) GetScopes() ([]string, error) {
-	key := "scope"
+	key := ClaimScope
 	var cs []string
 	switch v := ac[key].(type) {
 	case string:

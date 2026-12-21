@@ -27,7 +27,7 @@ const toolNameWhoami = "whoami"
 // rather than being dropped so a client can iterate without a nil check.
 //
 // The profile fields ARE omitempty, and that is the privacy contract: they are
-// scope-controlled claim families (email, profile: see sign.confineByScope), so absent means
+// scope-controlled claim families (email, profile: see sign.ConfineToScope), so absent means
 // "this credential was not granted it" — which is information an empty string
 // would not convey.
 type WhoamiResult struct {
@@ -172,7 +172,7 @@ func isWhoamiCall(req jsonRPCRequest) (json.RawMessage, bool) {
 //
 // Profile fields are reported ONLY as the presented credential carries them.
 // name/given_name/family_name/email are the scope-controlled claim families
-// (email, profile) that sign.confineByScope deletes at signing time when the
+// (email, profile) that sign.ConfineToScope deletes at signing time when the
 // client was not granted them, so resolving them back from the identity backend would hand a
 // third-party client personal data the user deliberately withheld when
 // authorizing it — routing around the consent mechanism instead of honouring
@@ -184,7 +184,7 @@ func isWhoamiCall(req jsonRPCRequest) (json.RawMessage, bool) {
 // arrives populated by the time this runs. Only a scope-limited OAuth2
 // delegation is narrowed, which is the point: a host JWT's backend Lookup
 // claims are merged confined by its scope (refreshSessionGrants, through
-// sign.ConfineToScope), so they never put a withheld family back either.
+// the same sign.ConfineToScope), so they never put a withheld family back either.
 //
 // The exchanger is passed IN rather than read off the handler: hh.authExchanger
 // is written under hh.mu by SetHost and read under RLock everywhere else, and

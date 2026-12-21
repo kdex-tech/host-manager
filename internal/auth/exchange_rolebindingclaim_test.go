@@ -483,7 +483,7 @@ func TestAuthCodeRefresh_DoesNotReplaySessionGrants(t *testing.T) {
 // building IDPClaims:
 //  1. ExchangeToken performs a real OIDC login (via the "rbc:" mock-IdP escape
 //     hatch) and mints the SESSION access token exactly as production does
-//     (SignIdentity -> sign.Project/confineByScope).
+//     (SignIdentity -> sign.Project/ConfineToScope).
 //  2. That session token is decoded, exactly as the auth middleware would, to
 //     build the request's AuthContext.
 //  3. The REAL AuthorizeHandler (not a hand-built AuthorizationCodeClaims)
@@ -491,7 +491,7 @@ func TestAuthCodeRefresh_DoesNotReplaySessionGrants(t *testing.T) {
 //  4. RedeemAuthorizationCode mints the final access token.
 //
 // Before the sign.go fix (email_verified added to Project's whitelist and to
-// confineByScope's email-scope family), this test FAILS: the redeemed token
+// ConfineToScope's email-scope family), this test FAILS: the redeemed token
 // carries no "acme-admin" role because email_verified never survived the
 // session token's projection into the auth code's IDPClaims snapshot.
 func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testing.T) {
@@ -505,7 +505,7 @@ func TestAuthorizeAndRedeem_EmailRoleBinding_SurvivesSessionProjection(t *testin
 
 	// Step 1: a REAL OIDC login mints the session access token exactly as
 	// production does -- ExchangeToken -> SignIdentity -> sign.Project /
-	// confineByScope. Role resolution inside ExchangeToken itself reads the
+	// ConfineToScope. Role resolution inside ExchangeToken itself reads the
 	// RAW (pre-projection) id_token claims, so this step alone would already
 	// grant the role; the defect is downstream, in what the MINTED token
 	// carries forward.

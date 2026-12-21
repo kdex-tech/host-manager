@@ -209,11 +209,9 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 		// scope grants that family, so a client the user did not grant
 		// `email` or `profile` cannot get them back from the backend, in
 		// whoami or in a FAT. A scope-less client_credentials token (all)
-		// signed unconfined, and a Client takes no Lookup anyway.
-		if !scope.all {
-			backend = consentedBackendClaims(backend, scope.scopes)
-		}
-		mergeBackendClaims(jwt.MapClaims(ac), backend)
+		// signed unconfined, and a Client takes no Lookup anyway. The rule
+		// is consentedBackendClaims, shared with token exchange.
+		mergeBackendClaims(jwt.MapClaims(ac), consentedBackendClaims(backend, ac))
 	}
 }
 
@@ -327,7 +325,7 @@ var allGrants = grantScope{all: true}
 // client_credentials token minted with no scope acts with both families, as
 // its mint defaulted to; any other token without one acts with neither.
 func jwtGrantScope(ac AuthContext) grantScope {
-	if _, scoped := ac["scope"]; !scoped {
+	if _, scoped := ac[ClaimScope]; !scoped {
 		if _, ok := ac.ClientCredentialsSubject(); ok {
 			return allGrants
 		}
@@ -360,7 +358,7 @@ var patMintScopes = []string{"roles", "entitlements", "email", "profile"}
 //     (jwtGrantScope) and is marked attenuated (refreshSessionGrants), so
 //     the mint's own entitlement check refuses it.
 func PATMintWithheldScope(ac AuthContext) (string, bool) {
-	if _, scoped := ac["scope"]; !scoped {
+	if _, scoped := ac[ClaimScope]; !scoped {
 		return "", false
 	}
 	if _, ok := ac.ClientCredentialsSubject(); ok {
@@ -375,17 +373,31 @@ func PATMintWithheldScope(ac AuthContext) (string, bool) {
 	return "", false
 }
 
-// consentedBackendClaims is backend without the OAuth scope-controlled
-// identity claims (the email and profile families) scopes does not grant,
-// confined as SignIdentity confines a token it signs (sign.ConfineToScope),
-// so a backend Lookup never hands a host JWT back an identity claim its
-// client was not consented (#334 item 8). Every other backend claim is
-// kept. It confines a copy: the resolve caches the backend map it returns,
-// and a PAT reads the same map unconfined.
-func consentedBackendClaims(backend jwt.MapClaims, scopes []string) jwt.MapClaims {
+// consentedBackendClaims is the one consent rule for backend Lookup claims
+// (#334 item 8): the backend claims a credential whose claims are token may
+// take. A token that carries a `scope` claim (ClaimScope: a host JWT, or a
+// FAT minted for one) acts under its OAuth consent, so backend loses the
+// scope-controlled identity families (email, profile) that scope does not
+// grant, confined as SignIdentity confines a token it signs
+// (sign.ConfineToScope); every other backend claim is kept. A token without
+// one takes backend unconfined: a PAT (scp, no OAuth consent), its FAT, and
+// a scope-less client_credentials token (which takes no Lookup anyway). A
+// scope-less user host JWT never gets here: it acts with no grants
+// (jwtGrantScope), so refreshSessionGrants merges nothing for it, and the
+// FAT minted for it is attenuated, so token exchange refuses it.
+//
+// Both merge sites decide through it: refreshSessionGrants (the proxy) and
+// ExchangeForSubject (token exchange). It confines a copy: the resolve
+// caches the backend map it returns, and a PAT reads the same map
+// unconfined.
+func consentedBackendClaims(backend jwt.MapClaims, token AuthContext) jwt.MapClaims {
 	if backend == nil {
 		return nil
 	}
+	if _, scoped := token[ClaimScope]; !scoped {
+		return backend
+	}
+	scopes, _ := token.GetScopes()
 	confined := maps.Clone(backend)
 	sign.ConfineToScope(confined, scopes)
 	return confined
@@ -732,7 +744,7 @@ func clearGrants(ac AuthContext) {
 // It intentionally overlays ONLY the grant claims (sign.GrantClaims) — the
 // only claims the live resolve derives. The other scope-controlled families
 // (email, profile) stay exactly as the token carried them; those were
-// already scope-confined at mint by sign.confineByScope, so re-confining
+// already scope-confined at mint by sign.ConfineToScope, so re-confining
 // them here would be redundant. The overlay, clearGrants and the signer's
 // grant strip share sign.GrantClaims, so a new grant family is added there
 // once (#313 DRY-5).

@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -160,4 +162,51 @@ func TestBackendClaimsHonourConsentedScope_PATUnconfined(t *testing.T) {
 	for _, claim := range consentIdentityClaims {
 		assert.Contains(t, ac, claim)
 	}
+}
+
+// consentedBackendClaims is the one consent rule both merge sites use: a
+// token with a `scope` confines a copy of the backend claims, one without
+// takes them as they are, and the shared map is never mutated.
+func TestConsentedBackendClaims_OneRule(t *testing.T) {
+	backend := jwt.MapClaims{"department": "eng", "email": "a@b.c", "name": "A"}
+
+	scoped := consentedBackendClaims(backend, AuthContext{ClaimScope: "openid entitlements"})
+	assert.Equal(t, jwt.MapClaims{"department": "eng"}, scoped)
+	assert.Len(t, backend, 3, "the cached backend map is not mutated")
+
+	assert.Equal(t, backend, consentedBackendClaims(backend, AuthContext{ClaimScp: "read"}),
+		"a PAT (scp, no scope) takes them unconfined")
+	assert.Equal(t, backend, consentedBackendClaims(backend, AuthContext{ClaimScope: "email profile"}))
+	assert.Nil(t, consentedBackendClaims(nil, AuthContext{ClaimScope: "openid"}))
+}
+
+// Exchange leaves a scope-less subject_token's backend claims unconfined on
+// one invariant: a user FAT without `scope` can only come from a PAT. A
+// scope-less user host JWT acts with no grants and is marked attenuated at
+// the gate, so the FAT minted for it carries the marker and no scope, and
+// token exchange refuses it before any backend claim is merged (quad N1).
+func TestBackendClaimsConsent_ScopelessUserJWTNeverReachesTheExchangeMerge(t *testing.T) {
+	f := newLiveGrantsFixture(t)
+	f.p.roles, f.p.grants = []string{"member"}, []string{"vector_stores:joined:read"}
+	token, err := f.cfg.Signer.Sign(jwt.MapClaims{"sub": "alice", ClaimSubjectKind: string(v1alpha1.SubjectKindUser)})
+	require.NoError(t, err)
+	r := httptest.NewRequest(http.MethodGet, "/-/state", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	ac := f.serve(t, r)
+	require.NotNil(t, ac)
+	assert.True(t, ac.IsAttenuated(), "a scope-less user host JWT is attenuated")
+	assert.Empty(t, ac["entitlements"], "and acts with no grants")
+
+	fat, err := f.cfg.Signer.Project(jwt.MapClaims(ac))
+	require.NoError(t, err)
+	assert.Equal(t, true, fat[ClaimAttenuated], "the FAT minted for it carries the marker")
+	assert.NotContains(t, fat, ClaimScope)
+
+	o := newTestOAuth2(t)
+	cs := *o.testKey(t)
+	ts, err := o.AuthExchanger.ExchangeSubjectToken(
+		signRawFAT(t, cs, jwt.MapClaims{ClaimSubjectKind: string(v1alpha1.SubjectKindUser), ClaimAttenuated: true}),
+		permitAll("https://fn-b.ns.svc.cluster.local"))
+	require.Error(t, err, "token exchange refuses it")
+	assert.Empty(t, ts.AccessToken)
 }

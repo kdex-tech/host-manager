@@ -68,7 +68,7 @@ func TestWhoamiFromAuthContext_ProjectsTheContext(t *testing.T) {
 
 // TestWhoamiFromAuthContext_OmitsAbsentProfileFields pins the "if present"
 // rule, which is not cosmetic: name/given_name/family_name/email are
-// scope-gated by confineByScope, so an OAuth2 caller whose token lacks
+// scope-gated by sign.ConfineToScope, so an OAuth2 caller whose token lacks
 // profile/email simply does not carry them. Reporting them anyway would mean
 // re-resolving server-side and handing back profile data the credential was
 // deliberately not granted.
@@ -200,7 +200,7 @@ func TestSpliceIncludesWhoamiDescriptor(t *testing.T) {
 // contract: profile fields are reported ONLY when the presented credential
 // actually carries them.
 //
-// confineByScope deletes name/given_name/family_name/email at signing time when
+// sign.ConfineToScope deletes name/given_name/family_name/email at signing time when
 // the client was not granted profile/email. Re-resolving them from the identity
 // backend would hand a third-party client personal data the user deliberately
 // withheld when authorizing it — routing around the consent mechanism rather
@@ -480,7 +480,7 @@ func (resolvingIdentityProvider) ResolveClaims(string) jwt.MapClaims {
 // the context and was never the leak — writeWhoamiRPC's own resolution was.
 //
 // A client authorized with "openid entitlements" has had its profile/email
-// claims deleted by confineByScope. Resolving them back from the identity
+// claims deleted by sign.ConfineToScope. Resolving them back from the identity
 // backend hands that client personal data the user withheld when authorizing
 // it, defeating the consent mechanism rather than honouring it.
 func TestReverseProxy_WhoamiDoesNotResolvePIIBehindTheScope(t *testing.T) {

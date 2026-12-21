@@ -169,7 +169,9 @@ another function, if the caller holds that function's grant. The target
 - `tokenExchange: {}` or `from: []`: no function may;
 - `from: [fn-a, fn-b]`: only those `KDexFunction`s, in the target's
   namespace, may. A listed name that does not exist or is not Ready admits
-  nothing.
+  nothing: while a listed function rebuilds or rolls out, exchanges from
+  its still-valid FATs are refused until it is Ready again (the allowlist
+  fails closed).
 
 The host knows the calling function only by its FAT's audience. Functions
 served by one backend Service share that audience, so listing one of them
@@ -177,7 +179,10 @@ admits every function on that backend. A refused exchange gets the same
 `400 invalid_target` answer as an unknown resource or a missing grant, and
 is logged at V(1) with the source audience and the target. `tokenExchange`
 governs token exchange only: `client_credentials` tokens for a function are
-bounded by each client's allowed resources.
+bounded by each client's allowed resources. Every token exchange is decided
+in one place (`Exchanger.ExchangeForSubject`): the `from` allowlist, the
+grant check and the backend-claim consent rule, so no exchange path skips
+any of them.
 
 ## Per-function ingress NetworkPolicy (off by default)
 
