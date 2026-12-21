@@ -136,6 +136,18 @@ from the request's one live grant resolve (no second Lookup), never
 overwrite a claim the token carries, and reach a function access token only
 through an allowlisted claim or a mapping rule.
 
+A token's OAuth consent still holds: a backend claim in a scope-controlled
+identity family (`email`, `email_verified`; the `profile` family such as
+`name`, `given_name`, `family_name`, `picture`) reaches a JWT or cookie
+caller's context, and so `whoami` and any function access token minted for
+it, only when the token's `scope` grants `email` or `profile` respectively,
+the same confinement the host applies when it signs the token. A token
+exchange from a function access token minted for such a JWT is confined by
+the same scope. Every other backend claim (the data claims function rules
+read, such as `department`) is unaffected. An API token (PAT) is the user's
+own credential, not an OAuth delegation, so it gets the backend's identity
+claims unconfined.
+
 ## Token exchange: which functions may exchange into a function
 
 A function holding a caller's function access token (FAT) may trade it at

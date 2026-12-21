@@ -203,6 +203,16 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 		// condition the mint merges them on. mergeBackendClaims never
 		// overwrites a claim the token carries nor sets a reserved one, and
 		// a FAT signed from ac carries only allowlisted and mapped claims.
+		//
+		// The token's scope confines them as it confined the token at
+		// signing: a backend email or profile claim merges only where the
+		// scope grants that family, so a client the user did not grant
+		// `email` or `profile` cannot get them back from the backend, in
+		// whoami or in a FAT. A scope-less client_credentials token (all)
+		// signed unconfined, and a Client takes no Lookup anyway.
+		if !scope.all {
+			backend = consentedBackendClaims(backend, scope.scopes)
+		}
 		mergeBackendClaims(jwt.MapClaims(ac), backend)
 	}
 }
@@ -329,6 +339,22 @@ func jwtGrantScope(ac AuthContext) grantScope {
 // allows reports whether the scope lets a credential act with claim.
 func (s grantScope) allows(claim string) bool {
 	return s.all || slices.Contains(s.scopes, claim)
+}
+
+// consentedBackendClaims is backend without the OAuth scope-controlled
+// identity claims (the email and profile families) scopes does not grant,
+// confined as SignIdentity confines a token it signs (sign.ConfineToScope),
+// so a backend Lookup never hands a host JWT back an identity claim its
+// client was not consented (#334 item 8). Every other backend claim is
+// kept. It confines a copy: the resolve caches the backend map it returns,
+// and a PAT reads the same map unconfined.
+func consentedBackendClaims(backend jwt.MapClaims, scopes []string) jwt.MapClaims {
+	if backend == nil {
+		return nil
+	}
+	confined := maps.Clone(backend)
+	sign.ConfineToScope(confined, scopes)
+	return confined
 }
 
 // resolveLiveGrants resolves bs's roles/entitlements against live membership

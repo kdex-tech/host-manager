@@ -786,6 +786,16 @@ func (e *Exchanger) ExchangeForSubject(subject ExchangeSubject, target ExchangeT
 			signingContext[claim] = v
 		}
 	}
+	// A subject_token that carries a scope (a FAT minted for a host JWT)
+	// acts under that JWT's consent, so the backend's email and profile
+	// claims are confined by it as at the proxy (refreshSessionGrants): a
+	// hop through a function never gets a claim the user's consent withheld
+	// (#334 item 8). One without a scope (a PAT's FAT: scp, no OAuth
+	// consent) takes them unconfined, as the PAT does.
+	if _, scoped := subject.claims["scope"]; scoped {
+		scopes, _ := AuthContext(subject.claims).GetScopes()
+		backend = consentedBackendClaims(backend, scopes)
+	}
 	// Fold in the data-driven backend claims (guarded: skips reservedMintClaims,
 	// never overwrites an existing key); the signer's Project then runs the
 	// ClaimMappings mapper over the enriched context.

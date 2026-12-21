@@ -650,10 +650,22 @@ func (s *Signer) signWithoutGrants(projected jwt.MapClaims) (string, error) {
 	return s.SignProjected(projected)
 }
 
+// ConfineToScope deletes from claims the OAuth scope-controlled identity
+// claim families grantedScopes does not grant, exactly as SignIdentity
+// confines a token it signs (confineByScope): one family table, so a claim
+// the signer withholds for want of consent is withheld wherever else the
+// host merges one in. The host confines a subject's backend Lookup claims by
+// a host JWT's scope with it before merging them onto the request, so a
+// backend cannot hand a token back the email or profile claims its client
+// was not granted (#334 item 8).
+func ConfineToScope(claims jwt.MapClaims, grantedScopes []string) {
+	confineByScope(claims, grantedScopes)
+}
+
 // confineByScope deletes the OAuth scope-controlled identity claim families
 // not present in grantedScopes: email (emailClaims) and profile
 // (profileClaims). The grant families (roles, entitlements) are not its
-// concern: its one caller, SignIdentity, signs none of them
+// concern: SignIdentity signs none of them
 // (signWithoutGrants), and the live resolve narrows them by scope per
 // request (#313). The openid scope controls id_token issuance, not a claim
 // here; any non-standard claim the mapper produced passes through

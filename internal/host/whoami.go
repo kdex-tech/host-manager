@@ -182,7 +182,9 @@ func isWhoamiCall(req jsonRPCRequest) (json.RawMessage, bool) {
 // into the context it builds once the PAT's grants resolve (a User's PAT; a
 // Client takes no backend Lookup), so their profile
 // arrives populated by the time this runs. Only a scope-limited OAuth2
-// delegation is narrowed, which is the point.
+// delegation is narrowed, which is the point: a host JWT's backend Lookup
+// claims are merged confined by its scope (refreshSessionGrants, through
+// sign.ConfineToScope), so they never put a withheld family back either.
 //
 // The exchanger is passed IN rather than read off the handler: hh.authExchanger
 // is written under hh.mu by SetHost and read under RLock everywhere else, and
