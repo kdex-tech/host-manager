@@ -136,6 +136,27 @@ from the request's one live grant resolve (no second Lookup), never
 overwrite a claim the token carries, and reach a function access token only
 through an allowlisted claim or a mapping rule.
 
+## Token exchange: which functions may exchange into a function
+
+A function holding a caller's function access token (FAT) may trade it at
+`/-/token` (RFC 8693 token exchange, no client credentials) for a token to
+another function, if the caller holds that function's grant. The target
+`KDexFunction`'s `spec.tokenExchange` limits which functions may do so:
+
+- unset: any function may exchange into it (the default);
+- `tokenExchange: {}` or `from: []`: no function may;
+- `from: [fn-a, fn-b]`: only those `KDexFunction`s, in the target's
+  namespace, may. A listed name that does not exist or is not Ready admits
+  nothing.
+
+The host knows the calling function only by its FAT's audience. Functions
+served by one backend Service share that audience, so listing one of them
+admits every function on that backend. A refused exchange gets the same
+`400 invalid_target` answer as an unknown resource or a missing grant, and
+is logged at V(1) with the source audience and the target. `tokenExchange`
+governs token exchange only: `client_credentials` tokens for a function are
+bounded by each client's allowed resources.
+
 ## Auth Event Hooks (`http-event-hook` Secret)
 
 The host-manager can notify (advisory) or gate (enforcing) external HTTP

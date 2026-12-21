@@ -736,11 +736,21 @@ func priorActorChain(claims jwt.MapClaims) (map[string]any, error) {
 // VerifySubjectToken accepted, addressed to target: the subject's
 // re-resolved grants, checked against target's function grant, living
 // FunctionTokenTTL and never past the subject_token (ExchangeSubjectToken).
+//
+// A target whose tokenExchange.from does not admit the calling function
+// (ExchangeTarget.ExchangeFrom, matched on the subject_token's audience) is
+// refused with ErrTargetNotPermitted, the grant refusal, before the subject
+// is resolved (#334 item 6). The error names the source audience and the
+// target, for the token endpoint's V(1) line.
 func (e *Exchanger) ExchangeForSubject(subject ExchangeSubject, target ExchangeTarget) (TokenSet, error) {
 	if !subject.accepted || subject.sub == "" {
 		return TokenSet{}, fmt.Errorf("invalid subject_token: not accepted")
 	}
 	sub, kind, actorAud := subject.sub, subject.kind, subject.actorAud
+	if !target.admitsExchangeFrom(actorAud) {
+		return TokenSet{}, fmt.Errorf("%w: tokenExchange.from of %s does not admit the source %s",
+			ErrTargetNotPermitted, target.Audience, actorAud)
+	}
 	roles, ents, backend, rerr := e.subjectSigningContext(sub, subject.bindingSubject)
 	if rerr != nil {
 		return TokenSet{}, fmt.Errorf("%w: failed to resolve entitlements for %s: %v", ErrServerError, sub, rerr)

@@ -161,8 +161,9 @@ func ReservedClaims() []string {
 // request's own context: the gate drops it from every token it parses,
 // DropReservedClaims drops it from every claimMappings result, and the
 // backend merge skips it, so neither a token, a rule nor a Lookup can set or
-// clear it. It is not one of kdex-crds' ReservedClaimTargets, as it is never
-// a claim a token carries: it is the host's own, per request.
+// clear it. It is never a claim a token carries: it is the host's own, per
+// request. kdex-crds lists it among ReservedClaimTargets (since v0.14.268),
+// so claimMappings admission refuses a rule targeting it as well.
 const ClaimGrantsWithheld = "kdx_grants_withheld"
 
 // ClaimAttenuated marks a FAT minted for a caller whose credential is
@@ -174,7 +175,8 @@ const ClaimGrantsWithheld = "kdx_grants_withheld"
 // the gate drops it from every token it parses, Project carries it into the
 // FAT, and DropReservedClaims drops it from every claimMappings result, so
 // neither a token, a rule nor a backend Lookup can set or clear it. Like
-// ClaimGrantsWithheld it is not one of kdex-crds' ReservedClaimTargets.
+// ClaimGrantsWithheld it is among kdex-crds' ReservedClaimTargets (since
+// v0.14.268), so claimMappings admission refuses a rule targeting it.
 const ClaimAttenuated = "kdx_attenuated"
 
 // hostMarkerClaims are the host's own per-request markers: reserved
@@ -205,9 +207,20 @@ func DropReservedClaims(mapped map[string]any) {
 }
 
 // droppedClaims are the claims no claimMappings rule may write: the
-// reserved claims and the host's markers. DropReservedClaims drops them and
-// ReservedTargets warns of a rule writing one, from this one list.
-var droppedClaims = slices.Concat(reservedClaims, hostMarkerClaims)
+// reserved claims and the host's markers, each once. DropReservedClaims
+// drops them and ReservedTargets warns of a rule writing one, from this one
+// list. kdex-crds' ReservedClaimTargets lists the markers too (since
+// v0.14.268, so admission refuses a rule writing one); they are added here
+// as well, so the host drops them whatever the crds list holds.
+var droppedClaims = func() []string {
+	out := slices.Clone(reservedClaims)
+	for _, marker := range hostMarkerClaims {
+		if !slices.Contains(out, marker) {
+			out = append(out, marker)
+		}
+	}
+	return out
+}()
 
 // DropForbiddenMapped deletes from a claimMappings result (mapped) every
 // claim no rule may write for the mapping's input: the reserved claims and

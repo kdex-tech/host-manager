@@ -104,6 +104,8 @@ type texE2EOptions struct {
 	clients      map[string]auth.AuthClient
 	hostMappings []dmapper.MappingRule
 	idp          auth.InternalIdentityProvider
+	// tokenExchangeB is function B's spec.tokenExchange (#334 item 6).
+	tokenExchangeB *kdexv1alpha1.KDexFunctionTokenExchange
 }
 
 func newTokenExchangeE2EMuxWith(t *testing.T, opts texE2EOptions) (mux http.Handler, functionA, functionB kdexv1alpha1.KDexFunction, fatSigner *sign.Signer, verifyKey crypto.Signer) {
@@ -132,6 +134,7 @@ func newTokenExchangeE2EMuxWith(t *testing.T, opts texE2EOptions) (mux http.Hand
 			URL:   "https://fn-b.ns.svc.cluster.local",
 		},
 	}
+	functionB.Spec.TokenExchange = opts.tokenExchangeB
 	internalFunction := kdexv1alpha1.KDexFunction{
 		ObjectMeta: metav1.ObjectMeta{Name: "fn-hidden"},
 		Spec:       kdexv1alpha1.KDexFunctionSpec{Internal: true, API: kdexv1alpha1.API{BasePath: texE2EInternalBasePath}},

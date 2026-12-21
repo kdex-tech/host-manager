@@ -13,6 +13,7 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -39,11 +40,29 @@ import (
 // token exchange never targets it (#332); client_credentials does, bounded
 // by each client's AllowedResources, as internal functions are what direct
 // service-to-service callers reach.
+//
+// ExchangeFrom is the target function's spec.tokenExchange.from, resolved by
+// the host to the FAT audiences of the functions it names: the sources whose
+// FATs token exchange may trade for a token to this target. Nil (no
+// tokenExchange) admits any source; non-nil admits only the audiences it
+// holds, so an empty one admits none. It governs token exchange only, never
+// client_credentials (#334 item 6).
 type ExchangeTarget struct {
-	Audience    string
-	Permits     func(entitlements []string) (bool, error)
-	ClaimMapper *dmapper.Mapper
-	Internal    bool
+	Audience     string
+	Permits      func(entitlements []string) (bool, error)
+	ClaimMapper  *dmapper.Mapper
+	Internal     bool
+	ExchangeFrom []string
+}
+
+// admitsExchangeFrom reports whether target admits a token exchange whose
+// subject_token is addressed to sourceAud (the calling function's FAT
+// audience). See ExchangeTarget.ExchangeFrom.
+func (target ExchangeTarget) admitsExchangeFrom(sourceAud string) bool {
+	if target.ExchangeFrom == nil {
+		return true
+	}
+	return sourceAud != "" && slices.Contains(target.ExchangeFrom, sourceAud)
 }
 
 // ErrTargetNotPermitted refuses a mint whose entitlements do not pass the

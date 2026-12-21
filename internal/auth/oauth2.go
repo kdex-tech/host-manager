@@ -817,9 +817,10 @@ type TokenResponse struct {
 // The subject_token is checked before the resource is looked up, so a
 // caller without a valid one gets the same status and body whatever it
 // names, and cannot probe which functions exist (#332). Past that, an
-// unknown resource and one whose grant the subject lacks get the same
-// status and body too. The timing is not the same: a refused grant check
-// costs a grant resolve that an unknown resource does not.
+// unknown resource, one whose grant the subject lacks, and one whose
+// tokenExchange.from does not admit the calling function (#334) get the
+// same status and body too. The timing is not the same: a refused grant
+// check costs a grant resolve that the others do not.
 func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) (string, error) {
 	subjectToken := r.FormValue("subject_token")
 	subjectTokenType := r.FormValue("subject_token_type")
@@ -860,8 +861,10 @@ func (o *OAuth2) handleTokenExchange(w http.ResponseWriter, r *http.Request) (st
 
 	ts, err := o.AuthExchanger.ExchangeForSubject(subject, target)
 	if err != nil {
-		// A target whose grant the subject lacks is answered with the
-		// unknown-resource status and body above (#332).
+		// A target whose grant the subject lacks, or whose
+		// tokenExchange.from does not admit the calling function (#334),
+		// is answered with the unknown-resource status and body above
+		// (#332).
 		if errors.Is(err, ErrTargetNotPermitted) {
 			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidTarget, unknownResourceDescription)
 			return subject.Subject(), fmt.Errorf("resource %q not permitted for subject: %w", resource, err)

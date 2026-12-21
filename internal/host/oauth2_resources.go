@@ -16,6 +16,7 @@ import (
 
 	"github.com/kdex-tech/dmapper"
 	"github.com/kdex-tech/host-manager/internal/auth"
+	"k8s.io/apimachinery/pkg/types"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 )
 
@@ -192,6 +193,18 @@ func (hh *HostHandler) functionTargets() map[string]auth.ExchangeTarget {
 	if hh.authConfig != nil {
 		hostRules = hh.authConfig.ClaimMappings
 	}
+	// The FAT audience of each Ready function, by namespace and name, for
+	// resolving a target's tokenExchange.from (exchangeFromAudiences).
+	readyAudiences := map[types.NamespacedName]string{}
+	for i := range hh.functions {
+		fn := &hh.functions[i]
+		if fn.Status.State != kdexv1alpha1.KDexFunctionStateReady {
+			continue
+		}
+		if aud := fatAudienceFor(fn); aud != "" {
+			readyAudiences[types.NamespacedName{Namespace: fn.Namespace, Name: fn.Name}] = aud
+		}
+	}
 	for i := range hh.functions {
 		fn := &hh.functions[i]
 		if fn.Status.State != kdexv1alpha1.KDexFunctionStateReady {
@@ -201,7 +214,11 @@ func (hh *HostHandler) functionTargets() map[string]auth.ExchangeTarget {
 		if aud == "" {
 			continue
 		}
-		target := auth.ExchangeTarget{Audience: aud, Internal: fn.Spec.Internal}
+		target := auth.ExchangeTarget{
+			Audience:     aud,
+			Internal:     fn.Spec.Internal,
+			ExchangeFrom: exchangeFromAudiences(fn, readyAudiences),
+		}
 		// The mapper the proxy gates fn's callers on and signs its FAT
 		// through: a mint for fn checks and signs the same claims (#332).
 		// One that does not build refuses every mint (a nil Permits), as
@@ -220,6 +237,33 @@ func (hh *HostHandler) functionTargets() map[string]auth.ExchangeTarget {
 				continue
 			}
 			out[key] = target
+		}
+	}
+	return out
+}
+
+// exchangeFromAudiences resolves fn's spec.tokenExchange.from to the FAT
+// audiences of the functions it names, in fn's namespace, from
+// readyAudiences (each Ready function's fatAudienceFor): the sources token
+// exchange admits into fn (auth.ExchangeTarget.ExchangeFrom, #334 item 6).
+// No tokenExchange is nil, admitting any source. A tokenExchange with no
+// from is an empty, non-nil list, admitting none. A listed name that does
+// not exist or is not Ready contributes nothing.
+//
+// The source of an exchange is known only by its FAT's audience, and
+// Service-backed functions on one backend share one (fatAudienceFor), so
+// listing one such function admits every sibling on that backend, as the
+// CRD's description says.
+func exchangeFromAudiences(fn *kdexv1alpha1.KDexFunction, readyAudiences map[types.NamespacedName]string) []string {
+	te := fn.Spec.TokenExchange
+	if te == nil {
+		return nil
+	}
+	out := make([]string, 0, len(te.From))
+	for _, name := range te.From {
+		aud, ok := readyAudiences[types.NamespacedName{Namespace: fn.Namespace, Name: name}]
+		if ok && !slices.Contains(out, aud) {
+			out = append(out, aud)
 		}
 	}
 	return out
