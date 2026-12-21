@@ -121,6 +121,8 @@ func main() {
 	var tlsOpts []func(*tls.Config)
 	var webhookCertKey, webhookCertName, webhookCertPath string
 	var referenceNamespacesFlag string
+	var functionNetworkPolicy bool
+	var functionNetworkPolicyNamespaces, functionNetworkPolicyPorts string
 
 	flag.StringVar(&cacheAddr, "cache-address", os.Getenv("CACHE_ADDRESS"), "The address of the Redis/Valkey cache. "+
 		"Or set CACHE_ADDRESS env var.")
@@ -188,6 +190,22 @@ func main() {
 			"from one client do not race (RFC 9700 4.14). Exactly one rotation still occurs; "+
 			"losers replay the winner's pair. 0 restores strict single-winner rotation. "+
 			"Clamped to at most 1m: a longer window turns single-use rotation into replay.")
+
+	flag.BoolVar(&functionNetworkPolicy, "function-network-policy", false,
+		"If set, each Knative-served KDexFunction gets an ingress NetworkPolicy admitting only "+
+			"--function-network-policy-namespaces on --function-network-policy-ports, so its pods "+
+			"refuse direct calls from anywhere else. Unset deletes the ones an earlier run wrote. "+
+			"Service-backed functions never get one. See kdex-tech/host-manager#333.")
+	flag.StringVar(&functionNetworkPolicyNamespaces, "function-network-policy-namespaces",
+		controller.DefaultFunctionNetworkPolicyNamespaces,
+		"Comma-separated namespaces a function's NetworkPolicy admits: Knative serving's (the "+
+			"activator and autoscaler) and the ingress controller's. Leaving the ingress one out "+
+			"fails requests under load, when the activator steps out of the path.")
+	flag.StringVar(&functionNetworkPolicyPorts, "function-network-policy-ports",
+		controller.DefaultFunctionNetworkPolicyPorts,
+		"Comma-separated TCP ports a function's NetworkPolicy admits: queue-proxy's 8012, 8013 "+
+			"(h2c) and 8112 (internal TLS), and 9090/9091 (metrics). 8080, the user container's, "+
+			"is refused: it bypasses queue-proxy.")
 
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
@@ -274,6 +292,16 @@ func main() {
 	if !host.PageDenialMode(pageDenialMode).IsValid() {
 		setupLog.Error(nil, "invalid --page-denial-mode; refusing to start",
 			"value", pageDenialMode, "valid", host.PageDenialModes)
+		os.Exit(1)
+	}
+
+	// The per-function NetworkPolicy setting (#333). A bad namespace or port
+	// refuses to start, even when the setting is off, so it cannot surface
+	// first as a black-holed function the day someone turns it on.
+	functionNetworkPolicyConfig, err := controller.ParseFunctionNetworkPolicy(
+		functionNetworkPolicy, functionNetworkPolicyNamespaces, functionNetworkPolicyPorts)
+	if err != nil {
+		setupLog.Error(err, "invalid function network policy flags; refusing to start")
 		os.Exit(1)
 	}
 
@@ -480,6 +508,8 @@ func main() {
 		HostHandler:         hostHandler,
 		RequeueDelay:        requeueDelay,
 		Scheme:              mgr.GetScheme(),
+
+		FunctionNetworkPolicy: functionNetworkPolicyConfig,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KDexFunction")
 		os.Exit(1)

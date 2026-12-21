@@ -99,6 +99,10 @@ type KDexFunctionReconciler struct {
 	RequeueDelay        time.Duration
 	Scheme              *runtime.Scheme
 
+	// FunctionNetworkPolicy is the per-function ingress NetworkPolicy
+	// setting (#333); the zero value is off.
+	FunctionNetworkPolicy FunctionNetworkPolicy
+
 	// statusWrites is the last status this reconciler wrote to each
 	// function; see writeStatusIfChanged (#327).
 	statusWrites lastStatusWrites[kdexv1alpha1.KDexFunctionStatus]
@@ -148,6 +152,12 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	if function.Status.Attributes == nil {
 		function.Status.Attributes = make(map[string]string)
+	}
+
+	// The function's ingress NetworkPolicy, when the setting is on: one for
+	// a Knative-served function, none for a service-backed one (#333).
+	if err := r.reconcileFunctionNetworkPolicy(ctx, &function); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Dispatch by backend type. Service-backed functions bypass the FaaS
@@ -543,6 +553,11 @@ func (r *KDexFunctionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&kdexv1alpha1.KDexFunction{}).
 		Owns(&batchv1.Job{}).
 		Owns(&batchv1.CronJob{})
+
+	builder, err := r.setupFunctionNetworkPolicies(mgr, builder)
+	if err != nil {
+		return err
+	}
 
 	ok, err := CRDExists(mgr, internal.KPackImageGVK)
 	if err != nil {

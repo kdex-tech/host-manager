@@ -43,6 +43,8 @@ package controller
 // +kubebuilder:rbac:groups=kdex.dev,resources=kdexthemes,verbs=get;list;watch,namespace=host-namespace
 // +kubebuilder:rbac:groups=kpack.io,resources=images,verbs=get;list;watch;create;patch;delete,namespace=host-namespace
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update,namespace=host-namespace
+// The per-function ingress NetworkPolicies of Knative-served functions (#333).
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete,namespace=host-namespace
 
 // Cluster-scoped reads. controller-gen emits these into a ClusterRole in
 // config/rbac/role.yaml, which nothing deploys: they declare what host-manager

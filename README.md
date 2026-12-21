@@ -157,6 +157,28 @@ is logged at V(1) with the source audience and the target. `tokenExchange`
 governs token exchange only: `client_credentials` tokens for a function are
 bounded by each client's allowed resources.
 
+## Per-function ingress NetworkPolicy (off by default)
+
+With `--function-network-policy` (chart value
+`functionNetworkPolicy.enabled: true`), each Knative-served `KDexFunction`
+(no `spec.backend`) gets a NetworkPolicy, `<function>-ingress`, controlled
+by the function and labelled `kdex.dev/managed-network-policy: "true"`. It
+selects the function's pods (`kdex.dev/function: <name>`) and admits ingress
+only from the namespaces in `--function-network-policy-namespaces`
+(`functionNetworkPolicy.namespaces`, default `knative-serving,traefik`) on
+the TCP ports in `--function-network-policy-ports`
+(`functionNetworkPolicy.ports`, default `8012,8013,8112,9090,9091`). Port
+8080, the user container's, is refused at startup: it bypasses queue-proxy.
+Both namespaces are needed: the activator carries cold and low-traffic
+requests, the ingress controller carries the rest under load.
+
+Service-backed functions never get a policy, and a function that becomes
+service-backed loses its own. Turning the setting off deletes the policies
+an earlier run wrote, at startup. NetworkPolicies are additive, so a broader
+allow already in the namespace still admits what this policy does not, and
+a caller that reaches the ingress controller can still name a function by
+its Knative host; the token layer covers that path.
+
 ## Auth Event Hooks (`http-event-hook` Secret)
 
 The host-manager can notify (advisory) or gate (enforcing) external HTTP

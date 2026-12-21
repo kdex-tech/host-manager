@@ -104,6 +104,27 @@ server:
 auth:
   refreshGraceWindow: 10s
 
+# A per-function ingress NetworkPolicy for every Knative-served KDexFunction
+# (kdex-tech/host-manager#333): its pods then accept traffic only from the
+# listed namespaces on the listed TCP ports, so a direct call to a function
+# pod from anywhere else is refused where the cluster enforces
+# NetworkPolicy. Service-backed functions never get one. Off by default;
+# turning it off deletes the policies an earlier run wrote.
+#   enabled: true renders --function-network-policy.
+#   namespaces: Knative serving's (activator, autoscaler) and the ingress
+#     controller's. Leave the ingress one out and requests fail under load,
+#     when the activator steps out of the path. Empty keeps the binary
+#     default (knative-serving, traefik).
+#   ports: queue-proxy's 8012, 8013 (h2c) and 8112 (internal TLS), and
+#     9090/9091 (metrics). 8080, the user container's, is refused. Empty
+#     keeps the binary default (8012, 8013, 8112, 9090, 9091).
+# NetworkPolicies are additive: a broader allow in the namespace still
+# admits what this one does not.
+functionNetworkPolicy:
+  enabled: false
+  namespaces: []
+  ports: []
+
 fullnameOverride: ""
 
 image:
