@@ -485,7 +485,11 @@ func decodeRefreshTokenClaims(raw string) (RefreshTokenClaims, bool) {
 // host -- but its signature, issuer and expiry are. The minted token carries
 // the subject's re-resolved entitlements (never the subject_token's), so the
 // target function's own entitlement checks remain authoritative. An `act` claim
-// records the calling function (the subject_token's audience) for audit.
+// records the calling function (the subject_token's audience) for audit, with
+// the subject_token's own `act` nested beneath it (RFC 8693 §4.1), so a chain
+// of exchanges keeps every function in it. A subject_token whose chain is
+// already maxActorChainDepth deep, or whose `act` is malformed, is refused as
+// an invalid subject_token (#334).
 //
 // The re-resolved entitlements must pass the target's function grant
 // (target.Permits), the check the proxy runs before it mints a FAT for that
@@ -507,6 +511,15 @@ func (e *Exchanger) ExchangeSubjectToken(subjectToken string, target ExchangeTar
 	return e.ExchangeForSubject(subject, target)
 }
 
+// maxActorChainDepth bounds the act chain a token exchange mints (RFC 8693
+// §4.1): the calling function plus the actors nested beneath it. Each hop
+// adds one level and the whole chain rides in every token, so an unbounded
+// chain would grow the token without limit. A subject_token whose chain is
+// already this deep (so the exchanged token's would be deeper) is refused as
+// an invalid subject_token. Four covers every real delegation path, which is
+// one hop today. See kdex-tech/host-manager#334.
+const maxActorChainDepth = 4
+
 // ExchangeSubject is a subject_token VerifySubjectToken checked: what
 // ExchangeForSubject needs to mint for it. Only VerifySubjectToken makes
 // one, and only one it accepted (a nil error) can be minted for; a refused
@@ -518,8 +531,11 @@ type ExchangeSubject struct {
 	kind           kdexv1alpha1.SubjectKind
 	bindingSubject BindingSubject
 	actorAud       string
-	expiresAt      time.Time
-	accepted       bool
+	// priorActors is the subject_token's own act chain (priorActorChain),
+	// nil when it has none: the exchanged token nests it beneath actorAud.
+	priorActors map[string]any
+	expiresAt   time.Time
+	accepted    bool
 }
 
 // Subject is the subject_token's verified subject, for logs; empty when the
@@ -528,10 +544,11 @@ func (s ExchangeSubject) Subject() string { return s.sub }
 
 // VerifySubjectToken runs every check on a token-exchange subject_token that
 // does not depend on the target: signature, issuer and expiry; that it is a
-// genuine, unattenuated FAT; the subject-kind veto (#255); the subject's
-// revocation cutoff (#257); and the binding subject the exchange resolves
-// on. A refusal is an "invalid subject_token" error, and a fault on this
-// host's side is ErrServerError.
+// genuine, unattenuated FAT; that its own actor chain is well formed and
+// short enough to extend (priorActorChain, #334); the subject-kind veto
+// (#255); the subject's revocation cutoff (#257); and the binding subject the
+// exchange resolves on. A refusal is an "invalid subject_token" error, and a
+// fault on this host's side is ErrServerError.
 func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string) (ExchangeSubject, error) {
 	if e == nil || !e.config.IsAuthEnabled() {
 		return ExchangeSubject{}, fmt.Errorf("%w: auth not enabled", ErrServerError)
@@ -613,6 +630,14 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 	if len(auds) > 0 {
 		actorAud = auds[0]
 	}
+	// The actors the calling function acted for, which the exchanged token
+	// nests beneath it (#334). They come only from this token's verified
+	// claims, which only the mint sets (act is reserved), never from the
+	// request.
+	priorActors, err := priorActorChain(claims)
+	if err != nil {
+		return refused, fmt.Errorf("invalid subject_token: %w", err)
+	}
 
 	// Resolve the SAME grants a normal FAT mint carries -- static
 	// role roles/entitlements PLUS the data-driven backend Lookup claims -- so a
@@ -656,9 +681,53 @@ func (e *Exchanger) VerifySubjectToken(ctx context.Context, subjectToken string)
 		kind:           kind,
 		bindingSubject: bs,
 		actorAud:       actorAud,
+		priorActors:    priorActors,
 		expiresAt:      exp.Time,
 		accepted:       true,
 	}, nil
+}
+
+// priorActorChain reads a verified subject_token's own act claim: the chain
+// of functions that exchanged their way to it, the most recent outermost
+// (RFC 8693 §4.1). It returns nil when the token has none (a proxy FAT), and
+// an error when the chain is not a nest of objects that each name an actor
+// in a non-empty string sub, or is already maxActorChainDepth deep, so the
+// exchanged token's would be deeper. Only the mint sets act, so a malformed
+// one is refused rather than dropped or repaired. The chain is rebuilt from
+// each actor's sub alone, which is all the mint ever writes, and the walk
+// stops at the cap, so a hostile token cannot make it long.
+func priorActorChain(claims jwt.MapClaims) (map[string]any, error) {
+	raw, present := claims["act"]
+	if !present {
+		return nil, nil
+	}
+	var actors []string
+	for {
+		if len(actors) >= maxActorChainDepth-1 {
+			return nil, fmt.Errorf("its actor chain is deeper than %d, the most an exchange may extend", maxActorChainDepth-1)
+		}
+		link, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("its act claim is not an actor object")
+		}
+		sub, _ := link["sub"].(string)
+		if sub == "" {
+			return nil, fmt.Errorf("its act claim names no actor")
+		}
+		actors = append(actors, sub)
+		if raw, present = link["act"]; !present {
+			break
+		}
+	}
+	var chain map[string]any
+	for _, sub := range slices.Backward(actors) {
+		link := map[string]any{"sub": sub}
+		if chain != nil {
+			link["act"] = chain
+		}
+		chain = link
+	}
+	return chain, nil
 }
 
 // ExchangeForSubject mints the token-exchange token for a subject_token
@@ -682,7 +751,13 @@ func (e *Exchanger) ExchangeForSubject(subject ExchangeSubject, target ExchangeT
 		ClaimSubjectKind: string(kind),
 	}
 	if actorAud != "" {
-		signingContext["act"] = map[string]any{"sub": actorAud}
+		// The calling function acts for the subject, and for whatever
+		// actors its subject_token names (RFC 8693 §4.1, #334).
+		act := map[string]any{"sub": actorAud}
+		if subject.priorActors != nil {
+			act["act"] = subject.priorActors
+		}
+		signingContext["act"] = act
 	}
 	// The exchanged token is the same caller's, so it names the client the
 	// subject_token was issued to (#295). The subject_token's signature is
