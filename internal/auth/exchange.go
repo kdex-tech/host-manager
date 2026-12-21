@@ -2313,6 +2313,11 @@ func (e *Exchanger) findInternalWithSource(subject, password string) (jwt.MapCla
 // login the gate already allowed. First-time provisioning (the issue's case) is
 // unaffected by the 60s cache; re-provisioning an existing subject within that
 // window lags to the next refresh, matching existing resolve semantics.
+//
+// User-only: both callers are user login gates. It does not ask
+// takesBackendLookup, so a caller whose subject may be a Client must not use
+// it -- a Client's mint waiting on the Lookup backend is the eum reentrancy
+// 0.40.5 removed.
 func (e *Exchanger) enrichAfterGate(signingContext jwt.MapClaims, subject string) {
 	if e == nil || subject == "" || !e.eventDispatcher.HasEnforcingLogin() {
 		return

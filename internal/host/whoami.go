@@ -179,7 +179,8 @@ func isWhoamiCall(req jsonRPCRequest) (json.RawMessage, bool) {
 // it.
 //
 // This costs PAT callers nothing: PATAuthContext merges ResolveSubjectClaims
-// into the context it builds once the PAT's grants resolve, so their profile
+// into the context it builds once the PAT's grants resolve (a User's PAT; a
+// Client takes no backend Lookup), so their profile
 // arrives populated by the time this runs. Only a scope-limited OAuth2
 // delegation is narrowed, which is the point.
 //
