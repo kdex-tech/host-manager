@@ -46,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 	"kdex.dev/crds/configuration"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -103,6 +104,10 @@ type KDexFunctionReconciler struct {
 	// setting (#333); the zero value is off.
 	FunctionNetworkPolicy FunctionNetworkPolicy
 
+	// Recorder records the function's events (a NetworkPolicy failure,
+	// #333). nil records none.
+	Recorder events.EventRecorder
+
 	// statusWrites is the last status this reconciler wrote to each
 	// function; see writeStatusIfChanged (#327).
 	statusWrites lastStatusWrites[kdexv1alpha1.KDexFunctionStatus]
@@ -155,9 +160,20 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// The function's ingress NetworkPolicy, when the setting is on: one for
-	// a Knative-served function, none for a service-backed one (#333).
-	if err := r.reconcileFunctionNetworkPolicy(ctx, &function); err != nil {
-		return ctrl.Result{}, err
+	// a Knative-served function, none for a service-backed one (#333). A
+	// failure (a foreign <fn>-ingress policy, a Role that predates the
+	// grant, a GC race) does not stop the function's build and deploy: it
+	// is logged and recorded as a Warning event, the reconcile carries on,
+	// and the error is returned after dispatch, so it is retried. This
+	// defer runs after the status defer below, so the status written is the
+	// dispatch's own.
+	if npErr := r.reconcileFunctionNetworkPolicy(ctx, &function); npErr != nil {
+		r.recordNetworkPolicyFailure(ctx, &function, npErr)
+		defer func() {
+			if err == nil {
+				res, err = ctrl.Result{}, npErr
+			}
+		}()
 	}
 
 	// Dispatch by backend type. Service-backed functions bypass the FaaS

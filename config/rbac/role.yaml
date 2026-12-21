@@ -98,6 +98,13 @@ rules:
   - list
   - watch
 - apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - gateway.networking.k8s.io
   resources:
   - httproutes
@@ -216,6 +223,5 @@ rules:
   - delete
   - get
   - list
-  - patch
   - update
   - watch

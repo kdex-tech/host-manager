@@ -136,6 +136,23 @@ func functionNetworkPolicyName(fn *kdexv1alpha1.KDexFunction) string {
 // under the function's policy name but that this controller did not write.
 var errNetworkPolicyNotManaged = errors.New("a NetworkPolicy of that name exists and is not managed by host-manager")
 
+// reasonNetworkPolicyFailed is the reason of the Warning event a function
+// gets when its NetworkPolicy could not be reconciled.
+const reasonNetworkPolicyFailed = "NetworkPolicyFailed"
+
+// recordNetworkPolicyFailure logs err, the failure to reconcile fn's
+// NetworkPolicy, and records it on fn as a Warning event, so an operator
+// sees why the policy is missing while the function itself still builds
+// and deploys.
+func (r *KDexFunctionReconciler) recordNetworkPolicyFailure(ctx context.Context, fn *kdexv1alpha1.KDexFunction, err error) {
+	logf.FromContext(ctx).Error(err, "function network policy not reconciled; the function's own reconcile continues",
+		"networkPolicy", functionNetworkPolicyName(fn))
+	if r.Recorder != nil {
+		r.Recorder.Eventf(fn, nil, corev1.EventTypeWarning, reasonNetworkPolicyFailed, "ReconcileNetworkPolicy",
+			"function network policy %s not reconciled: %v", functionNetworkPolicyName(fn), err)
+	}
+}
+
 // reconcileFunctionNetworkPolicy brings fn's ingress NetworkPolicy in line
 // with the setting: when it is on, a Knative-served function (no
 // spec.backend) has one, controlled by fn (so the garbage collector removes

@@ -508,6 +508,7 @@ func main() {
 		HostHandler:         hostHandler,
 		RequeueDelay:        requeueDelay,
 		Scheme:              mgr.GetScheme(),
+		Recorder:            mgr.GetEventRecorder("kdexfunction"),
 
 		FunctionNetworkPolicy: functionNetworkPolicyConfig,
 	}).SetupWithManager(mgr); err != nil {
@@ -658,7 +659,7 @@ func hostCacheOptions(hostNamespace string, referenceable []string, mapper meta.
 	hostOnlyKinds := []client.Object{
 		&corev1.Secret{}, &corev1.ConfigMap{}, &corev1.Pod{}, &corev1.ServiceAccount{},
 		&corev1.PersistentVolumeClaim{}, &batchv1.Job{}, &batchv1.CronJob{}, &appsv1.Deployment{},
-		&networkingv1.Ingress{},
+		&networkingv1.Ingress{}, &networkingv1.NetworkPolicy{},
 		// kdex.dev kinds no reference can name in another namespace: the
 		// internal kinds, pages and functions (hostRef and rewrite targets
 		// are same-namespace), and roles.

@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -221,5 +222,77 @@ var _ = Describe("KDexFunction NetworkPolicy (#333)", func() {
 		Expect(SweepFunctionNetworkPolicies(ctx, k8sClient, k8sClient, namespace)).To(Succeed())
 		expectNoPolicy(fn)
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unmanaged), &networkingv1.NetworkPolicy{})).To(Succeed())
+	})
+})
+
+// A NetworkPolicy failure (a foreign <fn>-ingress policy, a Role that
+// predates the grant, a GC race) must not stop the function's build and
+// deploy: Reconcile records it, carries on, and returns the error after
+// dispatch so it is retried (quad a2568a6..6f23c55, integrity should-fix 1).
+// It runs in a namespace of its own, which the suite's reconciler skips, so
+// only the reconciler under test writes the function's status.
+var _ = Describe("KDexFunction NetworkPolicy failure (#333)", func() {
+	ctx := context.Background()
+	const ns = "np-progress"
+
+	BeforeEach(func() {
+		err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+		if !kerrors.IsAlreadyExists(err) {
+			Expect(err).NotTo(HaveOccurred())
+		}
+	})
+
+	It("does not block the function's reconcile, records it, and leaves the foreign policy alone", func() {
+		fn := &kdexv1alpha1.KDexFunction{
+			ObjectMeta: metav1.ObjectMeta{Name: "np-blocked", Namespace: ns},
+			Spec: kdexv1alpha1.KDexFunctionSpec{
+				HostRef: corev1.LocalObjectReference{Name: focalHost},
+				API: kdexv1alpha1.API{
+					BasePath: "/v1/np-blocked",
+					Paths: map[string]kdexv1alpha1.PathItem{
+						"/v1/np-blocked/find": {Get: &runtime.RawExtension{Raw: []byte("{}")}},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, fn)).To(Succeed())
+		foreign := &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: functionNetworkPolicyName(fn), Namespace: ns},
+			Spec:       networkingv1.NetworkPolicySpec{PodSelector: metav1.LabelSelector{}},
+		}
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, foreign))).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, fn))).To(Succeed())
+		})
+
+		recorder := events.NewFakeRecorder(10)
+		r := &KDexFunctionReconciler{
+			Client:              k8sClient,
+			Scheme:              scheme.Scheme,
+			ControllerNamespace: ns,
+			FocalHost:           focalHost,
+			Recorder:            recorder,
+			FunctionNetworkPolicy: FunctionNetworkPolicy{
+				Enabled: true, Namespaces: []string{"knative-serving", "traefik"}, Ports: []int32{8012},
+			},
+		}
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fn)})
+		Expect(err).To(MatchError(errNetworkPolicyNotManaged), "the policy failure is returned, so it is retried")
+
+		fetched := &kdexv1alpha1.KDexFunction{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fn), fetched)).To(Succeed())
+		Expect(fetched.Status.ObservedGeneration).To(Equal(fetched.Generation),
+			"the reconcile went on past the policy to the function's own state machine")
+		Expect(fetched.Status.Conditions).NotTo(BeEmpty())
+
+		Expect(recorder.Events).To(Receive(And(
+			ContainSubstring("Warning"), ContainSubstring("NetworkPolicyFailed"))))
+
+		np := &networkingv1.NetworkPolicy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), np)).To(Succeed())
+		Expect(np.Labels).NotTo(HaveKey(LabelManagedNetworkPolicy))
+		Expect(np.OwnerReferences).To(BeEmpty())
+		Expect(np.Spec).To(Equal(foreign.Spec))
 	})
 })

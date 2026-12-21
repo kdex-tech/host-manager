@@ -187,16 +187,33 @@ With `--function-network-policy` (chart value
 by the function and labelled `kdex.dev/managed-network-policy: "true"`. It
 selects the function's pods (`kdex.dev/function: <name>`) and admits ingress
 only from the namespaces in `--function-network-policy-namespaces`
-(`functionNetworkPolicy.namespaces`, default `knative-serving,traefik`) on
-the TCP ports in `--function-network-policy-ports`
-(`functionNetworkPolicy.ports`, default `8012,8013,8112,9090,9091`). Port
+(`functionNetworkPolicy.namespaces`) on the TCP ports in
+`--function-network-policy-ports` (`functionNetworkPolicy.ports`); empty
+chart values keep the binary default, see `--help`. Port
 8080, the user container's, is refused at startup: it bypasses queue-proxy.
 Both namespaces are needed: the activator carries cold and low-traffic
 requests, the ingress controller carries the rest under load.
 
+Operator notes:
+
+- The policy admits **every pod** in each listed namespace on every listed
+  port, the metrics ports (9090/9091 by default) included, not only the
+  activator and the gateway.
+- A gateway outside the listed namespaces must be added to them, or its
+  requests are refused under load. On k3s, Traefik runs in `kube-system`,
+  not `traefik`. Cluster-local (internal) functions are reached through
+  the cluster-local gateway's namespace (`kourier-system`, `istio-system`,
+  ...), which must be listed too.
+- Turning the setting on or off takes effect when host-manager restarts;
+  turning it off deletes the policies an earlier run wrote at that start.
+- A policy that cannot be written (a NetworkPolicy named
+  `<function>-ingress` that host-manager did not write, a Role that
+  predates the `networkpolicies` grant) does not stop the function's build
+  and deploy: the function gets a `NetworkPolicyFailed` Warning event and
+  the policy is retried. A foreign policy of that name is never changed.
+
 Service-backed functions never get a policy, and a function that becomes
-service-backed loses its own. Turning the setting off deletes the policies
-an earlier run wrote, at startup. NetworkPolicies are additive, so a broader
+service-backed loses its own. NetworkPolicies are additive, so a broader
 allow already in the namespace still admits what this policy does not, and
 a caller that reaches the ingress controller can still name a function by
 its Knative host; the token layer covers that path.
