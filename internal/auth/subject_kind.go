@@ -96,7 +96,8 @@ func (e *Exchanger) patSubjectKind(data *apitoken.TokenData) kdexv1alpha1.Subjec
 // subject, its static scope (scp), its issue time and its kind, with the
 // roles and entitlements its KDexRoleBindings grant it under site, resolved
 // through the one live grant path (resolveLiveGrants, #313), plus the
-// subject's data-driven backend claims, which never overwrite those nor set a
+// subject's data-driven backend claims (a User's only: takesBackendLookup),
+// which never overwrite those nor set a
 // reservedMintClaim. The host PAT middleware and the proxy PAT bridge both
 // build their identity here and add only what differs: the middleware's
 // claimMappings enrichment, the bridge's PATBridgeClaim.

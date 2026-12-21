@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -28,8 +29,9 @@ import (
 
 // The functions and clients of the mint-view fixture: a function whose own
 // claimMappings grant alice its function grant, and a function whose grant
-// a host rule derives from a backend Lookup claim, which one client's
-// Lookup answers and another's does not.
+// a host rule derives from a backend Lookup claim, which the Lookup answers
+// for one client and not another. A client's grants come from its
+// KDexRoleBindings only, so neither client holds that grant.
 const (
 	mintViewMappedBasePath = "/v1/mapped"
 	mintViewLookupBasePath = "/v1/lookup"
@@ -39,10 +41,15 @@ const (
 )
 
 // lookupIdentityProvider is texStubIdentityProvider plus a backend Lookup
-// that puts mintViewLookupClient in mintViewLookupGroup.
-type lookupIdentityProvider struct{ texStubIdentityProvider }
+// that puts mintViewLookupClient in mintViewLookupGroup, and counts the
+// Lookups it answers.
+type lookupIdentityProvider struct {
+	texStubIdentityProvider
+	lookups atomic.Int64
+}
 
-func (lookupIdentityProvider) ResolveClaims(subject string) jwt.MapClaims {
+func (p *lookupIdentityProvider) ResolveClaims(subject string) jwt.MapClaims {
+	p.lookups.Add(1)
 	if subject == mintViewLookupClient {
 		return jwt.MapClaims{"groups": []any{mintViewLookupGroup}}
 	}
@@ -56,7 +63,7 @@ func mappedFunction(name, basePath string, rules []dmapper.MappingRule) kdexv1al
 	return fn
 }
 
-func newMintViewMux(t *testing.T) (http.Handler, func(sub string) string) {
+func newMintViewMux(t *testing.T) (http.Handler, func(sub string) string, *lookupIdentityProvider) {
 	t.Helper()
 	client := func(id string) auth.AuthClient {
 		return auth.AuthClient{
@@ -66,6 +73,7 @@ func newMintViewMux(t *testing.T) (http.Handler, func(sub string) string) {
 			AllowedResources:  []string{mintViewLookupBasePath},
 		}
 	}
+	idp := &lookupIdentityProvider{}
 	mux, _, _, fatSigner, _ := newTokenExchangeE2EMuxWith(t, texE2EOptions{
 		functions: []kdexv1alpha1.KDexFunction{
 			mappedFunction("fn-mapped", mintViewMappedBasePath, []dmapper.MappingRule{{
@@ -82,7 +90,7 @@ func newMintViewMux(t *testing.T) (http.Handler, func(sub string) string) {
 			SourceExpression: `has(self.groups) && "` + mintViewLookupGroup + `" in self.groups ? ["functions:` + mintViewLookupBasePath + `:read"] : []`,
 			TargetPropPath:   "entitlements",
 		}},
-		idp: lookupIdentityProvider{},
+		idp: idp,
 	})
 	fat := func(sub string) string {
 		t.Helper()
@@ -90,7 +98,7 @@ func newMintViewMux(t *testing.T) (http.Handler, func(sub string) string) {
 		require.NoError(t, err)
 		return token
 	}
-	return mux, fat
+	return mux, fat, idp
 }
 
 func postExchange(t *testing.T, mux http.Handler, subjectToken, resource string) *httptest.ResponseRecorder {
@@ -123,7 +131,7 @@ func unverifiedClaims(t *testing.T, body []byte) jwt.MapClaims {
 // function does. A subject the rule does not grant is still refused, as an
 // unknown target. #332 quad G3.
 func TestTokenExchange_AGrantFromAFunctionMappingPassesAsAtTheProxy(t *testing.T) {
-	mux, fat := newMintViewMux(t)
+	mux, fat, _ := newMintViewMux(t)
 
 	rec := postExchange(t, mux, fat(texE2ESubject), mintViewMappedBasePath)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -136,20 +144,21 @@ func TestTokenExchange_AGrantFromAFunctionMappingPassesAsAtTheProxy(t *testing.T
 	assert.Equal(t, unknown.Body.String(), refused.Body.String())
 }
 
-// A client_credentials grant a host rule derives from the client's backend
-// Lookup claims passes at mint, as the proxy's live resolve, which merges
-// those claims, admits the client. A client whose Lookup does not answer
-// them is refused with the allowlist's answer. #332 quad G3.
-func TestClientCredentials_AGrantFromLookupClaimsPassesAsAtTheProxy(t *testing.T) {
-	mux, _ := newMintViewMux(t)
+// A client's grants come from its KDexRoleBindings only: a grant a host rule
+// derives from a client's backend Lookup claims does not pass at mint, and
+// the mint looks the client up nowhere, as the proxy's live resolve does not
+// either. Both clients are refused with the allowlist's answer. This reverses
+// the client_credentials half of #332 quad G3 by ruling: a client whose
+// Lookup backend is itself (eum) blocked its own mint on that Lookup.
+func TestClientCredentials_AGrantFromLookupClaimsDoesNotPass(t *testing.T) {
+	mux, _, idp := newMintViewMux(t)
 
-	rec := postClientCredentials(t, mux, mintViewLookupClient, mintViewLookupBasePath)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	assert.Contains(t, unverifiedClaims(t, rec.Body.Bytes())["entitlements"], "functions:"+mintViewLookupBasePath+":read")
-
-	unknown := postClientCredentials(t, mux, mintViewPlainClient, "/v1/nope")
-	refused := postClientCredentials(t, mux, mintViewPlainClient, mintViewLookupBasePath)
-	assert.Equal(t, http.StatusBadRequest, refused.Code)
-	assert.Equal(t, unknown.Code, refused.Code)
-	assert.Equal(t, unknown.Body.String(), refused.Body.String())
+	for _, client := range []string{mintViewLookupClient, mintViewPlainClient} {
+		unknown := postClientCredentials(t, mux, client, "/v1/nope")
+		refused := postClientCredentials(t, mux, client, mintViewLookupBasePath)
+		assert.Equal(t, http.StatusBadRequest, refused.Code, client)
+		assert.Equal(t, unknown.Code, refused.Code, client)
+		assert.Equal(t, unknown.Body.String(), refused.Body.String(), client)
+	}
+	assert.Zero(t, idp.lookups.Load(), "a client_credentials mint makes no backend Lookup")
 }

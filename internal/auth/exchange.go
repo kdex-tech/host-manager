@@ -1452,17 +1452,9 @@ func (e *Exchanger) LoginClientResource(ctx context.Context, clientID, clientSec
 	if err != nil {
 		return clientTokenSetForContextFailure(clientID, err)
 	}
-	// The proxy admits a client_credentials caller on the grants its live
-	// resolve derives: membership plus the client's backend Lookup claims,
-	// through the host's claimMappings (resolveLiveGrants). Fold the same
-	// Lookup claims in, as the exchange does, so a grant a rule derives
-	// from them passes here as it passes there (#332). Only where the
-	// client's scope lets it act with entitlements: the proxy overlays a
-	// mapped grant only then.
-	if _, wantEntitlements := signingContext["entitlements"]; wantEntitlements {
-		mergeBackendClaims(signingContext, e.ResolveSubjectClaims(clientID))
-	}
-
+	// The client's grants are its KDexRoleBindings only: it takes no
+	// backend Lookup claims (takesBackendLookup), here as at the proxy, so
+	// the mint never waits on a Lookup backend that is itself this client.
 	accessToken, lifetime, err := e.signForTarget(signingContext, target, time.Time{})
 	if err != nil {
 		return TokenSet{Subject: clientID}, err
@@ -2287,7 +2279,8 @@ func (e *Exchanger) CreateAuthorizationCode(ctx context.Context, claims Authoriz
 // human-authorable claim (e.g. email) instead of the IdP's opaque sub, exactly
 // as the OIDC login path (ExchangeToken) already resolves them. Backend claims always
 // resolve on subject: identity (and the credential backend's own Lookup key)
-// never moves off sub.
+// never moves off sub. A Client takes none (takesBackendLookup): an exchanged
+// FAT whose verified kind is Client signs its KDexRoleBindings' grants only.
 //
 // Folding the backend claims into the PRIMARY mint — upstream of every
 // attenuation point — is what lets an OAuth/MCP access token (and everything
@@ -2300,7 +2293,10 @@ func (e *Exchanger) subjectSigningContext(subject string, bs BindingSubject) (ro
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return roles, entitlements, e.ResolveSubjectClaims(subject), nil
+	if takesBackendLookup(bs) {
+		backend = e.ResolveSubjectClaims(subject)
+	}
+	return roles, entitlements, backend, nil
 }
 
 // reservedMintClaims are the claims the mint and signer control
