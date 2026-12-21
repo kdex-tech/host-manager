@@ -489,7 +489,9 @@ func decodeRefreshTokenClaims(raw string) (RefreshTokenClaims, bool) {
 // the subject_token's own `act` nested beneath it (RFC 8693 §4.1), so a chain
 // of exchanges keeps every function in it. A subject_token whose chain is
 // already maxActorChainDepth deep, or whose `act` is malformed, is refused as
-// an invalid subject_token (#334).
+// an invalid subject_token (#334). The minted token carries the
+// subject_token's `scope` and `scp` unchanged, absent when it has none, so a
+// target that gates on scope sees the caller's narrowing (#334).
 //
 // The re-resolved entitlements must pass the target's function grant
 // (target.Permits), the check the proxy runs before it mints a FAT for that
@@ -764,6 +766,16 @@ func (e *Exchanger) ExchangeForSubject(subject ExchangeSubject, target ExchangeT
 	// verified above and the claim is mint-decided, so it is the mint's.
 	clientID, _ := subject.claims[ClaimClientID].(string)
 	setClientID(signingContext, clientID)
+	// The exchanged token acts under the same scope as its subject_token
+	// (#334): scope and scp are copied unchanged, and stay absent when the
+	// subject_token has none. Both are reserved, so neither the backend merge
+	// below nor a claimMappings rule can set or widen them, and the
+	// subject_token's signature is verified, so they are the mint's.
+	for _, claim := range []string{"scope", "scp"} {
+		if v, ok := subject.claims[claim]; ok && v != nil {
+			signingContext[claim] = v
+		}
+	}
 	// Fold in the data-driven backend claims (guarded: skips reservedMintClaims,
 	// never overwrites an existing key); the signer's Project then runs the
 	// ClaimMappings mapper over the enriched context.
