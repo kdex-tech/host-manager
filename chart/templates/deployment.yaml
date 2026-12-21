@@ -69,6 +69,17 @@ spec:
             {{- with .Values.auth }}
             - --refresh-grace-window={{ .refreshGraceWindow }}
             {{- end }}
+            {{- with .Values.functionNetworkPolicy }}
+            {{- if .enabled }}
+            - --function-network-policy=true
+            {{- end }}
+            {{- with .namespaces }}
+            - --function-network-policy-namespaces={{ join "," . }}
+            {{- end }}
+            {{- with .ports }}
+            - --function-network-policy-ports={{ join "," . }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
