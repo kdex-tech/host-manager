@@ -110,6 +110,22 @@ the '--force' flag and manually ensure that any custom configuration
 previously added to 'dist/chart/values.yaml' or 'dist/chart/manager/manager.yaml'
 is manually re-applied afterwards.
 
+## Backend Lookup claims are for users
+
+The `http-lookup-auth` Secret's `resolve-url` Lookup supplies a **user's**
+data-driven backend claims, which the host's `claimMappings` may fold into
+`entitlements`. It is never called for an OAuth **client**
+(`client_credentials`, or a token exchanged from a client's function access
+token): a client's roles and entitlements come from the `KDexRoleBinding`s
+that name it (`subjectKinds: [Client]` to narrow a binding to clients), and
+nothing else. A `claimMappings` rule that reads a backend claim therefore
+grants a client nothing; bind the client instead.
+
+This keeps a client's token independent of the Lookup backend: a Lookup
+outage never affects clients, and a Lookup backend that is itself a client
+(it mints its own `client_credentials` token to answer a Lookup) never waits
+on itself.
+
 ## Auth Event Hooks (`http-event-hook` Secret)
 
 The host-manager can notify (advisory) or gate (enforcing) external HTTP

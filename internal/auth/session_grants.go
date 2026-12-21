@@ -84,6 +84,24 @@ func (e *Exchanger) BumpGrantGeneration(ctx context.Context) {
 	_ = e.grantGenCache.Set(ctx, grantGenKey, gen)
 }
 
+// takesBackendLookup reports whether a subject bound as bs takes backend
+// Lookup claims. A Client does not: its grants come from its
+// KDexRoleBindings only, and the backend Lookup is for users. This is the
+// one place the rule is written; every resolve of a subject's backend
+// claims asks it first.
+//
+// It has to hold for the mint as well as the proxy. In 0.40.4 the
+// client_credentials+resource mint looked its client up (#332 quad G3).
+// When the host's Lookup backend is itself a client (eum, as
+// eum-blobsqlite) whose Lookup handler needs the very token being minted,
+// that mint waited on a Lookup the backend could answer only once the mint
+// was done, until the Lookup timed out, and the host request that made the
+// backend mint failed with it. The kind comes from the verified binding
+// subject, never from request input.
+func takesBackendLookup(bs BindingSubject) bool {
+	return bs.Kind != kdexv1alpha1.SubjectKindClient
+}
+
 // ResolveSubjectClaimsLive resolves a subject's backend Lookup claims live
 // through the provider, with no cache. It is the core of the cached
 // ResolveSubjectClaims, and is called directly for a decision that must not
@@ -129,7 +147,8 @@ func (e *Exchanger) ResolveSubjectClaimsLive(subject string) (jwt.MapClaims, err
 //     and every other token (an OAuth client's, #311; a local login's)
 //     binds on its sub (bindingKeyReadable, #313 R2).
 //   - A Client binds on its client, as a Client, as the client_credentials
-//     mint does, so a binding narrowed to [User] grants it nothing.
+//     mint does, so a binding narrowed to [User] grants it nothing. It
+//     takes no backend Lookup claims (takesBackendLookup).
 //   - LEGACY(#268): a kind-less token classified as a Client is one named
 //     like a client: a user session from before the client existed, or a
 //     client's token in a cookie. It gets no grants (#243).
@@ -303,8 +322,9 @@ func (s grantScope) allows(claim string) bool {
 // used, which a PAT merges onto its context (one Lookup per resolve), and
 // whether the grants resolved.
 //
-// The membership resolve, the backend Lookup and the projection through the
-// host claimMappings (project) run as at mint, so mapper-folded grants (for
+// The membership resolve, the backend Lookup (a User's only; a Client takes
+// none, takesBackendLookup) and the projection through the host
+// claimMappings (project) run as at mint, so mapper-folded grants (for
 // example `vs_entitlements`) are unchanged. Results are coalesced in the
 // shared grant cache (grantCacheKey), keyed by generation so a membership
 // mutation (which bumps the generation) forces a fresh resolve. When the
@@ -415,7 +435,8 @@ type resolvedGrants struct {
 }
 
 // resolveGrants is the uncached live resolve: membership, the backend
-// Lookup, then the projection through the host claimMappings.
+// Lookup (a User's only: takesBackendLookup), then the projection through
+// the host claimMappings.
 func (e *Exchanger) resolveGrants(
 	ac AuthContext, subject string, bs BindingSubject, project func(jwt.MapClaims) (jwt.MapClaims, error),
 ) (*resolvedGrants, error) {
@@ -423,9 +444,12 @@ func (e *Exchanger) resolveGrants(
 	if err != nil {
 		return nil, &grantStageError{stage: "membership resolve", err: err}
 	}
-	backend, err := e.ResolveSubjectClaimsLive(subject)
-	if err != nil {
-		return nil, &grantStageError{stage: "backend lookup", err: err}
+	var backend jwt.MapClaims
+	if takesBackendLookup(bs) {
+		backend, err = e.ResolveSubjectClaimsLive(subject)
+		if err != nil {
+			return nil, &grantStageError{stage: "backend lookup", err: err}
+		}
 	}
 
 	if roles == nil {
