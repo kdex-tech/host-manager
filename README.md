@@ -126,6 +126,16 @@ outage never affects clients, and a Lookup backend that is itself a client
 (it mints its own `client_credentials` token to answer a Lookup) never waits
 on itself.
 
+A user's backend claims reach a function's own `claimMappings` the same way
+on every path: the token endpoint's mint (token exchange), an API token
+(PAT) at the proxy, and a JWT or session cookie at the proxy whose `scope`
+allows `entitlements`. So a function rule that grants on, say,
+`self.department` grants or refuses one user alike on all three. A JWT
+whose scope withholds `entitlements` gets no backend claims. The claims come
+from the request's one live grant resolve (no second Lookup), never
+overwrite a claim the token carries, and reach a function access token only
+through an allowlisted claim or a mapping rule.
+
 ## Auth Event Hooks (`http-event-hook` Secret)
 
 The host-manager can notify (advisory) or gate (enforcing) external HTTP

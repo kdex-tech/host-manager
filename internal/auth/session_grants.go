@@ -157,6 +157,10 @@ func (e *Exchanger) ResolveSubjectClaimsLive(subject string) (jwt.MapClaims, err
 // A session refused a binding (named like a client) is not an outage, so
 // it is logged at V(1) and gets no grants either. Neither line names the
 // sub or the binding key, which may be an email (#215).
+//
+// A User whose token's scope allows entitlements also gets the backend
+// Lookup claims the resolve fetched merged onto ac, as a PAT does, so the
+// function rules the proxy runs read them (#334 item 8).
 func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e *Exchanger) {
 	if ac == nil || e == nil {
 		return
@@ -187,7 +191,20 @@ func (c *Config) refreshSessionGrants(reqCtx context.Context, ac AuthContext, e 
 		clearGrants(ac)
 		return
 	}
-	e.resolveLiveGrants(reqCtx, ac, bs, jwtGrantScope(ac), c.Signer.Project)
+	scope := jwtGrantScope(ac)
+	backend, ok := e.resolveLiveGrants(reqCtx, ac, bs, scope, c.Signer.Project)
+	if ok && scope.allows("entitlements") {
+		// The function rules the proxy runs on ac (EnrichAuthContext) see
+		// the subject's backend Lookup claims, as they do at the mint and
+		// for a PAT, so one User is granted or refused alike on all three
+		// paths (#334 item 8). They are the claims the resolve's own Lookup
+		// returned (one Lookup per resolve; a Client takes none), merged
+		// only where the token's scope lets it act with entitlements, the
+		// condition the mint merges them on. mergeBackendClaims never
+		// overwrites a claim the token carries nor sets a reserved one, and
+		// a FAT signed from ac carries only allowlisted and mapped claims.
+		mergeBackendClaims(jwt.MapClaims(ac), backend)
+	}
 }
 
 // errNoGrantsForKind refuses the grants of a credential whose kind gets none.
@@ -319,7 +336,8 @@ func (s grantScope) allows(claim string) bool {
 // token minted before #313 still carries grants, and they are never
 // trusted. It is the one live grant path: every credential the host gate
 // accepts takes it (#313). It returns the backend Lookup claims the resolve
-// used, which a PAT merges onto its context (one Lookup per resolve), and
+// used, which a PAT merges onto its context, and a host JWT too when its
+// scope allows entitlements (one Lookup per resolve), and
 // whether the grants resolved.
 //
 // The membership resolve, the backend Lookup (a User's only; a Client takes
