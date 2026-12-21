@@ -246,7 +246,7 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 				}
 				if bearer != "" {
 					tokenString = bearer
-					authSource = "header"
+					authSource = AuthSourceHeader
 				}
 			} else {
 				// Check for cookie
@@ -293,7 +293,7 @@ func (c *Config) WithAuthentication(exchanger *Exchanger) func(http.Handler) htt
 			//
 			// Endpoints that genuinely want a PAT identity opt in explicitly via
 			// WithAPITokenIdentity, so nothing inherits it by default.
-			if authSource == "header" && LooksLikePAT(tokenString, c.TokenPrefix()) {
+			if authSource == AuthSourceHeader && LooksLikePAT(tokenString, c.TokenPrefix()) {
 				next.ServeHTTP(w, r)
 				return
 			}

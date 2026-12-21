@@ -243,8 +243,13 @@ type authSourceKeyType struct{}
 
 var authSourceKey authSourceKeyType
 
+// AuthSourceHeader is the credential source withAuthSource records for an
+// Authorization bearer token; COOKIE is the session cookie's.
+const AuthSourceHeader = "header"
+
 // withAuthSource records where the request's credential came from: COOKIE
-// for the browser session cookie, "header" for an Authorization bearer token.
+// for the browser session cookie, AuthSourceHeader for an Authorization
+// bearer token.
 // Codes for dynamically registered clients are only issued to a browser
 // session, so the authorization endpoint needs to know which it has.
 func withAuthSource(ctx context.Context, source string) context.Context {

@@ -432,10 +432,12 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 	// Only a denied impersonation consults the provisioned path. Its Lookup is
 	// live network I/O, so it runs with hh.mu released: under the read lock a
 	// pending host reconfiguration would stall every other reader.
+	provisioned := false
 	if err == nil && !authorized && verb == apitokenVerbImpersonate {
 		switch hh.checkProvisioned(r.Context(), ac, requestingSub, subject) {
 		case provisionedByCaller:
 			authorized = true
+			provisioned = true
 			log.Info("minting an API token for a provisioned subject",
 				"client", requestingSub, "subject", subject, "scope", provisionedMintScope)
 		case provisionedUnknown:
@@ -557,6 +559,18 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// The audit line of a mint, keyed as its refusals above are, so one grep
+	// finds both (#334). It carries what identifies the key (the jti, the
+	// revocation key derived from aud, sub and act) and never the token, its
+	// signature, or the subject's identity claims.
+	log.V(1).Info("mint succeeded",
+		"subject", requestingSub, "subjectKind", string(hh.authExchanger.ContextSubjectKind(ac)),
+		"method", mintAuthMethod(r.Context(), ac, provisioned),
+		"target", subject, "targetKind", string(kind), "verb", verb,
+		"audience", audience, "action", req.Action, "scope", req.Scope,
+		"expires", time.Now().Add(ttl).UTC().Format(time.RFC3339),
+		"jti", apitoken.GenerateJTI(audience, subject, req.Action))
+
 	w.Header().Set("Content-Type", "application/json")
 	err = json.NewEncoder(w).Encode(MintResponse{Token: token})
 	if err != nil {
@@ -564,6 +578,38 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
 		return
 	}
+}
+
+// Values of the "method" key on a mint's audit line: how the caller
+// authenticated, or, for mintMethodProvisionedSubject, the path that
+// authorized it.
+const (
+	mintMethodClientCredentials  = "client_credentials"
+	mintMethodHostJWT            = "host_jwt"
+	mintMethodProvisionedSubject = "provisioned_subject"
+	mintMethodSessionCookie      = "session_cookie"
+	mintMethodUnknown            = "unknown"
+)
+
+// mintAuthMethod names how a mint's caller authenticated, for its audit line:
+// the provisioned-subject path when that authorized it, a client_credentials
+// token, else the source the authentication middleware recorded -- the
+// session cookie, or a host JWT presented as a bearer. A PAT is no identity
+// at the mint route (it does not opt in to WithAPITokenIdentity).
+func mintAuthMethod(ctx context.Context, ac auth.AuthContext, provisioned bool) string {
+	if provisioned {
+		return mintMethodProvisionedSubject
+	}
+	if _, ok := ac.ClientCredentialsSubject(); ok {
+		return mintMethodClientCredentials
+	}
+	switch auth.AuthSourceFromContext(ctx) {
+	case auth.COOKIE:
+		return mintMethodSessionCookie
+	case auth.AuthSourceHeader:
+		return mintMethodHostJWT
+	}
+	return mintMethodUnknown
 }
 
 // mintFromRevokedCredential reports whether ac's credential predates its
