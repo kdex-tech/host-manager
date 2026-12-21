@@ -305,6 +305,8 @@ func (hh *HostHandler) checkProvisioned(ctx context.Context, ac auth.AuthContext
 		return notProvisioned
 	}
 
+	// target names no client (NamesClient above), so this is a User's Lookup:
+	// a Client takes none (auth.takesBackendLookup).
 	claims, err := exchanger.ResolveSubjectClaimsLive(target)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "could not resolve a subject's provisioning",
