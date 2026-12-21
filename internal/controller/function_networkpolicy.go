@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -137,8 +138,50 @@ func functionNetworkPolicyName(fn *kdexv1alpha1.KDexFunction) string {
 var errNetworkPolicyNotManaged = errors.New("a NetworkPolicy of that name exists and is not managed by host-manager")
 
 // reasonNetworkPolicyFailed is the reason of the Warning event a function
-// gets when its NetworkPolicy could not be reconciled.
+// gets when its NetworkPolicy could not be reconciled, and of the Degraded
+// condition it is marked with (setNetworkPolicyCondition).
 const reasonNetworkPolicyFailed = "NetworkPolicyFailed"
+
+// networkPolicyMessageLimit caps, in bytes, the error quoted in the
+// Degraded condition's message: an apiserver error can be long, and the
+// Warning event and the log carry it whole.
+const networkPolicyMessageLimit = 1024
+
+// setNetworkPolicyCondition puts the outcome of a function's NetworkPolicy
+// reconcile on its conditions. It sets only Degraded, so it runs after the
+// reconcile's own SetConditions, and Ready stays what the function's
+// reconcile made it: a function without its policy still serves. A failure
+// marks it Degraded=True, reason NetworkPolicyFailed, unless Degraded is
+// already True for another reason, which it does not hide (the event and the
+// log still record the policy failure). A success clears only a Degraded
+// this set: another reason's Degraded stays.
+func setNetworkPolicyCondition(conditions *[]metav1.Condition, npErr error) {
+	degraded := kdexv1alpha1.GetCondition(*conditions, kdexv1alpha1.ConditionTypeDegraded)
+	ours := degraded != nil && degraded.Reason == reasonNetworkPolicyFailed
+	if npErr == nil {
+		if ours && degraded.Status == metav1.ConditionTrue {
+			kdexv1alpha1.SetConditions(conditions,
+				kdexv1alpha1.ConditionStatuses{Degraded: metav1.ConditionFalse},
+				kdexv1alpha1.ConditionReasonReconcileSuccess,
+				"function network policy reconciled")
+		}
+		return
+	}
+	if degraded != nil && degraded.Status == metav1.ConditionTrue && !ours {
+		return
+	}
+	msg := npErr.Error()
+	if len(msg) > networkPolicyMessageLimit {
+		cut := networkPolicyMessageLimit
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "…"
+	}
+	kdexv1alpha1.SetConditions(conditions,
+		kdexv1alpha1.ConditionStatuses{Degraded: metav1.ConditionTrue},
+		reasonNetworkPolicyFailed, msg)
+}
 
 // recordNetworkPolicyFailure logs err, the failure to reconcile fn's
 // NetworkPolicy, and records it on fn as a Warning event, so an operator

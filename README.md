@@ -214,8 +214,12 @@ Operator notes:
 - A policy that cannot be written (a NetworkPolicy named
   `<function>-ingress` that host-manager did not write, a Role that
   predates the `networkpolicies` grant) does not stop the function's build
-  and deploy: the function gets a `NetworkPolicyFailed` Warning event and
-  the policy is retried. A foreign policy of that name is never changed.
+  and deploy: the function gets a `NetworkPolicyFailed` Warning event, its
+  `Degraded` condition turns `True` with reason `NetworkPolicyFailed`
+  (`Ready` is left as the function's own reconcile set it: the function
+  still serves), and the policy is retried. Once the policy is written,
+  `Degraded` clears. A `Degraded` the function already has for another
+  reason is not replaced. A foreign policy of that name is never changed.
 
 Service-backed functions never get a policy, and a function that becomes
 service-backed loses its own. NetworkPolicies are additive, so a broader

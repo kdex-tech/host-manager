@@ -166,8 +166,10 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// is logged and recorded as a Warning event, the reconcile carries on,
 	// and the error is returned after dispatch, so it is retried. This
 	// defer runs after the status defer below, so the status written is the
-	// dispatch's own.
-	if npErr := r.reconcileFunctionNetworkPolicy(ctx, &function); npErr != nil {
+	// dispatch's own, with the policy's outcome on Degraded
+	// (setNetworkPolicyCondition, in the status defer).
+	npErr := r.reconcileFunctionNetworkPolicy(ctx, &function)
+	if npErr != nil {
 		r.recordNetworkPolicyFailure(ctx, &function, npErr)
 		defer func() {
 			if err == nil {
@@ -178,6 +180,8 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	// Dispatch by backend type. Service-backed functions bypass the FaaS
 	// build/deploy pipeline and resolve directly to an existing Service URL.
+	// Their policy is only ever deleted, so a failure to delete it is left
+	// to the event, the log and the retry: Degraded stays the backend's.
 	if function.Spec.Backend != nil {
 		return r.reconcileServiceBacked(ctx, &function)
 	}
@@ -202,6 +206,9 @@ func (r *KDexFunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			return
 		}
 		function.Status.ObservedGeneration = function.Generation
+		// Last word on Degraded, after every SetConditions the dispatch
+		// made; Ready is left as the dispatch set it.
+		setNetworkPolicyCondition(&function.Status.Conditions, npErr)
 		logDegradedTransition(log, observedStatus.Conditions, function.Status.Conditions)
 
 		// Only write status when it actually changed. The origin path pulses a
@@ -531,6 +538,9 @@ func (r *KDexFunctionReconciler) markBackendUnready(ctx context.Context, fn *kde
 			Message: msg,
 		})
 	}
+	// A service-backed function gets no policy, so a NetworkPolicyFailed
+	// Degraded from when it was Knative-served is stale.
+	setNetworkPolicyCondition(&fn.Status.Conditions, nil)
 	fn.Status.ObservedGeneration = fn.Generation
 	if !equality.Semantic.DeepEqual(*oldStatus, fn.Status) {
 		if err := r.Status().Update(ctx, fn); err != nil {

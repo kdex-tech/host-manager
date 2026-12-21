@@ -2,8 +2,12 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/kdex-tech/host-manager/internal"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
@@ -295,4 +299,165 @@ var _ = Describe("KDexFunction NetworkPolicy failure (#333)", func() {
 		Expect(np.OwnerReferences).To(BeEmpty())
 		Expect(np.Spec).To(Equal(foreign.Spec))
 	})
+
+	// The failure is on the function's status too, as Degraded=True with
+	// reason NetworkPolicyFailed, and Ready stays what the function's own
+	// reconcile made it: the function still serves. Once the policy can be
+	// written, the next reconcile writes it and Degraded clears.
+	It("marks the function Degraded without touching Ready, and clears it once the policy is written", func() {
+		addOrUpdateInternalHost(ctx, k8sClient, kdexv1alpha1.KDexInternalHost{
+			ObjectMeta: metav1.ObjectMeta{Name: focalHost, Namespace: ns},
+			Spec: kdexv1alpha1.KDexInternalHostSpec{KDexHostSpec: kdexv1alpha1.KDexHostSpec{
+				BrandName: "KDex Tech", Organization: "KDex Tech Inc.",
+				ModulePolicy: kdexv1alpha1.LooseModulePolicy,
+				Routing:      kdexv1alpha1.Routing{Domains: []string{"np.kdex.dev"}},
+			}},
+		})
+		adaptor := &kdexv1alpha1.KDexClusterFaaSAdaptor{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "np-degraded-faas-adaptor",
+				Labels: map[string]string{internal.LABEL_DEFAULT: "true"},
+			},
+			Spec: kdexv1alpha1.KDexFaaSAdaptorSpec{
+				Builders: []kdexv1alpha1.Builder{{
+					Languages: []string{"go"}, Name: "tiny",
+					BuilderRef: kdexv1alpha1.KDexObjectReference{Kind: "ClusterBuilder", Name: "tiny"},
+				}},
+				DefaultBuilderGenerator: "tiny/go",
+				Deployer:                kdexv1alpha1.Deployer{Image: "deployer"},
+				Generators:              []kdexv1alpha1.Generator{{Language: "go", Image: "go"}},
+				Provider:                "knative",
+			},
+		}
+		Expect(k8sClient.Create(ctx, adaptor)).To(Succeed())
+		fn := &kdexv1alpha1.KDexFunction{
+			ObjectMeta: metav1.ObjectMeta{Name: "np-degraded", Namespace: ns},
+			Spec: kdexv1alpha1.KDexFunctionSpec{
+				HostRef: corev1.LocalObjectReference{Name: focalHost},
+				API: kdexv1alpha1.API{
+					BasePath: "/v1/np-degraded",
+					Paths: map[string]kdexv1alpha1.PathItem{
+						"/v1/np-degraded/find": {Get: &runtime.RawExtension{Raw: []byte("{}")}},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, fn)).To(Succeed())
+		foreign := &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: functionNetworkPolicyName(fn), Namespace: ns},
+			Spec:       networkingv1.NetworkPolicySpec{PodSelector: metav1.LabelSelector{}},
+		}
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, foreign))).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, fn))).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, adaptor))).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx,
+				&kdexv1alpha1.KDexInternalHost{ObjectMeta: metav1.ObjectMeta{Name: focalHost, Namespace: ns}}))).To(Succeed())
+		})
+
+		r := &KDexFunctionReconciler{
+			Client:              k8sClient,
+			Scheme:              scheme.Scheme,
+			ControllerNamespace: ns,
+			FocalHost:           focalHost,
+			Recorder:            events.NewFakeRecorder(10),
+			FunctionNetworkPolicy: FunctionNetworkPolicy{
+				Enabled: true, Namespaces: []string{"knative-serving", "traefik"}, Ports: []int32{8012},
+			},
+		}
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(fn)}
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).To(MatchError(errNetworkPolicyNotManaged))
+
+		fetched := &kdexv1alpha1.KDexFunction{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fn), fetched)).To(Succeed())
+		Expect(fetched.Status.State).To(Equal(kdexv1alpha1.KDexFunctionStateOpenAPIValid),
+			"precondition: the function's own reconcile ran (handlePending)")
+		degraded := kdexv1alpha1.GetCondition(fetched.Status.Conditions, kdexv1alpha1.ConditionTypeDegraded)
+		Expect(degraded).NotTo(BeNil())
+		Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+		Expect(degraded.Reason).To(Equal(reasonNetworkPolicyFailed))
+		Expect(degraded.Message).To(ContainSubstring(functionNetworkPolicyName(fn)))
+		Expect(degraded.Message).To(ContainSubstring(errNetworkPolicyNotManaged.Error()))
+		ready := kdexv1alpha1.GetCondition(fetched.Status.Conditions, kdexv1alpha1.ConditionTypeReady)
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Reason).To(Equal(string(kdexv1alpha1.ConditionReasonReconciling)),
+			"Ready is the dispatch's, not the policy failure's")
+		Expect(ready.Message).To(Equal(fetched.Status.Detail))
+
+		// The foreign policy goes; a spec edit takes the function back
+		// through handlePending, so the second pass is the same dispatch.
+		Expect(k8sClient.Delete(ctx, foreign)).To(Succeed())
+		before := fetched.DeepCopy()
+		fetched.Spec.API.Paths["/v1/np-degraded/list"] = kdexv1alpha1.PathItem{Get: &runtime.RawExtension{Raw: []byte("{}")}}
+		Expect(k8sClient.Patch(ctx, fetched, client.MergeFrom(before))).To(Succeed())
+
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		np := &networkingv1.NetworkPolicy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), np)).To(Succeed())
+		Expect(np.Labels).To(HaveKeyWithValue(LabelManagedNetworkPolicy, "true"), "ours, this time")
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fn), fetched)).To(Succeed())
+		degraded = kdexv1alpha1.GetCondition(fetched.Status.Conditions, kdexv1alpha1.ConditionTypeDegraded)
+		Expect(degraded).NotTo(BeNil())
+		Expect(degraded.Status).To(Equal(metav1.ConditionFalse))
+		Expect(degraded.Reason).NotTo(Equal(reasonNetworkPolicyFailed))
+	})
 })
+
+// setNetworkPolicyCondition has the last word on Degraded for a policy
+// failure, but never hides or clears a Degraded another failure set.
+func TestSetNetworkPolicyCondition(t *testing.T) {
+	failure := errors.New("a NetworkPolicy of that name exists")
+	degradedOf := func(conds []metav1.Condition) *metav1.Condition {
+		return kdexv1alpha1.GetCondition(conds, kdexv1alpha1.ConditionTypeDegraded)
+	}
+	set := func(status metav1.ConditionStatus, reason kdexv1alpha1.ConditionReason) []metav1.Condition {
+		var conds []metav1.Condition
+		kdexv1alpha1.SetConditions(&conds, kdexv1alpha1.ConditionStatuses{
+			Degraded: status, Progressing: metav1.ConditionFalse, Ready: metav1.ConditionTrue,
+		}, reason, "the dispatch's")
+		return conds
+	}
+
+	t.Run("a failure on a healthy function marks it Degraded, Ready untouched", func(t *testing.T) {
+		conds := set(metav1.ConditionFalse, kdexv1alpha1.ConditionReasonReconcileSuccess)
+		setNetworkPolicyCondition(&conds, failure)
+		d := degradedOf(conds)
+		require.NotNil(t, d)
+		assert.Equal(t, metav1.ConditionTrue, d.Status)
+		assert.Equal(t, reasonNetworkPolicyFailed, d.Reason)
+		assert.Contains(t, d.Message, failure.Error())
+		ready := kdexv1alpha1.GetCondition(conds, kdexv1alpha1.ConditionTypeReady)
+		assert.Equal(t, metav1.ConditionTrue, ready.Status)
+		assert.Equal(t, string(kdexv1alpha1.ConditionReasonReconcileSuccess), ready.Reason)
+	})
+
+	t.Run("a failure does not hide another Degraded", func(t *testing.T) {
+		conds := set(metav1.ConditionTrue, kdexv1alpha1.ConditionReasonReconcileError)
+		setNetworkPolicyCondition(&conds, failure)
+		assert.Equal(t, string(kdexv1alpha1.ConditionReasonReconcileError), degradedOf(conds).Reason)
+	})
+
+	t.Run("success clears only its own Degraded", func(t *testing.T) {
+		conds := set(metav1.ConditionFalse, kdexv1alpha1.ConditionReasonReconcileSuccess)
+		setNetworkPolicyCondition(&conds, failure)
+		setNetworkPolicyCondition(&conds, nil)
+		assert.Equal(t, metav1.ConditionFalse, degradedOf(conds).Status)
+		assert.Equal(t, string(kdexv1alpha1.ConditionReasonReconcileSuccess), degradedOf(conds).Reason)
+
+		other := set(metav1.ConditionTrue, kdexv1alpha1.ConditionReasonReconcileError)
+		setNetworkPolicyCondition(&other, nil)
+		assert.Equal(t, metav1.ConditionTrue, degradedOf(other).Status, "another failure's Degraded stays")
+	})
+
+	t.Run("a long error is truncated", func(t *testing.T) {
+		conds := set(metav1.ConditionFalse, kdexv1alpha1.ConditionReasonReconcileSuccess)
+		setNetworkPolicyCondition(&conds, errors.New(strings.Repeat("é", 4096)))
+		msg := degradedOf(conds).Message
+		assert.LessOrEqual(t, len(msg), networkPolicyMessageLimit+len("…"))
+		assert.True(t, utf8.ValidString(msg))
+	})
+}

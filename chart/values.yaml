@@ -123,6 +123,10 @@ auth:
 # Every pod in each listed namespace is admitted on every listed port, the
 # metrics ports (9090/9091) included. NetworkPolicies are additive: a
 # broader allow in the namespace still admits what this one does not.
+# A policy that cannot be written (a foreign <function>-ingress, a Role
+# without the networkpolicies grant) does not block the function: it gets a
+# NetworkPolicyFailed Warning event and Degraded=True with that reason,
+# Ready unchanged, until the retry writes the policy.
 functionNetworkPolicy:
   enabled: false
   namespaces: []
