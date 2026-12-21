@@ -472,6 +472,20 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// A PAT carries its subject's full roles and entitlements and the
+	// backend's email and profile claims unconfined, so a user host JWT
+	// whose OAuth scope withholds any of those families cannot mint one: a
+	// client the user consented `openid entitlements` would otherwise hand
+	// itself everything the user holds (#334). The refusal is the
+	// entitlement refusal's 403. First-party sessions, client_credentials
+	// callers and PATs are unaffected (auth.PATMintWithheldScope).
+	if withheld, refused := auth.PATMintWithheldScope(ac); refused {
+		log.V(1).Info("mint refused: the caller's OAuth scope withholds a family an API token carries",
+			"subject", requestingSub, "target", subject, "withheld", withheld)
+		denial.Write(w, r, denial.Opts{Outcome: denial.InsufficientScope, Issuer: hh.issuerAddressLocked()})
+		return
+	}
+
 	if hh.authConfig.TokenManager == nil {
 		log.Error(nil, "Token manager not configured")
 		http.Error(w, "Token manager not configured", http.StatusNotImplemented)

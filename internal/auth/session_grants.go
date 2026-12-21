@@ -341,6 +341,40 @@ func (s grantScope) allows(claim string) bool {
 	return s.all || slices.Contains(s.scopes, claim)
 }
 
+// patMintScopes are the scope families a PAT carries in full: its
+// subject's roles and entitlements (allGrants) and the backend's email and
+// profile claims, unconfined (PATAuthContext).
+var patMintScopes = []string{"roles", "entitlements", "email", "profile"}
+
+// PATMintWithheldScope reports the first of patMintScopes a user host JWT's
+// OAuth scope withholds, and true, when it does: such a token may not mint
+// a PAT, which would carry what the user did not consent its client (#334).
+// It is false for every other caller:
+//   - a first-party browser session, granted defaultSessionScopes, which
+//     holds all four;
+//   - a client_credentials token, governed by its own client's grants (the
+//     provisioned-subject mint included);
+//   - a PAT context, which carries `scp` and no `scope` (and is no identity
+//     at /-/apitokens/mint anyway);
+//   - a user host JWT with no `scope`: it acts with no grants at all
+//     (jwtGrantScope) and is marked attenuated (refreshSessionGrants), so
+//     the mint's own entitlement check refuses it.
+func PATMintWithheldScope(ac AuthContext) (string, bool) {
+	if _, scoped := ac["scope"]; !scoped {
+		return "", false
+	}
+	if _, ok := ac.ClientCredentialsSubject(); ok {
+		return "", false
+	}
+	scope := jwtGrantScope(ac)
+	for _, family := range patMintScopes {
+		if !scope.allows(family) {
+			return family, true
+		}
+	}
+	return "", false
+}
+
 // consentedBackendClaims is backend without the OAuth scope-controlled
 // identity claims (the email and profile families) scopes does not grant,
 // confined as SignIdentity confines a token it signs (sign.ConfineToScope),

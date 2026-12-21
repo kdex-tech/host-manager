@@ -148,6 +148,16 @@ read, such as `department`) is unaffected. An API token (PAT) is the user's
 own credential, not an OAuth delegation, so it gets the backend's identity
 claims unconfined.
 
+Because a PAT carries everything its user holds (all roles and
+entitlements, and the backend's `email` and `profile` claims unconfined),
+`/-/apitokens/mint` refuses, with the same 403 as a missing grant, a user
+JWT whose `scope` withholds any of `roles`, `entitlements`, `email` or
+`profile`: an OAuth client the user consented only `openid entitlements`
+cannot mint itself a broader credential. A first-party browser session is
+granted all of them and mints as before; a `client_credentials` caller
+(including the provisioned-subject mint) is governed by its own grants and
+is unaffected; a PAT is no identity at the mint endpoint at all.
+
 ## Token exchange: which functions may exchange into a function
 
 A function holding a caller's function access token (FAT) may trade it at
