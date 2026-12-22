@@ -158,6 +158,13 @@ granted all of them and mints as before; a `client_credentials` caller
 (including the provisioned-subject mint) is governed by its own grants and
 is unaffected; a PAT is no identity at the mint endpoint at all.
 
+Operator note: every successful mint is logged at V(1) (`mint succeeded`)
+with the caller (`subject`), the PAT's `target`, both kinds, how the caller
+authenticated, the `audience`, `action` and `scope` (each cut to 256 bytes),
+the expiry and the jti; never the token or the identity claims. `subject`
+and `target` are subject ids: if your IdP's `sub` is an email address, it
+appears in this log, as it does in the mint's refusal lines.
+
 ## Token exchange: which functions may exchange into a function
 
 A function holding a caller's function access token (FAT) may trade it at
@@ -215,11 +222,13 @@ Operator notes:
   `<function>-ingress` that host-manager did not write, a Role that
   predates the `networkpolicies` grant) does not stop the function's build
   and deploy: the function gets a `NetworkPolicyFailed` Warning event, its
-  `Degraded` condition turns `True` with reason `NetworkPolicyFailed`
-  (`Ready` is left as the function's own reconcile set it: the function
-  still serves), and the policy is retried. Once the policy is written,
-  `Degraded` clears. A `Degraded` the function already has for another
-  reason is not replaced. A foreign policy of that name is never changed.
+  `Degraded` condition turns `True` with reason `NetworkPolicyFailed` and a
+  fixed message pointing at that event (the error itself is in the event and
+  the controller log), `Ready` is left as the function's own reconcile set it
+  (the function still serves), and the policy is retried. Once the policy is
+  written, `Degraded` clears; a function that becomes service-backed has it
+  removed. A `Degraded` the function already has for another reason is not
+  replaced. A foreign policy of that name is never changed.
 
 Service-backed functions never get a policy, and a function that becomes
 service-backed loses its own. NetworkPolicies are additive, so a broader

@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -29,6 +28,7 @@ import (
 
 	kjob "github.com/kdex-tech/host-manager/internal/job"
 	"github.com/kdex-tech/host-manager/internal/packref"
+	"github.com/kdex-tech/host-manager/internal/utils"
 )
 
 // succeededPodGrace bounds how long a Job the cache reports Succeeded may lack
@@ -144,11 +144,7 @@ func quoteBadOutput(s string) string {
 	if len(s) <= badOutputQuoteLimit {
 		return fmt.Sprintf("%q", s)
 	}
-	cut := badOutputQuoteLimit
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return fmt.Sprintf("%q… (%d bytes)", s[:cut], len(s))
+	return fmt.Sprintf("%q… (%d bytes)", utils.TruncateUTF8(s, badOutputQuoteLimit), len(s))
 }
 
 // badOutputRebuilds returns the consecutive bad-output rebuilds recorded for

@@ -539,7 +539,8 @@ func (r *KDexFunctionReconciler) markBackendUnready(ctx context.Context, fn *kde
 		})
 	}
 	// A service-backed function gets no policy, so a NetworkPolicyFailed
-	// Degraded from when it was Knative-served is stale.
+	// Degraded from when it was Knative-served is stale: removed, as the
+	// ready path removes Degraded, not written False beside Ready=False.
 	setNetworkPolicyCondition(&fn.Status.Conditions, nil)
 	fn.Status.ObservedGeneration = fn.Generation
 	if !equality.Semantic.DeepEqual(*oldStatus, fn.Status) {

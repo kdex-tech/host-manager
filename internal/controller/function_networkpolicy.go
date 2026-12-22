@@ -7,11 +7,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -142,10 +142,13 @@ var errNetworkPolicyNotManaged = errors.New("a NetworkPolicy of that name exists
 // condition it is marked with (setNetworkPolicyCondition).
 const reasonNetworkPolicyFailed = "NetworkPolicyFailed"
 
-// networkPolicyMessageLimit caps, in bytes, the error quoted in the
-// Degraded condition's message: an apiserver error can be long, and the
-// Warning event and the log carry it whole.
-const networkPolicyMessageLimit = 1024
+// networkPolicyDegradedMessage is the message of the Degraded condition a
+// NetworkPolicy failure sets. It is fixed: the error's detail (an apiserver
+// error naming the controller's ServiceAccount, say) stays in the Warning
+// event and the log, the condition is readable by anyone who can get the
+// function, and a message that changed with each retried error would rewrite
+// the status on every retry.
+const networkPolicyDegradedMessage = "the function's NetworkPolicy could not be reconciled; see the NetworkPolicyFailed event"
 
 // setNetworkPolicyCondition puts the outcome of a function's NetworkPolicy
 // reconcile on its conditions. It sets only Degraded, so it runs after the
@@ -153,34 +156,26 @@ const networkPolicyMessageLimit = 1024
 // reconcile made it: a function without its policy still serves. A failure
 // marks it Degraded=True, reason NetworkPolicyFailed, unless Degraded is
 // already True for another reason, which it does not hide (the event and the
-// log still record the policy failure). A success clears only a Degraded
-// this set: another reason's Degraded stays.
+// log still record the policy failure). A success removes only a Degraded
+// this set, as the service-backed ready path removes Degraded: another
+// reason's Degraded stays. (On the origin path the pass-start reset has
+// already replaced it; the removal matters on markBackendUnready's path,
+// where nothing resets Degraded.)
 func setNetworkPolicyCondition(conditions *[]metav1.Condition, npErr error) {
 	degraded := kdexv1alpha1.GetCondition(*conditions, kdexv1alpha1.ConditionTypeDegraded)
 	ours := degraded != nil && degraded.Reason == reasonNetworkPolicyFailed
 	if npErr == nil {
-		if ours && degraded.Status == metav1.ConditionTrue {
-			kdexv1alpha1.SetConditions(conditions,
-				kdexv1alpha1.ConditionStatuses{Degraded: metav1.ConditionFalse},
-				kdexv1alpha1.ConditionReasonReconcileSuccess,
-				"function network policy reconciled")
+		if ours {
+			meta.RemoveStatusCondition(conditions, string(kdexv1alpha1.ConditionTypeDegraded))
 		}
 		return
 	}
 	if degraded != nil && degraded.Status == metav1.ConditionTrue && !ours {
 		return
 	}
-	msg := npErr.Error()
-	if len(msg) > networkPolicyMessageLimit {
-		cut := networkPolicyMessageLimit
-		for cut > 0 && !utf8.RuneStart(msg[cut]) {
-			cut--
-		}
-		msg = msg[:cut] + "…"
-	}
 	kdexv1alpha1.SetConditions(conditions,
 		kdexv1alpha1.ConditionStatuses{Degraded: metav1.ConditionTrue},
-		reasonNetworkPolicyFailed, msg)
+		reasonNetworkPolicyFailed, networkPolicyDegradedMessage)
 }
 
 // recordNetworkPolicyFailure logs err, the failure to reconcile fn's

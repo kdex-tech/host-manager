@@ -11,11 +11,13 @@ import (
 	"time"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
+	"github.com/go-logr/logr"
 	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
 	"github.com/kdex-tech/host-manager/internal/auth/denial"
 	kdexhttp "github.com/kdex-tech/host-manager/internal/http"
 	ko "github.com/kdex-tech/host-manager/internal/openapi"
+	"github.com/kdex-tech/host-manager/internal/utils"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -536,9 +538,10 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 	// what is refused is the target, not the caller's credential. The veto
 	// logs the refusal; the answer names neither the rule's subject nor the
 	// sub (#215).
+	callerKind := hh.authExchanger.ContextSubjectKind(ac)
 	var kind kdexv1alpha1.SubjectKind
 	if subject == requestingSub {
-		kind = hh.authExchanger.ContextSubjectKind(ac)
+		kind = callerKind
 	} else {
 		kind = hh.authExchanger.SubjectKindOf(subject)
 		if hh.authExchanger.VetoCredential(subject, kind, time.Now().Unix(), auth.SiteAPITokenMint) != nil {
@@ -547,7 +550,7 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	token, err := hh.authConfig.TokenManager.MintStatelessKey(audience, subject, kind, req.Action, req.Scope, ttl)
+	token, expires, err := hh.authConfig.TokenManager.MintStatelessKeyExpiring(audience, subject, kind, req.Action, req.Scope, ttl)
 	if errors.Is(err, apitoken.ErrTTLExceedsMax) {
 		log.V(1).Info("mint refused: ttl above the host maximum", "subject", requestingSub, "target", subject, "error", err.Error())
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -562,14 +565,20 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 	// The audit line of a mint, keyed as its refusals above are, so one grep
 	// finds both (#334). It carries what identifies the key (the jti, the
 	// revocation key derived from aud, sub and act) and never the token, its
-	// signature, or the subject's identity claims.
-	log.V(1).Info("mint succeeded",
-		"subject", requestingSub, "subjectKind", string(hh.authExchanger.ContextSubjectKind(ac)),
-		"method", mintAuthMethod(r.Context(), ac, provisioned),
-		"target", subject, "targetKind", string(kind), "verb", verb,
-		"audience", audience, "action", req.Action, "scope", req.Scope,
-		"expires", time.Now().Add(ttl).UTC().Format(time.RFC3339),
-		"jti", apitoken.GenerateJTI(audience, subject, req.Action))
+	// signature, or the subject's identity claims. audience, action and scope
+	// are the caller's free text, so each is quoted only up to
+	// mintLogFieldLimit bytes; the jti is over the whole values.
+	logMintSucceeded(log, func(l logr.Logger) {
+		l.Info("mint succeeded",
+			"subject", requestingSub, "subjectKind", string(callerKind),
+			"method", mintAuthMethod(r.Context(), ac, provisioned),
+			"target", subject, "targetKind", string(kind), "verb", verb,
+			"audience", utils.TruncateUTF8(audience, mintLogFieldLimit),
+			"action", utils.TruncateUTF8(req.Action, mintLogFieldLimit),
+			"scope", utils.TruncateUTF8(req.Scope, mintLogFieldLimit),
+			"expires", expires.UTC().Format(time.RFC3339),
+			"jti", apitoken.GenerateJTI(audience, subject, req.Action))
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	err = json.NewEncoder(w).Encode(MintResponse{Token: token})
@@ -577,6 +586,21 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		log.Error(err, "Failed to encode response")
 		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
 		return
+	}
+}
+
+// mintLogFieldLimit caps, in bytes, each caller-written field (audience,
+// action, scope) a mint's audit line quotes: the request body allows 64 KiB,
+// which a V(1) line on every mint should not amplify.
+const mintLogFieldLimit = 256
+
+// logMintSucceeded has write log a mint's audit line at V(1), calling it,
+// and so building the line's fields, only when that level is on: off by
+// default, the line then costs nothing. write logs its key/value pairs as the
+// refusal lines do, as call arguments.
+func logMintSucceeded(log logr.Logger, write func(logr.Logger)) {
+	if l := log.V(1); l.Enabled() {
+		write(l)
 	}
 }
 

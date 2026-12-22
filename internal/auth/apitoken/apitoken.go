@@ -606,6 +606,15 @@ func revokedNoEarlierThan(revokedAt string, issuedAt time.Time) bool {
 // kind for its whole life, so a kind this release does not know (or none) is
 // refused with ErrUnknownSubjectKind rather than recorded.
 func (tm *TokenManager) MintStatelessKey(aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope string, ttl time.Duration) (string, error) {
+	signed, _, err := tm.mintKey(aud, sub, kind, action, scope, "", ttl)
+	return signed, err
+}
+
+// MintStatelessKeyExpiring is MintStatelessKey that also returns the expiry
+// the token carries, for a caller that reports it (the mint's audit line,
+// #334) instead of recomputing it from the clock. It is the zero time when
+// no token is minted.
+func (tm *TokenManager) MintStatelessKeyExpiring(aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope string, ttl time.Duration) (string, time.Time, error) {
 	return tm.mintKey(aud, sub, kind, action, scope, "", ttl)
 }
 
@@ -619,11 +628,14 @@ func (tm *TokenManager) MintClientKey(aud, sub string, kind kdexv1alpha1.Subject
 	if clientID == "" {
 		return "", fmt.Errorf("refusing to mint a client API token for no client")
 	}
-	return tm.mintKey(aud, sub, kind, action, scope, clientID, ttl)
+	signed, _, err := tm.mintKey(aud, sub, kind, action, scope, clientID, ttl)
+	return signed, err
 }
 
-// mintKey mints a PASETO API token, recording clientID when it is non-empty.
-func (tm *TokenManager) mintKey(aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope, clientID string, ttl time.Duration) (string, error) {
+// mintKey mints a PASETO API token, recording clientID when it is non-empty,
+// and returns it with the expiry it carries (whole seconds, as the token
+// records it).
+func (tm *TokenManager) mintKey(aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope, clientID string, ttl time.Duration) (string, time.Time, error) {
 	// FAIL CLOSED, the PASETO half of the JWT rule in sign.Signer. A PAT is a
 	// credential; a credential that names nobody is not a supported
 	// configuration. paseto.Token.SetSubject would happily write `sub: ""`,
@@ -635,19 +647,19 @@ func (tm *TokenManager) mintKey(aud, sub string, kind kdexv1alpha1.SubjectKind, 
 		apitokenLog.Error(sign.ErrSubjectlessCredential,
 			"refusing to mint an API token for a credential that names nobody; "+sign.SubjectlessRemedy,
 			"audience", aud, "action", action)
-		return "", sign.ErrSubjectlessCredential
+		return "", time.Time{}, sign.ErrSubjectlessCredential
 	}
 
 	if !kind.Known() {
 		apitokenLog.Error(ErrUnknownSubjectKind, "refusing to mint an API token without a known subject kind",
 			"audience", aud, "action", action, "kind", string(kind))
-		return "", fmt.Errorf("%w: %q", ErrUnknownSubjectKind, kind)
+		return "", time.Time{}, fmt.Errorf("%w: %q", ErrUnknownSubjectKind, kind)
 	}
 
 	// Every mint path signs here, so the host's maximum holds whichever one
 	// computed ttl (host-manager#238).
 	if tm.maxTTL > 0 && ttl > tm.maxTTL {
-		return "", fmt.Errorf("%w: requested %s, maximum %s", ErrTTLExceedsMax, ttl, tm.maxTTL)
+		return "", time.Time{}, fmt.Errorf("%w: requested %s, maximum %s", ErrTTLExceedsMax, ttl, tm.maxTTL)
 	}
 
 	now := time.Now()
@@ -689,7 +701,9 @@ func (tm *TokenManager) mintKey(aud, sub string, kind kdexv1alpha1.SubjectKind, 
 
 	signed := token.V4Sign(*tm.activeKey.SecretKey, nil)
 
-	return tm.wrap(signed), nil
+	// The exp the token records, which SetExpiration writes in whole
+	// seconds.
+	return tm.wrap(signed), exp.Truncate(time.Second), nil
 }
 
 // ValidateToken parses and verifies a PASETO API token.

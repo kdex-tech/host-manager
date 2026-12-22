@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"unicode/utf8"
 
 	entitlements "github.com/kdex-tech/entitlements/go"
 	kdexhttp "github.com/kdex-tech/host-manager/internal/http"
+	"github.com/kdex-tech/host-manager/internal/utils"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -246,12 +246,5 @@ func hasWildcardContextOrName(check string) bool {
 // UTF-8 rune boundary so the echoed prefix stays well-formed. No marker is
 // appended: a listed string of exactly the cap may be a truncated one.
 func truncateCheck(check string) string {
-	if len(check) <= maxCheckStringBytes {
-		return check
-	}
-	n := maxCheckStringBytes
-	for n > 0 && !utf8.RuneStart(check[n]) {
-		n--
-	}
-	return check[:n]
+	return utils.TruncateUTF8(check, maxCheckStringBytes)
 }
