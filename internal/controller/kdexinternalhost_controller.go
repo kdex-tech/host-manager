@@ -348,7 +348,11 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if internalHost.Spec.IsConfigured(defaultBackendServerImage) {
-		seenPaths[internalHost.Spec.IngressPath] = true
+		// An empty ingressPath is skipped and reported below (#187); it
+		// claims no path, so two of them are not a "duplicated path".
+		if internalHost.Spec.IngressPath != "" {
+			seenPaths[internalHost.Spec.IngressPath] = true
+		}
 		requiredBackends = append(requiredBackends, resolvedBackend{
 			Backend:   internalHost.Spec.Backend,
 			Kind:      "KDexHost",
@@ -488,15 +492,17 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			continue
 		}
 
-		if seenPaths[backend.IngressPath] {
-			err = fmt.Errorf(
-				"duplicated path %s, paths must be unique across backends and pages, obj: %s/%s, kind: %s",
-				backend.IngressPath, ref.Namespace, ref.Name, ref.Kind,
-			)
+		if backend.IngressPath != "" {
+			if seenPaths[backend.IngressPath] {
+				err = fmt.Errorf(
+					"duplicated path %s, paths must be unique across backends and pages, obj: %s/%s, kind: %s",
+					backend.IngressPath, ref.Namespace, ref.Name, ref.Kind,
+				)
 
-			return fail(err)
+				return fail(err)
+			}
+			seenPaths[backend.IngressPath] = true
 		}
-		seenPaths[backend.IngressPath] = true
 
 		requiredBackends = append(requiredBackends, resolvedBackend{
 			Backend:   backend,
@@ -504,6 +510,18 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			Name:      ref.Name,
 			Namespace: ref.Namespace,
 		})
+	}
+
+	// A configured backend with an empty ingressPath is a config error: it
+	// would be routed at "" (which the apiserver rejects, taking the whole
+	// route with it) and deployed with PATH_PREFIX="". Skip it entirely (no
+	// route, no Deployment, no Service; cleanupObsoleteBackends removes any
+	// an earlier reconcile created) and report it on Degraded, so the rest
+	// of the host still routes (#187).
+	requiredBackends, emptyPathBackends := splitEmptyIngressPaths(requiredBackends, defaultBackendServerImage)
+	degradedCauses := emptyIngressPathCauses(emptyPathBackends)
+	if len(emptyPathBackends) > 0 {
+		log.Info("skipping backends with an empty ingressPath", "backends", backendLabels(emptyPathBackends))
 	}
 
 	log.V(2).Info(
@@ -867,7 +885,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		)
 		// Runs AFTER the SetConditions above so it has the last word on
 		// Degraded specifically -- see setRouteCollisionCondition.
-		r.setRouteCollisionCondition(&internalHost)
+		r.setRouteCollisionCondition(&internalHost, degradedCauses)
 		log.V(1).Info("reconciled; packages image pending")
 		return packagesRequeue, nil
 	}
@@ -884,7 +902,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	)
 	// Runs AFTER the SetConditions above so it has the last word on Degraded
 	// specifically -- see setRouteCollisionCondition.
-	r.setRouteCollisionCondition(&internalHost)
+	r.setRouteCollisionCondition(&internalHost, degradedCauses)
 
 	log.V(1).Info("reconciled")
 
@@ -1526,6 +1544,10 @@ func (r *KDexInternalHostReconciler) createOrUpdateIngress(
 			}
 
 			for _, rb := range backends {
+				// Defence in depth: Reconcile already drops these (#187).
+				if rb.Backend.IngressPath == "" {
+					continue
+				}
 				name := fmt.Sprintf("%s-%s", internalHost.Name, rb.Name)
 				for _, rule := range rules {
 					rule.HTTP.Paths = append(rule.HTTP.Paths,
@@ -1682,6 +1704,10 @@ func (r *KDexInternalHostReconciler) createOrUpdateHTTPRoute(
 			rules := make([]gatewayv1.HTTPRouteRule, 0, 1+len(backends))
 
 			for _, rb := range backends {
+				// Defence in depth: Reconcile already drops these (#187).
+				if rb.Backend.IngressPath == "" {
+					continue
+				}
 				backendName := gatewayv1.ObjectName(fmt.Sprintf("%s-%s", internalHost.Name, rb.Name))
 				path := rb.Backend.IngressPath
 				rules = append(rules, gatewayv1.HTTPRouteRule{
@@ -2287,24 +2313,108 @@ const routeCollisionConditionReason kdexv1alpha1.ConditionReason = "RouteCollisi
 // up and serving every route except the refused loser's page, so Ready
 // continues to reflect that. Degraded is the independent, additional signal
 // that something needs an operator's attention.
-func (r *KDexInternalHostReconciler) setRouteCollisionCondition(internalHost *kdexv1alpha1.KDexInternalHost) {
-	collisions := r.HostHandler.RouteCollisions()
-	if len(collisions) == 0 {
+//
+// It is the host's single Degraded computation: causes holds the ones the
+// reconcile found (an empty ingressPath, #187), route collisions are added
+// first, and setDegradedCauses renders them all into one condition.
+func (r *KDexInternalHostReconciler) setRouteCollisionCondition(internalHost *kdexv1alpha1.KDexInternalHost, causes []degradedCause) {
+	if collisions := r.HostHandler.RouteCollisions(); len(collisions) > 0 {
+		causes = append([]degradedCause{{
+			reason:  routeCollisionConditionReason,
+			message: formatRouteCollisions(collisions),
+		}}, causes...)
+	}
+	setDegradedCauses(&internalHost.Status.Conditions, causes)
+}
+
+// emptyIngressPathConditionReason is the Degraded reason when a configured
+// backend has an empty ingressPath and is skipped (#187).
+const emptyIngressPathConditionReason kdexv1alpha1.ConditionReason = "EmptyIngressPath"
+
+// multipleDegradedCausesReason is the Degraded reason when more than one
+// kind of cause applies; the message names each with its own reason.
+const multipleDegradedCausesReason kdexv1alpha1.ConditionReason = "Multiple"
+
+// degradedCause is one reason the host is Degraded while it still serves.
+type degradedCause struct {
+	reason  kdexv1alpha1.ConditionReason
+	message string
+}
+
+// setDegradedCauses writes only Degraded (Ready and Progressing are left as
+// the caller set them): False with no causes; with one, its reason and
+// message; with several, reason Multiple and every cause as
+// "<reason>: <message>", joined by " | ".
+func setDegradedCauses(conditions *[]metav1.Condition, causes []degradedCause) {
+	if len(causes) == 0 {
 		kdexv1alpha1.SetConditions(
-			&internalHost.Status.Conditions,
+			conditions,
 			kdexv1alpha1.ConditionStatuses{Degraded: metav1.ConditionFalse},
 			kdexv1alpha1.ConditionReasonReconcileSuccess,
-			"no route collisions",
+			"no route collisions or misconfigured backends",
 		)
 		return
 	}
 
+	reason, message := causes[0].reason, causes[0].message
+	if len(causes) > 1 {
+		reason = multipleDegradedCausesReason
+		parts := make([]string, len(causes))
+		for i, c := range causes {
+			parts[i] = fmt.Sprintf("%s: %s", c.reason, c.message)
+		}
+		message = strings.Join(parts, " | ")
+	}
 	kdexv1alpha1.SetConditions(
-		&internalHost.Status.Conditions,
+		conditions,
 		kdexv1alpha1.ConditionStatuses{Degraded: metav1.ConditionTrue},
-		routeCollisionConditionReason,
-		formatRouteCollisions(collisions),
+		reason,
+		message,
 	)
+}
+
+// splitEmptyIngressPaths returns the backends to deploy and route, and the
+// configured ones skipped because their ingressPath is empty (#187). Only
+// emptiness is checked: the CRD owns the ingressPath pattern.
+func splitEmptyIngressPaths(backends []resolvedBackend, defaultServerImage string) (kept, skipped []resolvedBackend) {
+	kept = make([]resolvedBackend, 0, len(backends))
+	for _, rb := range backends {
+		if rb.Backend.IngressPath == "" && rb.Backend.IsConfigured(defaultServerImage) {
+			skipped = append(skipped, rb)
+			continue
+		}
+		kept = append(kept, rb)
+	}
+	return kept, skipped
+}
+
+// emptyIngressPathCauses is one EmptyIngressPath cause naming every skipped
+// backend, or nil when there are none.
+func emptyIngressPathCauses(skipped []resolvedBackend) []degradedCause {
+	if len(skipped) == 0 {
+		return nil
+	}
+	return []degradedCause{{
+		reason: emptyIngressPathConditionReason,
+		message: fmt.Sprintf(
+			"%d backend(s) with an image but an empty ingressPath are not routed and get no Deployment or Service: %s",
+			len(skipped), strings.Join(backendLabels(skipped), ", "),
+		),
+	}}
+}
+
+// backendLabels renders each backend's CR as kind/namespace/name, or
+// kind/name when it is cluster-scoped.
+func backendLabels(backends []resolvedBackend) []string {
+	labels := make([]string, 0, len(backends))
+	for _, rb := range backends {
+		if rb.Namespace == "" {
+			labels = append(labels, rb.Kind+"/"+rb.Name)
+			continue
+		}
+		labels = append(labels, rb.Kind+"/"+rb.Namespace+"/"+rb.Name)
+	}
+	return labels
 }
 
 // formatRouteCollisions renders collisions as a single Degraded-condition

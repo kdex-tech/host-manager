@@ -412,6 +412,24 @@ A service-backed `KDexFunction` (`spec.backend.type: Service`) reports:
   `Progressing` is removed
   ([#330](https://github.com/kdex-tech/host-manager/issues/330)).
 
+## A backend with an empty ingressPath
+
+A theme, script library, app or host whose backend has an image
+(`staticImage`, or a `serverImage` other than the default) but an empty
+`ingressPath` is a configuration error. It is skipped: it gets no route, no
+Deployment and no Service (any an earlier version created are removed),
+and the rest of the host still routes. The host's `Degraded` condition
+turns `True` with reason `EmptyIngressPath` and names each skipped CR as
+`kind/namespace/name`, once the reconcile gets past waiting for the host's
+other backend Deployments. Two such backends no longer fail the host with a
+`duplicated path` error
+([#187](https://github.com/kdex-tech/host-manager/issues/187)).
+
+`Degraded` is one condition for every cause the host reports while it keeps
+serving (route collisions, empty ingressPaths). With one cause it carries
+that cause's reason; with several, the reason is `Multiple` and the message
+lists each as `<reason>: <message>`, separated by ` | `.
+
 ## Auth Event Hooks (`http-event-hook` Secret)
 
 The host-manager can notify (advisory) or gate (enforcing) external HTTP
