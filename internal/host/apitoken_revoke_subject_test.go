@@ -176,8 +176,7 @@ func TestProxy_APITokenIdentityCarriesIssuedAt(t *testing.T) {
 	// A revocation of api-bob well before the key below is minted.
 	cm, err := cache.NewCacheManager("", "proxy-iat-test", nil)
 	require.NoError(t, err)
-	store, _ := apitoken.RevocationCaches(cm)
-	cutoffTM, err := apitoken.NewTokenManager("issuer", apitoken.GenerateDevmodeKeyPair(), store)
+	cutoffTM, err := apitoken.NewTokenManager("issuer", apitoken.GenerateDevmodeKeyPair(), apitoken.RevocationCache(cm))
 	require.NoError(t, err)
 	require.NoError(t, cutoffTM.RevokeSubject(t.Context(), "api-bob", 0))
 	time.Sleep(1100 * time.Millisecond) // iat is whole seconds

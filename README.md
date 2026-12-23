@@ -66,6 +66,10 @@ make uninstall
 make undeploy
 ```
 
+### Upgrading
+
+Rollback below v0.28.0 is no longer supported: API-token revocations live only in the `apitoken-revocation-v2` cache class, and the legacy `apitoken-revocation` class that releases before v0.28.0 read is no longer written or read. A replica older than v0.28.0 would not see revocations made since, so upgrade from v0.28.0 or later and never roll back below it ([#259](https://github.com/kdex-tech/host-manager/issues/259)).
+
 ## Project Distribution
 
 Following the options to release and provide this solution to the users.

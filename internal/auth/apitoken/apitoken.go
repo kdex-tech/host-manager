@@ -52,24 +52,15 @@ const RevocationHorizon = 10 * 365 * 24 * time.Hour
 // losing it makes a revoked token valid again. See kdex-tech/host-manager#245.
 const RevocationClass = "apitoken-revocation-v2"
 
-// LegacyRevocationClass is the cycled class revocations lived in up to
-// v0.27.x, where every host reconfiguration abandoned them. TokenManager still
-// reads and writes it (WithLegacyRevocationCache) so that, during a rolling
-// upgrade, a replica on v0.27.x and one on v0.28.0 honour each other's
-// revocations, and a rollback below v0.28.0 keeps the ones made since.
+// RevocationCache returns the revocation store, created with the options every
+// caller must agree on. MaxItems 0 means unbounded: the in-memory backend
+// would otherwise evict a revocation to make room, which un-revokes a token.
 //
-// LEGACY(#259): remove with every LEGACY(#259) site, once every host has run
-// v0.28.0 or later and a rollback below it is no longer supported.
-const LegacyRevocationClass = "apitoken-revocation"
-
-// RevocationCaches returns the revocation store and the legacy class, created
-// with the options every caller must agree on. MaxItems 0 means unbounded:
-// the in-memory backend would otherwise evict a revocation to make room,
-// which un-revokes a token.
-func RevocationCaches(cm cache.CacheManager) (store, legacy cache.Cache) {
-	store = cm.GetCache(RevocationClass, cache.CacheOptions{MaxItems: new(0), Uncycled: true})
-	legacy = cm.GetCache(LegacyRevocationClass, cache.CacheOptions{}) // LEGACY(#259)
-	return store, legacy
+// Revocations made before v0.28.0 lived in a cycled class this release no
+// longer reads, so a rollback below v0.28.0 is not supported
+// (kdex-tech/host-manager#259).
+func RevocationCache(cm cache.CacheManager) cache.Cache {
+	return cm.GetCache(RevocationClass, cache.CacheOptions{MaxItems: new(0), Uncycled: true})
 }
 
 // subjectRevocationPrefix namespaces subject-wide revocations. A jti is bare
@@ -147,10 +138,7 @@ type TokenManager struct {
 	keyPairs        KeyPairs
 	maxTTL          time.Duration
 	revocationCache cache.Cache
-	// legacyRevocationCache is LegacyRevocationClass, nil when not wired.
-	// LEGACY(#259).
-	legacyRevocationCache cache.Cache
-	tokenPrefix           string
+	tokenPrefix     string
 }
 
 func APITokenManagerLoader(
@@ -251,14 +239,6 @@ func (tm *TokenManager) WithMaxTTL(maxTTL time.Duration) *TokenManager {
 	return tm
 }
 
-// WithLegacyRevocationCache also reads and writes per-token revocations in
-// LegacyRevocationClass, for the rolling upgrade and rollback it describes.
-// Returns the receiver for chaining. LEGACY(#259).
-func (tm *TokenManager) WithLegacyRevocationCache(legacy cache.Cache) *TokenManager {
-	tm.legacyRevocationCache = legacy
-	return tm
-}
-
 // MaxTTL returns the host's maximum API token lifetime, zero when unbounded.
 func (tm *TokenManager) MaxTTL() time.Duration {
 	return tm.maxTTL
@@ -271,16 +251,9 @@ func (tm *TokenManager) RevocationTTL() time.Duration {
 }
 
 // revoke records that every token carrying jti and issued up to now is
-// revoked, for at least RevocationTTL, in the revocation store and in the
-// legacy class when one is wired.
+// revoked, for at least RevocationTTL, in the revocation store.
 func (tm *TokenManager) revoke(ctx context.Context, jti string, ttl time.Duration) error {
-	if err := tm.recordRevocation(ctx, tm.revocationCache, jti, ttl); err != nil {
-		return err
-	}
-	if tm.legacyRevocationCache != nil { // LEGACY(#259)
-		return tm.recordRevocation(ctx, tm.legacyRevocationCache, jti, ttl)
-	}
-	return nil
+	return tm.recordRevocation(ctx, tm.revocationCache, jti, ttl)
 }
 
 // recordRevocation stores now as key's revocation time in store, atomically
@@ -304,34 +277,6 @@ func (tm *TokenManager) recordRevocation(ctx context.Context, store cache.Cache,
 		return now.Format(time.RFC3339Nano), true
 	}, cache.WithTTL(max(ttl, tm.RevocationTTL())))
 	return err
-}
-
-// latestRevocation is the later of two stored revocations of one key. Two
-// times compare as times. A value with no readable time was written before
-// revocations carried one, so a timed value is the later write: it replaced
-// the untimed one when the key was re-revoked (recordRevocation), and
-// re-imposing the untimed one would revoke a key legitimately re-minted
-// since. Between two untimed values, a is kept.
-//
-// This assumes nothing that writes untimed values (host-manager v0.25.x or
-// earlier) still runs beside a later version: the fleet has been on v0.26.0
-// or later since 2026-10-20, and a rollback below v0.26.0 is not supported.
-func latestRevocation(a, b string) string {
-	at, aerr := time.Parse(time.RFC3339Nano, a)
-	bt, berr := time.Parse(time.RFC3339Nano, b)
-	switch {
-	case aerr != nil:
-		if berr != nil {
-			return a
-		}
-		return b
-	case berr != nil:
-		return a
-	case bt.After(at):
-		return b
-	default:
-		return a
-	}
 }
 
 // CapTTL shortens ttl to the host's maximum. It is for lifetimes the server
@@ -394,11 +339,7 @@ func (tm *TokenManager) RevokeByMetadata(ctx context.Context, aud, sub, act stri
 // including a silent one through an upstream IdP, whose session this does
 // not end) is valid. Like a
 // per-token revocation it lasts at least RevocationTTL and never moves back.
-//
-// It is written only to the revocation store: a replica on v0.27.x or earlier
-// cannot read it, so it takes effect host-wide once every replica runs
-// v0.28.0, and a rollback below v0.28.0 drops it. See
-// kdex-tech/host-manager#257.
+// See kdex-tech/host-manager#257.
 func (tm *TokenManager) RevokeSubject(ctx context.Context, sub string, ttl time.Duration) error {
 	if tm.revocationCache == nil {
 		return fmt.Errorf("revocation cache not configured")
@@ -427,62 +368,6 @@ func (tm *TokenManager) SubjectRevokedSince(ctx context.Context, sub string, iss
 func subjectRevocationKey(sub string) string {
 	hash := sha256.Sum256([]byte(sub))
 	return subjectRevocationPrefix + hex.EncodeToString(hash[:])
-}
-
-// AdoptStrandedRevocations merges into the revocation store every revocation
-// LegacyRevocationClass holds under any host generation, so the ones host
-// reconfigurations stranded are in force again. Each key keeps the later
-// (latestRevocation) of what the store has and what any generation holds, atomically
-// against concurrent revocations, so nothing moves back in time. It returns
-// how many entries it strengthened, and is idempotent and safe to run on
-// every replica at once. See kdex-tech/host-manager#245.
-//
-// LEGACY(#259): remove with LegacyRevocationClass.
-func (tm *TokenManager) AdoptStrandedRevocations(ctx context.Context, cm cache.CacheManager) (int, error) {
-	if tm.revocationCache == nil {
-		return 0, fmt.Errorf("revocation cache not configured")
-	}
-
-	stranded := map[string]cache.Entry{}
-	err := cm.ScanGenerations(ctx, LegacyRevocationClass, func(e cache.Entry) error {
-		if prev, seen := stranded[e.Key]; seen {
-			e.Value = latestRevocation(prev.Value, e.Value)
-			e.TTL = max(prev.TTL, e.TTL)
-		}
-		stranded[e.Key] = e
-		return nil
-	})
-	if err != nil {
-		return 0, err
-	}
-
-	adopted := 0
-	for jti, e := range stranded {
-		// A plain read first: the dual write keeps the two classes equal
-		// for nearly every key, and Update's transaction costs three round
-		// trips.
-		if current, found, _, err := tm.revocationCache.Get(ctx, jti); err == nil && found && latestRevocation(current, e.Value) == current {
-			continue
-		}
-		ttl := e.TTL
-		if ttl <= 0 {
-			ttl = tm.RevocationTTL()
-		}
-		wrote, err := tm.revocationCache.Update(ctx, jti, func(current string, found bool) (string, bool) {
-			if !found {
-				return e.Value, true
-			}
-			merged := latestRevocation(current, e.Value)
-			return merged, merged != current
-		}, cache.WithTTL(ttl))
-		if err != nil {
-			return adopted, err
-		}
-		if wrote {
-			adopted++
-		}
-	}
-	return adopted, nil
 }
 
 func (tm *TokenManager) RevokeToken(ctx context.Context, signed string) error {
@@ -540,10 +425,10 @@ func (tm *TokenManager) RevokeToken(ctx context.Context, signed string) error {
 	return tm.revoke(ctx, jti, ttl)
 }
 
-// revoked reports whether a revocation covers token: one of its jti, in the
-// revocation store or the legacy class, or one of its subject. The lookups
-// run concurrently, which valkey-go pipelines into about one round trip. A
-// store that cannot be read fails the check rather than admitting the token.
+// revoked reports whether a revocation covers token: one of its jti or one of
+// its subject, in the revocation store. The lookups run concurrently, which
+// valkey-go pipelines into about one round trip. A store that cannot be read
+// fails the check rather than admitting the token.
 func (tm *TokenManager) revoked(ctx context.Context, token *paseto.Token) (bool, error) {
 	jti, err := token.GetJti()
 	if err != nil {
@@ -554,21 +439,14 @@ func (tm *TokenManager) revoked(ctx context.Context, token *paseto.Token) (bool,
 		return false, err
 	}
 
-	type lookup struct {
-		store cache.Cache
-		key   string
-	}
-	lookups := []lookup{{tm.revocationCache, jti}, {tm.revocationCache, subjectRevocationKey(sub)}}
-	if tm.legacyRevocationCache != nil { // LEGACY(#259)
-		lookups = append(lookups, lookup{tm.legacyRevocationCache, jti})
-	}
+	keys := []string{jti, subjectRevocationKey(sub)}
 
-	revoked := make([]bool, len(lookups))
-	errs := make([]error, len(lookups))
+	revoked := make([]bool, len(keys))
+	errs := make([]error, len(keys))
 	var wg sync.WaitGroup
-	for i, l := range lookups {
+	for i, key := range keys {
 		wg.Go(func() {
-			revokedAt, found, _, err := l.store.Get(ctx, l.key)
+			revokedAt, found, _, err := tm.revocationCache.Get(ctx, key)
 			revoked[i], errs[i] = found && issuedNoLaterThan(token, revokedAt), err
 		})
 	}

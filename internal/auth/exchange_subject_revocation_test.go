@@ -21,13 +21,12 @@ import (
 )
 
 // revocationTokenManager is a TokenManager on its own in-memory revocation
-// store, wired as the controller wires one (apitoken.RevocationCaches).
+// store, wired as the controller wires one (apitoken.RevocationCache).
 func revocationTokenManager(t *testing.T, issuer string) *apitoken.TokenManager {
 	t.Helper()
 	cm, err := cache.NewCacheManager("", "subject-revocation-test", nil)
 	require.NoError(t, err)
-	store, _ := apitoken.RevocationCaches(cm)
-	tm, err := apitoken.NewTokenManager(issuer, apitoken.GenerateDevmodeKeyPair(), store)
+	tm, err := apitoken.NewTokenManager(issuer, apitoken.GenerateDevmodeKeyPair(), apitoken.RevocationCache(cm))
 	require.NoError(t, err)
 	return tm
 }
