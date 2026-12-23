@@ -320,6 +320,34 @@ func TestBumpGrantGeneration_FailedWriteIsLogged(t *testing.T) {
 	assert.Contains(t, logged.String(), errCacheBackendDown.Error())
 }
 
+// #319 follow-up: TryBumpGrantGeneration returns a failed generation write,
+// so the reconcile can retry the bump instead of recording it as done. A
+// write that lands returns nil and moves the generation; a nil Exchanger, or
+// one without a generation cache, has nothing to bump.
+func TestTryBumpGrantGeneration_ReturnsFailedWrite(t *testing.T) {
+	p := &lookupCountingProvider{}
+	_, ex := newLookupExchanger(t, p)
+	ctx := context.Background()
+
+	working := ex.grantGenCache
+	ex.grantGenCache = failingSetCache{working}
+	err := ex.TryBumpGrantGeneration(ctx)
+	require.ErrorIs(t, err, errCacheBackendDown)
+
+	ex.grantGenCache = working
+	require.NoError(t, ex.TryBumpGrantGeneration(ctx))
+	first, ok := ex.grantGeneration(ctx)
+	require.True(t, ok)
+	require.NotEmpty(t, first, "a write that lands moves the generation")
+	require.NoError(t, ex.TryBumpGrantGeneration(ctx))
+	second, _ := ex.grantGeneration(ctx)
+	assert.NotEqual(t, first, second)
+
+	var nilEx *Exchanger
+	assert.NoError(t, nilEx.TryBumpGrantGeneration(ctx))
+	assert.NoError(t, (&Exchanger{}).TryBumpGrantGeneration(ctx))
+}
+
 // R-6b: a replica that has never seen a generation keeps the first-bump
 // semantics: a missing key is the "" generation, and it caches.
 func TestLiveGrantsCache_NeverBumpedGenerationStillCaches(t *testing.T) {

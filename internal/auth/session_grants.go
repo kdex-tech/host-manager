@@ -61,21 +61,31 @@ func (e *Exchanger) grantGeneration(ctx context.Context) (string, bool) {
 // BumpGrantGeneration advances the shared grant generation so every cached
 // live grant resolve (a browser session's, a bearer JWT's or a PAT's)
 // becomes stale and is re-resolved on the next request.
-// Called from the proxy when a membership mutation succeeds (#203), and from
-// the KDexInternalHost reconcile after the host swap when the host's
-// KDexRoles or KDexRoleBindings changed (#319).
+// Called from the proxy when a membership mutation succeeds (#203).
 //
-// A failed write is logged and not returned: neither caller can undo what
-// it is reporting, and the grant TTL bounds how long a cached resolve can
-// lag it.
+// A failed write is logged and not returned: the proxy cannot undo the
+// mutation it is reporting, and the grant TTL bounds how long a cached
+// resolve can lag it. A caller that can retry uses TryBumpGrantGeneration.
+func (e *Exchanger) BumpGrantGeneration(ctx context.Context) {
+	if err := e.TryBumpGrantGeneration(ctx); err != nil {
+		logf.FromContext(ctx).Error(err, "could not bump the grant generation; cached grants may lag until they expire",
+			"grantTTL", sessionGrantTTL)
+	}
+}
+
+// TryBumpGrantGeneration is BumpGrantGeneration, returning a failed write
+// instead of logging it. The KDexInternalHost reconcile calls it after the
+// host swap when a grant input changed, and records the change as done only
+// when it returns nil, so the next reconcile retries a failed bump (#319).
+// A nil Exchanger, or one without a generation cache, has nothing to bump.
 //
 // The token is a per-process random nonce plus a monotonic counter, NOT a
 // wall-clock stamp: the value is used as an equality/cache-key token and must be
 // unique across the 60s TTL window regardless of clock behaviour, so a backward
 // clock step can never reproduce a still-cached generation value (DI-F2/SEC-S4).
-func (e *Exchanger) BumpGrantGeneration(ctx context.Context) {
+func (e *Exchanger) TryBumpGrantGeneration(ctx context.Context) error {
 	if e == nil || e.grantGenCache == nil {
-		return
+		return nil
 	}
 	gen := e.grantGenNonce + "-" + strconv.FormatUint(e.grantGenSeq.Add(1), 10)
 	if e.grantGenNonce == "" {
@@ -87,10 +97,7 @@ func (e *Exchanger) BumpGrantGeneration(ctx context.Context) {
 	// This replica now knows a bumped generation exists, so from here a
 	// missing key is a lost generation, even if this write failed.
 	e.grantGenSeen.Store(true)
-	if err := e.grantGenCache.Set(ctx, grantGenKey, gen); err != nil {
-		logf.FromContext(ctx).Error(err, "could not bump the grant generation; cached grants may lag until they expire",
-			"grantTTL", sessionGrantTTL)
-	}
+	return e.grantGenCache.Set(ctx, grantGenKey, gen)
 }
 
 // takesBackendLookup reports whether a subject bound as bs takes backend

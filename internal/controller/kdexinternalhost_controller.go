@@ -107,9 +107,13 @@ type KDexInternalHostReconciler struct {
 		since time.Time
 	}
 
-	// grantTables is the digest of the KDexRoles and KDexRoleBindings the
-	// last host swap installed; see grantTablesDigest (#319).
+	// grantTables is the grant-input digest the last host swap installed;
+	// see grantTablesDigest (#319).
 	grantTables grantTablesDigest
+
+	// grantBump bumps the grant generation; nil means
+	// (*auth.Exchanger).TryBumpGrantGeneration. Tests inject one.
+	grantBump func(context.Context, *auth.Exchanger) error
 
 	// now is the reconciler's clock; nil means time.Now. Tests inject one.
 	now func() time.Time
@@ -716,6 +720,9 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return fail(err)
 	}
 
+	// lookupSources are the Secrets the lookups below read: a grant input
+	// (grantInputsDigest), like the role tables.
+	lookupSources := secrets.Filter(auth.IsSubjectSecret)
 	authLookups := []auth.Lookup{
 		auth.NewSecretLookup(secrets),
 	}
@@ -730,12 +737,14 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			return fail(err)
 		}
 		authLookups = append(authLookups, httpLookup)
+		lookupSources = append(lookupSources, *httpLookupSecret)
 	}
 
 	ldapSecret := secrets.Find(func(s corev1.Secret) bool { return s.Annotations["kdex.dev/secret-type"] == "ldap" })
 	if ldapSecret != nil {
 		// Put ldap lookup first
 		authLookups = append([]auth.Lookup{auth.NewLDAPLookup(*ldapSecret)}, authLookups...)
+		lookupSources = append(lookupSources, *ldapSecret)
 	}
 
 	rp, err := auth.NewRoleProvider(
@@ -851,15 +860,25 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	log.V(3).Info("host has been set")
 
-	// A KDexRole or KDexRoleBinding change rebuilt rp above, but the grant
-	// cache outlives the swap, so cached resolves would keep the old grants
-	// until they expire. Bump only now, after SetHost: a bump before the swap
-	// would let a request re-resolve against the old provider and cache its
-	// grants under the new generation. Never on the first build in this
-	// process, and never when neither table moved (#319).
-	if r.grantTables.changed(rp) {
-		log.Info("KDexRoles or KDexRoleBindings changed; bumping the grant generation")
-		authExchanger.BumpGrantGeneration(ctx)
+	// A grant input change (grantInputsDigest) rebuilt rp and the Exchanger
+	// above, but the grant cache outlives the swap, so cached resolves would
+	// keep the old grants until they expire. Bump only now, after SetHost: a
+	// bump before the swap would let a request re-resolve against the old
+	// provider and cache its grants under the new generation. Never on the
+	// first build in this process, and never when no input moved. The digest
+	// is committed only once the bump lands; a failed bump requeues, and the
+	// next reconcile retries it (#319).
+	var grantRetry ctrl.Result
+	grantDigest := grantInputsDigest(rp, lookupSources, effectiveClaimMappings(&internalHost.Spec))
+	if !r.grantTables.moved(grantDigest) {
+		r.grantTables.commit(grantDigest)
+	} else if bumpErr := r.bumpGrantGeneration(ctx, authExchanger); bumpErr != nil {
+		log.Error(bumpErr, "could not bump the grant generation after a grant input changed; the next reconcile retries it",
+			"after", r.RequeueDelay)
+		grantRetry = ctrl.Result{RequeueAfter: r.RequeueDelay}
+	} else {
+		log.Info("a grant input changed (KDexRoles, KDexRoleBindings, lookup Secrets or claimMappings); bumped the grant generation")
+		r.grantTables.commit(grantDigest)
 	}
 
 	// Function routes are now registered (SetHost above). If the front-end
@@ -887,6 +906,9 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		// Degraded specifically -- see setRouteCollisionCondition.
 		r.setRouteCollisionCondition(&internalHost, degradedCauses)
 		log.V(1).Info("reconciled; packages image pending")
+		if grantRetry.RequeueAfter > 0 && grantRetry.RequeueAfter < packagesRequeue.RequeueAfter {
+			return grantRetry, nil
+		}
 		return packagesRequeue, nil
 	}
 
@@ -906,7 +928,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	log.V(1).Info("reconciled")
 
-	return ctrl.Result{}, nil
+	return grantRetry, nil
 }
 
 // functionHostWatchPredicate decides which KDexFunction events fan out to the

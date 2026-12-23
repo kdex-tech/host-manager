@@ -130,9 +130,21 @@ outage never affects clients, and a Lookup backend that is itself a client
 (it mints its own `client_credentials` token to answer a Lookup) never waits
 on itself.
 
-A `KDexRole` or `KDexRoleBinding` edit, including one applied out of band
-(`kubectl apply`, GitOps), takes effect at the next request after the host
-reconciles it, for every credential (cookie, bearer JWT, PAT).
+A change to any input of a credential's live grants takes effect at the
+next request after the host reconciles it, for every credential (cookie,
+bearer JWT, PAT), including a change applied out of band (`kubectl apply`,
+GitOps). The inputs are:
+
+- the host's `KDexRole`s and `KDexRoleBinding`s;
+- the lookup Secrets the host's `secretSelector` selects: the `ldap` Secret,
+  every `subject` Secret, and the active `http-lookup-auth` Secret (any
+  write to one counts, as does one added, removed or renamed);
+- the host's `claimMappings`, and those of every applied
+  `KDexHostExtension`.
+
+If the host cannot write the new grant generation to the shared cache, it
+retries on its next reconcile, which it requeues; until then, cached grants
+expire within the grant TTL (60 s).
 
 A user's backend claims reach a function's own `claimMappings` the same way
 on every path: the token endpoint's mint (token exchange), an API token

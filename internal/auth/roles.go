@@ -884,9 +884,15 @@ type secretLookup struct {
 
 var _ Lookup = (*secretLookup)(nil)
 
+// IsSubjectSecret reports whether s is a subject Secret: one the Secret
+// lookup reads (NewSecretLookup).
+func IsSubjectSecret(s corev1.Secret) bool {
+	return s.Annotations["kdex.dev/secret-type"] == "subject"
+}
+
 func NewSecretLookup(secrets kdexv1alpha1.Secrets) *secretLookup {
 	return &secretLookup{
-		secrets: secrets.Filter(func(s corev1.Secret) bool { return s.Annotations["kdex.dev/secret-type"] == "subject" }),
+		secrets: secrets.Filter(IsSubjectSecret),
 	}
 }
 

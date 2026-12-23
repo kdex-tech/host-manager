@@ -383,6 +383,13 @@ func (hh *HostHandler) headScriptToHTMLLocked(handler page.PageHandler) string {
 	return strings.Join(parts, "\n")
 }
 
+// AuthExchanger is the Exchanger the last SetHost installed, nil before it.
+func (hh *HostHandler) AuthExchanger() *auth.Exchanger {
+	hh.mu.RLock()
+	defer hh.mu.RUnlock()
+	return hh.authExchanger
+}
+
 func (hh *HostHandler) IsAuthEnabled() bool {
 	return hh.authConfig != nil && hh.authConfig.IsAuthEnabled()
 }
