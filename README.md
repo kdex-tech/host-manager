@@ -275,7 +275,11 @@ The count is kept in one key per subject, `revcount:<sha256(sub)>`, in the
 revocation cache class: a set of (jti, revocation time, expiry, self or
 `revoke-any`), about 16 KiB for 256 entries and 65 KiB at its bound of 1024
 (self and `revoke-any` together), updated atomically and pruned of expired
-entries on every write. Past the bound, a `revoke-any` is still a
+entries on every write. A per-key revoke whose update of that key keeps
+losing to concurrent revokes of the same subject (4 tries) revokes nothing
+and answers `503` with `Retry-After: 1` and
+`{"reason": "revocation_contended", "message": "..."}`, where it used to be
+a `500`; retry it. Past the bound, a `revoke-any` is still a
 revocation but is no longer counted, so `all` does not compact it; a
 self-service revoke within the cap takes the place of the oldest
 `revoke-any` entry instead. A count written by the first release of the

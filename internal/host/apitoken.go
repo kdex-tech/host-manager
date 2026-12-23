@@ -248,6 +248,12 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		writeRevocationLimit(w)
 		return
 	}
+	if errors.Is(err, apitoken.ErrRevocationContended) {
+		log.Info("revoke refused: the subject's revocation count stayed contended",
+			"subject", requestingSub, "target", targetSub)
+		writeRevocationContended(w)
+		return
+	}
 	if err != nil {
 		msg := "Failed to revoke tokens by metadata"
 		if req.Token != "" {
@@ -1102,6 +1108,8 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 							openapi.WithStatus(500, &openapi.ResponseRef{
 								Ref: ko.RespRefInternalServerError,
 							}),
+							openapi.WithStatus(503, revocationContendedResponse(
+								"Retry after Retry-After (1 second). A per-key revoke (metadata or token form, self-service or revoke-any) whose update of the subject's revocation count kept losing to concurrent revokes of the same subject is refused with this JSON body and reason revocation_contended; nothing was revoked.")),
 						),
 						// Alternatives: revoke your own tokens, or
 						// revoke-any for another subject's.

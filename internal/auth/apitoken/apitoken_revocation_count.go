@@ -41,9 +41,11 @@ const revocationSetMax = 4 * RevocationCap
 // compacts them, not on a retry.
 var ErrRevocationLimit = errors.New("the subject holds as many per-key revocations as this host allows")
 
-// errRevocationSetContended is updateRevocationSet's answer when the set's
-// latest expiry kept moving under it.
-var errRevocationSetContended = errors.New("revocation count: the set kept changing under contention")
+// ErrRevocationContended is a per-key revoke's answer when the subject's
+// counter kept changing under it for every one of revocationSetAttempts
+// tries (concurrent revokes of the same subject). Nothing was written; the
+// revoke is retryable.
+var ErrRevocationContended = errors.New("revocation count: the set kept changing under contention; retry")
 
 // revocationCountPrefix namespaces the counter keys. A jti is bare hex and a
 // subject revocation starts "sub:", so neither collides with one.
@@ -232,7 +234,7 @@ func (tm *TokenManager) updateRevocationSet(ctx context.Context, sub string, gue
 		}
 		deadline = need
 	}
-	return errRevocationSetContended
+	return ErrRevocationContended
 }
 
 // countRevocation records the revocation of jti at `at`, expiring at exp, in

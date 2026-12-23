@@ -28,13 +28,15 @@ const (
 
 // The machine-readable reasons of a metadata refusal (a 400), of the
 // revocation cap's refusal (a 429), and of a mint inside a revocation's skew
-// margin (a 503).
+// margin (a 503), and of a revoke whose counter update stayed contended (a
+// 503).
 const (
-	refusalInvalidAud         = "invalid_aud"
-	refusalInvalidAct         = "invalid_act"
-	refusalInvalidSub         = "invalid_sub"
-	refusalRevocationLimit    = "revocation_limit"
-	refusalRevocationSettling = "revocation_settling"
+	refusalInvalidAud          = "invalid_aud"
+	refusalInvalidAct          = "invalid_act"
+	refusalInvalidSub          = "invalid_sub"
+	refusalRevocationLimit     = "revocation_limit"
+	refusalRevocationSettling  = "revocation_settling"
+	refusalRevocationContended = "revocation_contended"
 )
 
 // metadataRefusal is a refused aud, sub or act, or a refusal at the
@@ -160,6 +162,23 @@ func writeRevocationSettling(w http.ResponseWriter, settling *apitoken.Revocatio
 	w.Header().Set("Retry-After", strconv.Itoa(settling.RetryAfterSeconds()))
 	writeRefusal(w, http.StatusServiceUnavailable, &metadataRefusal{refusalRevocationSettling,
 		"the key was revoked moments ago, and a token minted now would be revoked with it; retry after Retry-After"})
+}
+
+// writeRevocationContended answers a revoke whose counter update lost every
+// retry to concurrent revokes of the same subject
+// (apitoken.ErrRevocationContended) with a 503, Retry-After: 1 and the
+// reason revocation_contended. Nothing was written; a retry succeeds once
+// the burst passes.
+func writeRevocationContended(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeRefusal(w, http.StatusServiceUnavailable, &metadataRefusal{refusalRevocationContended,
+		"the subject's revocations kept changing under concurrent revokes, and nothing was revoked; retry after Retry-After"})
+}
+
+// revocationContendedResponse is the OpenAPI 503 of revoke
+// (writeRevocationContended).
+func revocationContendedResponse(description string) *openapi.ResponseRef {
+	return refusalResponse(description, refusalRevocationContended)
 }
 
 func writeRefusal(w http.ResponseWriter, status int, refusal *metadataRefusal) {
