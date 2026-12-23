@@ -14,15 +14,18 @@ type schemaEntry struct {
 	schema *openapi.SchemaRef
 }
 
+// SchemaGet holds one RLock over the whole handler, caching headers
+// included: they read hh.reconcileTime and hh.authConfig, which SetHost
+// rewrites under the write lock (#254). Nothing under it takes hh.mu again.
 func (hh *HostHandler) SchemaGet(w http.ResponseWriter, r *http.Request) {
+	hh.mu.RLock()
+	defer hh.mu.RUnlock()
+
 	if hh.applyCachingHeaders(w, r, hh.reconcileTime) {
 		return
 	}
 
 	requested := r.PathValue("path")
-
-	hh.mu.RLock()
-	defer hh.mu.RUnlock()
 
 	orderedSchemaArray := []schemaEntry{}
 	for path, info := range hh.registeredPaths {
@@ -88,13 +91,15 @@ func (hh *HostHandler) SchemaGet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// SchemaListGet takes the RLock before the caching headers, as SchemaGet
+// does (#254).
 func (hh *HostHandler) SchemaListGet(w http.ResponseWriter, r *http.Request) {
+	hh.mu.RLock()
+	defer hh.mu.RUnlock()
+
 	if hh.applyCachingHeaders(w, r, hh.reconcileTime) {
 		return
 	}
-
-	hh.mu.RLock()
-	defer hh.mu.RUnlock()
 
 	type schemaListItem struct {
 		Name string   `json:"name"`

@@ -626,6 +626,11 @@ func (hh *HostHandler) discoveryHandler(mux *http.ServeMux, registeredPaths map[
 
 	const oauth2path = "/.well-known/oauth-authorization-server"
 	mux.HandleFunc("GET "+oauth2path, func(w http.ResponseWriter, r *http.Request) {
+		// One RLock over the whole body: the caching headers, serverAddress
+		// (hh.scheme) and hh.authConfig are all rewritten by SetHost under the
+		// write lock (#254). auth.DiscoveryHandler takes no hh.mu.
+		hh.mu.RLock()
+		defer hh.mu.RUnlock()
 		if hh.applyCachingHeaders(w, r, hh.reconcileTime) {
 			return
 		}
@@ -672,6 +677,9 @@ func (hh *HostHandler) discoveryHandler(mux *http.ServeMux, registeredPaths map[
 
 	const oidcPath = "/.well-known/openid-configuration"
 	mux.HandleFunc("GET "+oidcPath, func(w http.ResponseWriter, r *http.Request) {
+		// Under the RLock, as the oauth-authorization-server route (#254).
+		hh.mu.RLock()
+		defer hh.mu.RUnlock()
 		if hh.applyCachingHeaders(w, r, hh.reconcileTime) {
 			return
 		}
@@ -720,6 +728,10 @@ func (hh *HostHandler) discoveryHandler(mux *http.ServeMux, registeredPaths map[
 func (hh *HostHandler) faviconHandler(mux *http.ServeMux, registeredPaths map[string]ko.PathInfo) {
 	const path = "/favicon.ico"
 	mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+		// hh.favicon and the caching headers' fields are rewritten by
+		// SetHost under the write lock (#254). FaviconHandler takes no hh.mu.
+		hh.mu.RLock()
+		defer hh.mu.RUnlock()
 		if hh.applyCachingHeaders(w, r, hh.reconcileTime) {
 			return
 		}
@@ -767,6 +779,11 @@ func (hh *HostHandler) jwksHandler(mux *http.ServeMux, registeredPaths map[strin
 
 	const path = "/.well-known/jwks.json"
 	mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+		// hh.authConfig.KeyPairs and the caching headers' fields are
+		// rewritten by SetHost under the write lock (#254). JWKSHandler takes
+		// no hh.mu.
+		hh.mu.RLock()
+		defer hh.mu.RUnlock()
 		if hh.applyCachingHeaders(w, r, hh.reconcileTime) {
 			return
 		}
