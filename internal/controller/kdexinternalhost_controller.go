@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
 	"github.com/kdex-tech/host-manager/internal"
@@ -525,7 +526,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	requiredBackends, emptyPathBackends := splitEmptyIngressPaths(requiredBackends, defaultBackendServerImage)
 	degradedCauses := emptyIngressPathCauses(emptyPathBackends)
 	if len(emptyPathBackends) > 0 {
-		log.Info("skipping backends with an empty ingressPath", "backends", backendLabels(emptyPathBackends))
+		log.V(1).Info("skipping backends with an empty ingressPath", "backends", backendLabels(emptyPathBackends))
 	}
 
 	log.V(2).Info(
@@ -2341,10 +2342,7 @@ const routeCollisionConditionReason kdexv1alpha1.ConditionReason = "RouteCollisi
 // first, and setDegradedCauses renders them all into one condition.
 func (r *KDexInternalHostReconciler) setRouteCollisionCondition(internalHost *kdexv1alpha1.KDexInternalHost, causes []degradedCause) {
 	if collisions := r.HostHandler.RouteCollisions(); len(collisions) > 0 {
-		causes = append([]degradedCause{{
-			reason:  routeCollisionConditionReason,
-			message: formatRouteCollisions(collisions),
-		}}, causes...)
+		causes = append([]degradedCause{routeCollisionCause(collisions)}, causes...)
 	}
 	setDegradedCauses(&internalHost.Status.Conditions, causes)
 }
@@ -2358,15 +2356,77 @@ const emptyIngressPathConditionReason kdexv1alpha1.ConditionReason = "EmptyIngre
 const multipleDegradedCausesReason kdexv1alpha1.ConditionReason = "Multiple"
 
 // degradedCause is one reason the host is Degraded while it still serves.
+// Its message is summary, with %d filled in by the number of names, then
+// the names: sorted, at most degradedNamesCap of them, then "and N more".
+// A cause with no names renders summary verbatim.
 type degradedCause struct {
 	reason  kdexv1alpha1.ConditionReason
-	message string
+	summary string
+	names   []string
+}
+
+// degradedNamesCap is the most names one cause lists in the Degraded
+// message; the rest are counted as "and N more".
+const degradedNamesCap = 10
+
+// degradedMessageCap bounds the whole Degraded message in bytes, far below
+// the 32768 a metav1.Condition message allows, so a status write never
+// fails over it.
+const degradedMessageCap = 4096
+
+// message renders the cause.
+func (c degradedCause) message() string {
+	if len(c.names) == 0 {
+		return c.summary
+	}
+	names := slices.Clone(c.names)
+	slices.Sort(names)
+	shown := names
+	if len(shown) > degradedNamesCap {
+		shown = shown[:degradedNamesCap]
+	}
+	list := strings.Join(shown, "; ")
+	if more := len(names) - len(shown); more > 0 {
+		list += fmt.Sprintf("; and %d more", more)
+	}
+	return fmt.Sprintf(c.summary, len(names)) + ": " + list
+}
+
+// mergeDegradedCauses folds causes that share a reason into the first of
+// them (its summary, both name lists), keeping first-seen order.
+func mergeDegradedCauses(causes []degradedCause) []degradedCause {
+	merged := make([]degradedCause, 0, len(causes))
+	for _, c := range causes {
+		i := slices.IndexFunc(merged, func(m degradedCause) bool { return m.reason == c.reason })
+		if i < 0 {
+			c.names = slices.Clone(c.names)
+			merged = append(merged, c)
+			continue
+		}
+		merged[i].names = append(merged[i].names, c.names...)
+	}
+	return merged
+}
+
+// truncateMessage cuts s to at most limit bytes on a rune boundary, marking
+// the cut.
+func truncateMessage(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	const marker = " ...(truncated)"
+	cut := limit - len(marker)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + marker
 }
 
 // setDegradedCauses writes only Degraded (Ready and Progressing are left as
 // the caller set them): False with no causes; with one, its reason and
 // message; with several, reason Multiple and every cause as
-// "<reason>: <message>", joined by " | ".
+// "<reason>: <message>", joined by " | ". Causes sharing a reason are merged
+// first, and the message is capped at degradedMessageCap bytes.
 func setDegradedCauses(conditions *[]metav1.Condition, causes []degradedCause) {
 	if len(causes) == 0 {
 		kdexv1alpha1.SetConditions(
@@ -2378,12 +2438,13 @@ func setDegradedCauses(conditions *[]metav1.Condition, causes []degradedCause) {
 		return
 	}
 
-	reason, message := causes[0].reason, causes[0].message
+	causes = mergeDegradedCauses(causes)
+	reason, message := causes[0].reason, causes[0].message()
 	if len(causes) > 1 {
 		reason = multipleDegradedCausesReason
 		parts := make([]string, len(causes))
 		for i, c := range causes {
-			parts[i] = fmt.Sprintf("%s: %s", c.reason, c.message)
+			parts[i] = fmt.Sprintf("%s: %s", c.reason, c.message())
 		}
 		message = strings.Join(parts, " | ")
 	}
@@ -2391,7 +2452,7 @@ func setDegradedCauses(conditions *[]metav1.Condition, causes []degradedCause) {
 		conditions,
 		kdexv1alpha1.ConditionStatuses{Degraded: metav1.ConditionTrue},
 		reason,
-		message,
+		truncateMessage(message, degradedMessageCap),
 	)
 }
 
@@ -2417,11 +2478,9 @@ func emptyIngressPathCauses(skipped []resolvedBackend) []degradedCause {
 		return nil
 	}
 	return []degradedCause{{
-		reason: emptyIngressPathConditionReason,
-		message: fmt.Sprintf(
-			"%d backend(s) with an image but an empty ingressPath are not routed and get no Deployment or Service: %s",
-			len(skipped), strings.Join(backendLabels(skipped), ", "),
-		),
+		reason:  emptyIngressPathConditionReason,
+		summary: "%d backend(s) with an image but an empty ingressPath are not routed and get no Deployment or Service",
+		names:   backendLabels(skipped),
 	}}
 }
 
@@ -2443,12 +2502,16 @@ func backendLabels(backends []resolvedBackend) []string {
 // message naming every refused pattern, the route it lost to, and the page or
 // function whose registration was refused.
 func formatRouteCollisions(collisions []host.RouteCollision) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%d route collision(s) detected; each refused route is unreachable for its loser: ", len(collisions))
-	for i, c := range collisions {
-		if i > 0 {
-			b.WriteString("; ")
-		}
+	return routeCollisionCause(collisions).message()
+}
+
+// routeCollisionCause is the RouteCollision cause: one name per collision,
+// sorted at render time, so the message does not depend on the order the
+// HostHandler recorded them in.
+func routeCollisionCause(collisions []host.RouteCollision) degradedCause {
+	names := make([]string, 0, len(collisions))
+	for _, c := range collisions {
+		var b strings.Builder
 		switch {
 		case c.WinnerName == "":
 			fmt.Fprintf(&b, "%s conflicts with an existing route", c.Pattern)
@@ -2458,8 +2521,13 @@ func formatRouteCollisions(collisions []host.RouteCollision) string {
 			fmt.Fprintf(&b, "%s claimed by %s", c.Pattern, routeOwnerLabel(c.WinnerName, c.WinnerBasePath))
 		}
 		fmt.Fprintf(&b, ", refused for %s", routeOwnerLabel(c.LoserName, c.LoserBasePath))
+		names = append(names, b.String())
 	}
-	return b.String()
+	return degradedCause{
+		reason:  routeCollisionConditionReason,
+		summary: "%d route collision(s) detected; each refused route is unreachable for its loser",
+		names:   names,
+	}
 }
 
 // routeOwnerLabel renders a RouteCollision owner as `page "x" (basePath "/x")`

@@ -416,7 +416,8 @@ A service-backed `KDexFunction` (`spec.backend.type: Service`) reports:
 
 - `Ready=False` and `Progressing=True` with reason `NoEndpoints` while its
   Service has no ready endpoint; `Status.URL` is kept, so callers get `503`
-  rather than `404`.
+  rather than `404`. A `Degraded` left by an earlier hard failure is removed,
+  since the Service is back.
 - `Ready=True` with reason `BackendResolved` once it resolves; `Progressing`
   and `Degraded` are removed.
 - `Ready=False` and `Degraded=True` on a hard failure (`ServiceNotFound`,
@@ -440,7 +441,9 @@ other backend Deployments. Two such backends no longer fail the host with a
 `Degraded` is one condition for every cause the host reports while it keeps
 serving (route collisions, empty ingressPaths). With one cause it carries
 that cause's reason; with several, the reason is `Multiple` and the message
-lists each as `<reason>: <message>`, separated by ` | `.
+lists each as `<reason>: <message>`, separated by ` | `. Causes with the same
+reason are merged into one. Each cause lists at most 10 names, sorted, then
+`and N more`, and the whole message is capped at 4096 bytes.
 
 ## Auth Event Hooks (`http-event-hook` Secret)
 

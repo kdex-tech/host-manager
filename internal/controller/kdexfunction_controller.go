@@ -531,6 +531,11 @@ func (r *KDexFunctionReconciler) markBackendUnready(ctx context.Context, fn *kde
 			Reason:  reason,
 			Message: msg,
 		})
+		// A transient drop is not a hard failure: a Degraded=True left by an
+		// earlier ServiceNotFound, InvalidPort or NamespaceNotReferenceable
+		// is removed once the Service is back, not kept beside Progressing
+		// (#330).
+		meta.RemoveStatusCondition(&fn.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))
 	} else {
 		fn.Status.URL = ""
 		fn.Status.State = kdexv1alpha1.KDexFunctionStateOpenAPIValid

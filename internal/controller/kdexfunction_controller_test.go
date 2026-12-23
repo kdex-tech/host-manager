@@ -1944,6 +1944,53 @@ var _ = Describe("Service-backed KDexFunction", func() {
 		}, "2s", "250ms").Should(Succeed())
 	})
 
+	It("removes a stale Degraded when ServiceNotFound turns into NoEndpoints", func() {
+		// No Service yet: the function goes ServiceNotFound (Degraded=True).
+		fn := makeServiceBacked("fn-gone-noeps", "svc-gone-noeps", "")
+		Expect(k8sClient.Create(ctx, fn)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			fetched := &kdexv1alpha1.KDexFunction{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fn.Name, Namespace: namespace}, fetched)).NotTo(HaveOccurred())
+			cond := meta.FindStatusCondition(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(cond.Reason).To(Equal("ServiceNotFound"))
+		}, "10s", "500ms").Should(Succeed())
+
+		// The Service comes back with no ready endpoints: a transient state.
+		// Progressing=True/NoEndpoints, and the Degraded written for the
+		// missing Service is removed, since its cause is gone (#330).
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc-gone-noeps", Namespace: namespace},
+			Spec: corev1.ServiceSpec{
+				Ports:    []corev1.ServicePort{{Name: "http", Port: 8080}},
+				Selector: map[string]string{"app": "x"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+
+		var settledRV string
+		Eventually(func(g Gomega) {
+			fetched := &kdexv1alpha1.KDexFunction{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fn.Name, Namespace: namespace}, fetched)).NotTo(HaveOccurred())
+			cond := meta.FindStatusCondition(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeProgressing))
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(cond.Reason).To(Equal("NoEndpoints"))
+			g.Expect(meta.FindStatusCondition(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))).
+				To(BeNil(), "a Service that came back must not leave a stale Degraded=True")
+			settledRV = fetched.ResourceVersion
+		}, "10s", "500ms").Should(Succeed())
+
+		// One status write, then byte-stable across the requeues.
+		Consistently(func(g Gomega) {
+			fetched := &kdexv1alpha1.KDexFunction{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fn.Name, Namespace: namespace}, fetched)).NotTo(HaveOccurred())
+			g.Expect(fetched.ResourceVersion).To(Equal(settledRV))
+		}, "2s", "250ms").Should(Succeed())
+	})
+
 	It("clears Status.URL when the Service is deleted after Ready", func() {
 		svc := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: "svc-delete", Namespace: namespace},

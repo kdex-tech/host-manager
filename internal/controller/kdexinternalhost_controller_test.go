@@ -591,7 +591,9 @@ var _ = Describe("KDexInternalHost empty ingressPath", func() {
 	// KDexScriptLibrary empty-lib, with a staticImage and no ingressPath; and
 	// the focal host referencing both. With hostEmpty the host's own backend
 	// is a second staticImage with no ingressPath.
-	setup := func(strategy kdexv1alpha1.RoutingStrategy, hostEmpty bool) {
+	//
+	// setupWithLibPath is setup with empty-lib routed at libPath.
+	setupWithLibPath := func(strategy kdexv1alpha1.RoutingStrategy, hostEmpty bool, libPath string) {
 		theme := &kdexv1alpha1.KDexTheme{
 			ObjectMeta: metav1.ObjectMeta{Name: "good-theme", Namespace: namespace},
 			Spec: kdexv1alpha1.KDexThemeSpec{
@@ -616,7 +618,7 @@ var _ = Describe("KDexInternalHost empty ingressPath", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "empty-lib", Namespace: namespace},
 			Spec: kdexv1alpha1.KDexScriptLibrarySpec{
 				Scripts: []kdexv1alpha1.ScriptDef{{Script: "console.log('empty-lib')"}},
-				Backend: kdexv1alpha1.Backend{StaticImage: "example.test/empty-lib:1"},
+				Backend: kdexv1alpha1.Backend{IngressPath: libPath, StaticImage: "example.test/empty-lib:1"},
 			},
 		})).To(Succeed())
 		assertResourceReady(ctx, k8sClient, "empty-lib", namespace, &kdexv1alpha1.KDexScriptLibrary{}, true)
@@ -655,6 +657,10 @@ var _ = Describe("KDexInternalHost empty ingressPath", func() {
 			}}
 			g.Expect(k8sClient.Status().Update(ctx, &dep)).To(Succeed())
 		}, "15s").Should(Succeed())
+	}
+
+	setup := func(strategy kdexv1alpha1.RoutingStrategy, hostEmpty bool) {
+		setupWithLibPath(strategy, hostEmpty, "")
 	}
 
 	// routedPaths maps each routed path to the Service it routes to.
@@ -748,5 +754,34 @@ var _ = Describe("KDexInternalHost empty ingressPath", func() {
 	It("skips two empty ingressPaths with the Ingress strategy, with no duplicated path error", func() {
 		setup(kdexv1alpha1.IngressRoutingStrategy, true)
 		expectSkippedAndReported(kdexv1alpha1.IngressRoutingStrategy, true)
+	})
+
+	// The upgrade case: a backend that was valid got a Deployment and a
+	// Service; once its ingressPath is cleared, cleanupObsoleteBackends
+	// deletes both (#187).
+	It("deletes a backend's Deployment and Service once its ingressPath is cleared", func() {
+		setupWithLibPath(kdexv1alpha1.HTTPRouteRoutingStrategy, false, "/-/empty-lib")
+
+		By("deploying the backend while its ingressPath is set")
+		key := types.NamespacedName{Name: emptyBackend(), Namespace: namespace}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, key, &appsv1.Deployment{})).To(Succeed())
+			g.Expect(k8sClient.Get(ctx, key, &corev1.Service{})).To(Succeed())
+		}, "15s").Should(Succeed())
+
+		By("clearing the ingressPath")
+		Eventually(func(g Gomega) {
+			lib := &kdexv1alpha1.KDexScriptLibrary{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "empty-lib", Namespace: namespace}, lib)).To(Succeed())
+			lib.Spec.Backend.IngressPath = ""
+			g.Expect(k8sClient.Update(ctx, lib)).To(Succeed())
+		}, "5s").Should(Succeed())
+
+		By("deleting the skipped backend's Deployment and Service")
+		Eventually(func(g Gomega) {
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &appsv1.Deployment{}))).To(BeTrue(), "Deployment %s", key.Name)
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &corev1.Service{}))).To(BeTrue(), "Service %s", key.Name)
+		}, "15s").Should(Succeed())
+		expectSkippedAndReported(kdexv1alpha1.HTTPRouteRoutingStrategy, false)
 	})
 })
