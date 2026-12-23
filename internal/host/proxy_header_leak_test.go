@@ -13,6 +13,7 @@ package host
 import (
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"net/http"
@@ -172,9 +173,54 @@ func TestProxy_FATDoesNotLeakTheAPITokenHeader(t *testing.T) {
 	assert.Equal(t, "dark", claims["theme"], "an ordinary header still maps")
 }
 
+// The proxy replaces the caller's Authorization with a FAT, and a failed mint
+// must not leave the caller's own header in place: it is a host-audience
+// credential the backend could replay at the host. Both failure branches of
+// the mint are pinned, Project (a subjectless context) and SignProjected (a
+// key the signer cannot sign with), so moving the header strip back under
+// the success branch fails here. #275, fixed in 4a12699.
+func TestProxy_FailedFATMintNeverForwardsTheCallersAuthorization(t *testing.T) {
+	const callerBearer = "Bearer CALLER-HOST-TOKEN"
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		ac  auth.AuthContext
+		key crypto.Signer
+	}{
+		// Project refuses it with sign.ErrSubjectlessCredential.
+		"Project fails": {ac: auth.AuthContext{"entitlements": []any{"pages:read"}}},
+		// Project succeeds; SignProjected refuses the ed25519 key
+		// ("unsupported signer type").
+		"SignProjected fails": {
+			ac:  auth.AuthContext{"sub": "alice", "entitlements": []any{"pages:read"}},
+			key: edKey,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler, upstreamAuth := leakFixtureWithKey(t, "fn-failed-mint", nil, tc.key)
+			*upstreamAuth = "unset"
+			req := httptest.NewRequest("GET", "/v1/leak", nil).WithContext(auth.SetAuthContext(t.Context(), tc.ac))
+			req.Header.Set("Authorization", callerBearer)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			require.NotEqual(t, "unset", *upstreamAuth, "the request must reach the upstream")
+			assert.Empty(t, *upstreamAuth, "a failed mint must not forward the caller's Authorization")
+		})
+	}
+}
+
 // leakFixture is a proxy handler for a function with these claimMappings, and
 // the Authorization (the FAT) its upstream last received.
 func leakFixture(t *testing.T, name string, rules []dmapper.MappingRule) (http.Handler, *string) {
+	t.Helper()
+	return leakFixtureWithKey(t, name, rules, nil)
+}
+
+// leakFixtureWithKey is leakFixture signing with signerKey, or with a fresh
+// P-256 key when signerKey is nil.
+func leakFixtureWithKey(t *testing.T, name string, rules []dmapper.MappingRule, signerKey crypto.Signer) (http.Handler, *string) {
 	t.Helper()
 	logf.SetLogger(logr.Discard())
 
@@ -193,9 +239,11 @@ func leakFixture(t *testing.T, name string, rules []dmapper.MappingRule) (http.H
 		},
 		Status: kdexv1alpha1.KDexFunctionStatus{URL: upstream.URL},
 	}
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	var signerKey crypto.Signer = priv
+	if signerKey == nil {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		signerKey = priv
+	}
 	cacheManager, _ := cache.NewCacheManager("", name+"-test", nil)
 	hh := &HostHandler{
 		log:          logr.Discard(),
