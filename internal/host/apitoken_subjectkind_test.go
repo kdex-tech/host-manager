@@ -182,7 +182,7 @@ func mintedKind(t *testing.T, hh *HostHandler, caller map[string]any, sub string
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	var resp MintResponse
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
-	data, err := hh.authConfig.TokenManager.ValidateToken(t.Context(), resp.Token, "aud")
+	data, err := hh.authConfig.TokenManager.ValidateToken(t.Context(), resp.Token, crossSubjectAud)
 	require.NoError(t, err)
 	return data.SubjectKind
 }
@@ -281,7 +281,7 @@ func TestMint_ProvisionedUserRecordsUser(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	var resp MintResponse
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
-	data, err := hh.authConfig.TokenManager.ValidateToken(t.Context(), resp.Token, "aud")
+	data, err := hh.authConfig.TokenManager.ValidateToken(t.Context(), resp.Token, crossSubjectAud)
 	require.NoError(t, err)
 	assert.Equal(t, kdexv1alpha1.SubjectKindUser, data.SubjectKind)
 

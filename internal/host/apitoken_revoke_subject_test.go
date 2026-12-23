@@ -87,7 +87,7 @@ func TestApitokenMint_RefusedForACredentialFromBeforeTheSubjectWasRevoked(t *tes
 	mintWithIAT := func(iat time.Time) *httptest.ResponseRecorder {
 		t.Helper()
 		rr := httptest.NewRecorder()
-		body, err := json.Marshal(MintRequest{Audience: "aud", Sub: "alice", Action: "key-2", TTL: "1h"})
+		body, err := json.Marshal(MintRequest{Audience: crossSubjectAud, Sub: "alice", Action: "key-2", TTL: "1h"})
 		require.NoError(t, err)
 		req := httptest.NewRequest(http.MethodPost, "/-/apitokens/mint", bytes.NewReader(body))
 		// iat as a parsed JWT carries it: seconds, as a float64.
@@ -106,7 +106,7 @@ func TestApitokenMint_RefusedForACredentialFromBeforeTheSubjectWasRevoked(t *tes
 	// A credential with no issue time is not taken as one from after the
 	// revocation.
 	rr := httptest.NewRecorder()
-	body, err := json.Marshal(MintRequest{Audience: "aud", Sub: "alice", Action: "key-3", TTL: "1h"})
+	body, err := json.Marshal(MintRequest{Audience: crossSubjectAud, Sub: "alice", Action: "key-3", TTL: "1h"})
 	require.NoError(t, err)
 	hh.apitokenMintHandler(rr, callerCtx(httptest.NewRequest(http.MethodPost, "/-/apitokens/mint", bytes.NewReader(body)), "alice", selfServiceGrant))
 	assert.Equal(t, http.StatusForbidden, rr.Code)

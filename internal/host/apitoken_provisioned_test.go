@@ -114,7 +114,7 @@ func realClientCaller(t *testing.T, hh *HostHandler) map[string]any {
 
 func mintFor(t *testing.T, hh *HostHandler, caller map[string]any, sub string) *httptest.ResponseRecorder {
 	t.Helper()
-	body, _ := json.Marshal(MintRequest{Audience: "aud", Sub: sub, Action: "key-1", TTL: "1h"})
+	body, _ := json.Marshal(MintRequest{Audience: crossSubjectAud, Sub: sub, Action: "key-1", TTL: "1h"})
 	req := httptest.NewRequest(http.MethodPost, "/-/apitokens/mint", bytes.NewBuffer(body))
 	req = req.WithContext(auth.SetAuthContext(req.Context(), auth.AuthContext(caller)))
 	rr := httptest.NewRecorder()
@@ -138,7 +138,7 @@ func TestProvisionedMint_MintsForASubjectTheClientProvisioned(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	data, err := hh.authConfig.TokenManager.ValidateToken(t.Context(), resp.Token, "aud")
+	data, err := hh.authConfig.TokenManager.ValidateToken(t.Context(), resp.Token, crossSubjectAud)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,7 +17,7 @@ import (
 
 func mintWithTTL(t *testing.T, hh *HostHandler, caller string, entitlements []any, sub, ttl string) *httptest.ResponseRecorder {
 	t.Helper()
-	body, _ := json.Marshal(MintRequest{Audience: "aud", Sub: sub, Action: "key-1", TTL: ttl})
+	body, _ := json.Marshal(MintRequest{Audience: crossSubjectAud, Sub: sub, Action: "key-1", TTL: ttl})
 	req := callerCtx(httptest.NewRequest(http.MethodPost, "/-/apitokens/mint", bytes.NewBuffer(body)), caller, entitlements)
 	rr := httptest.NewRecorder()
 	hh.apitokenMintHandler(rr, req)
@@ -73,7 +73,7 @@ func TestApitokenMint_DefaultTTLIsCappedAtTheHostMaximum(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	data, err := tm.ValidateToken(t.Context(), resp.Token, "aud")
+	data, err := tm.ValidateToken(t.Context(), resp.Token, crossSubjectAud)
 	if err != nil {
 		t.Fatal(err)
 	}

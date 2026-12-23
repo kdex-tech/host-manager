@@ -898,6 +898,12 @@ func (e *Exchanger) Bindings() BindingMatcher {
 	return nil
 }
 
+// ResourcePATAction is the act of every resource PAT (MintResourcePAT). It
+// must pass the act rule /-/apitokens/mint and /-/apitokens/revoke enforce
+// (host.validAPITokenAction), so that a resource PAT can be revoked by
+// metadata like a developer key (#261).
+const ResourcePATAction = "mcp"
+
 // MintResourcePAT mints an audience-bound PASETO PAT for an oauth2 protected
 // resource. The PAT's aud is the resource URI (RFC 8707); the subject's
 // entitlements are NOT baked in — the proxy re-resolves them from the
@@ -909,6 +915,9 @@ func (e *Exchanger) Bindings() BindingMatcher {
 // maximum API token lifetime rather than refused; the returned duration is the
 // lifetime actually minted, for expires_in (host-manager#238).
 //
+// Its act is ResourcePATAction. The audience is checked against the host's
+// resource audiences by the token endpoint before this is called.
+//
 // clientID is the OAuth client the grant authenticated, which the PAT records
 // (apitoken.MintClientKey), so the FAT minted for it names that client. The
 // PAT's jti is sha256(resource:sub:"mcp"), the same for every client of one
@@ -919,7 +928,7 @@ func (e *Exchanger) MintResourcePAT(resource, subject, clientID, scope string, t
 		return "", 0, fmt.Errorf("no token manager configured")
 	}
 	ttl = e.config.TokenManager.CapTTL(ttl)
-	pat, err := e.config.TokenManager.MintClientKey(resource, subject, kdexv1alpha1.SubjectKindUser, "mcp", scope, clientID, ttl)
+	pat, err := e.config.TokenManager.MintClientKey(resource, subject, kdexv1alpha1.SubjectKindUser, ResourcePATAction, scope, clientID, ttl)
 	return pat, ttl, err
 }
 

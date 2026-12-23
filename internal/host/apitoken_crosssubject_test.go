@@ -28,6 +28,14 @@ import (
 
 var selfServiceGrant = []any{"apitokens::mint", "apitokens::revoke"}
 
+// crossSubjectDomain is the fixture host's routing domain, so
+// crossSubjectAud is an audience it issues tokens for: mint and the
+// self-service metadata revoke accept no other (#261).
+const (
+	crossSubjectDomain = "host.example"
+	crossSubjectAud    = "https://" + crossSubjectDomain
+)
+
 func crossSubjectHost(t *testing.T) (*HostHandler, *apitoken.TokenManager) {
 	t.Helper()
 	cm, _ := cache.NewCacheManager("", "host", nil)
@@ -38,7 +46,8 @@ func crossSubjectHost(t *testing.T) (*HostHandler, *apitoken.TokenManager) {
 	return &HostHandler{
 		authConfig:  &auth.Config{TokenManager: tm},
 		authChecker: auth.NewAuthorizationChecker(nil, logr.Discard()),
-		host:        &kdexv1alpha1.KDexHostSpec{},
+		host:        &kdexv1alpha1.KDexHostSpec{Routing: kdexv1alpha1.Routing{Domains: []string{crossSubjectDomain}}},
+		scheme:      schemeHTTPS,
 	}, tm
 }
 
@@ -48,7 +57,7 @@ func callerCtx(r *http.Request, sub string, entitlements []any) *http.Request {
 
 func mintAs(t *testing.T, hh *HostHandler, caller string, entitlements []any, sub string) *httptest.ResponseRecorder {
 	t.Helper()
-	body, _ := json.Marshal(MintRequest{Audience: "aud", Sub: sub, Action: "key-1", TTL: "1h"})
+	body, _ := json.Marshal(MintRequest{Audience: crossSubjectAud, Sub: sub, Action: "key-1", TTL: "1h"})
 	req := callerCtx(httptest.NewRequest(http.MethodPost, "/-/apitokens/mint", bytes.NewBuffer(body)), caller, entitlements)
 	rr := httptest.NewRecorder()
 	hh.apitokenMintHandler(rr, req)
@@ -86,7 +95,7 @@ func TestApitokenMint_SelfServiceGrantMintsOwnToken(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	data, err := tm.ValidateToken(t.Context(), resp.Token, "aud")
+	data, err := tm.ValidateToken(t.Context(), resp.Token, crossSubjectAud)
 	if err != nil {
 		t.Fatal(err)
 	}

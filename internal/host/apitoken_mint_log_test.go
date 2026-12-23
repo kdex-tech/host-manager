@@ -127,10 +127,11 @@ func tokenExpiry(t *testing.T, h *vetoHost, rr *httptest.ResponseRecorder) strin
 	return time.Unix(data.Expiration, 0).UTC().Format(time.RFC3339)
 }
 
-// The caller writes audience, action and scope freely (up to the 64 KiB
-// body): the audit line quotes at most mintLogFieldLimit bytes of each, cut
-// on a rune boundary, so a mint cannot amplify the log. The jti is over the
-// whole values.
+// The caller writes scope freely (up to the 64 KiB body), and audience up to
+// the longest audience the host issues (a resource's issuer + basePath): the
+// audit line quotes at most mintLogFieldLimit bytes of each, cut on a rune
+// boundary, so a mint cannot amplify the log. act is capped below the limit
+// (#261), so it is quoted whole. The jti is over the whole values.
 func TestMint_LogTruncatesFreeFormFields(t *testing.T) {
 	h := newVetoHost(t)
 	userJWT, err := h.cfg.Signer.SignIdentity(jwt.MapClaims{
@@ -138,8 +139,12 @@ func TestMint_LogTruncatesFreeFormFields(t *testing.T) {
 	}, []string{"openid", "roles", "entitlements"})
 	require.NoError(t, err)
 
-	aud := vetoIssuer + strings.Repeat("a", 1000)
-	act := strings.Repeat("é", 1000)
+	basePath := "/" + strings.Repeat("a", 1000)
+	h.hh.mu.Lock()
+	h.hh.functions = append(h.hh.functions, newReadyFunctionWithOAuth2(t, basePath, []string{"functions:x:read"}))
+	h.hh.mu.Unlock()
+	aud := vetoIssuer + basePath
+	act := strings.Repeat("a", apitokenMaxActBytes)
 	scp := "x" + strings.Repeat("€", 1000)
 	logs := newMintLog()
 	body, _ := json.Marshal(MintRequest{Audience: aud, Sub: vetoUser, Action: act, Scope: scp, TTL: "1h"})
@@ -150,12 +155,13 @@ func TestMint_LogTruncatesFreeFormFields(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 
 	line := mintLogLine(t, logs)
-	for key, full := range map[string]string{"audience": aud, "action": act, "scope": scp} {
+	for key, full := range map[string]string{"audience": aud, "scope": scp} {
 		cut := utils.TruncateUTF8(full, mintLogFieldLimit)
 		require.Less(t, len(cut), len(full))
 		assert.Contains(t, line, `"`+key+`"="`+cut+`"`, key)
 		assert.NotContains(t, line, full, key)
 	}
+	assert.Contains(t, line, `"action"="`+act+`"`)
 	assert.Contains(t, line, `"jti"="`+apitoken.GenerateJTI(aud, vetoUser, act)+`"`)
 }
 
@@ -181,7 +187,7 @@ func TestMint_LogsAProvisionedMint(t *testing.T) {
 	hh := provisioningHost(t, sandbox(orchestrator))
 	logs := newMintLog()
 
-	body, _ := json.Marshal(MintRequest{Audience: "aud", Sub: "sandbox-1", Action: "key-1", TTL: "1h"})
+	body, _ := json.Marshal(MintRequest{Audience: crossSubjectAud, Sub: "sandbox-1", Action: "key-1", TTL: "1h"})
 	req := httptest.NewRequest(http.MethodPost, "/-/apitokens/mint", bytes.NewBuffer(body))
 	ctx := auth.SetAuthContext(req.Context(), auth.AuthContext(realClientCaller(t, hh)))
 	req = req.WithContext(logf.IntoContext(ctx, logs.l))

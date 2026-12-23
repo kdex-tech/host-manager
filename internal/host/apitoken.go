@@ -509,17 +509,27 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	// The aud, sub and act name the key's revocation entry. They take the
+	// rule the self-service metadata revoke takes, so a key minted here can
+	// always be revoked by metadata, and the entry is unambiguous (#261,
+	// #260). Checked after every authorization refusal above, so a caller
+	// who may not mint learns nothing from it.
+	if refusal := hh.checkTokenMetadataLocked(audience, subject, req.Action); refusal != nil {
+		log.V(1).Info("mint refused: metadata outside the rule",
+			"subject", requestingSub, "reason", refusal.Reason)
+		writeMetadataRefusal(w, refusal)
+		return
+	}
+
 	// An absent ttl defaults to 24h, capped at the host's maximum. A ttl that
 	// is unreadable, non-positive, or above the maximum is refused rather than
 	// replaced, so the caller never holds a token that expires sooner than it
 	// asked for (host-manager#238).
-	ttl := hh.authConfig.TokenManager.CapTTL(24 * time.Hour)
-	if req.TTL != "" {
-		if ttl, err = time.ParseDuration(req.TTL); err != nil || ttl <= 0 {
-			log.V(1).Info("mint refused: unusable ttl", "subject", requestingSub, "ttl", req.TTL)
-			http.Error(w, "ttl must be a positive Go duration such as 2160h", http.StatusBadRequest)
-			return
-		}
+	ttl, ok := mintTTL(hh.authConfig.TokenManager, req.TTL)
+	if !ok {
+		log.V(1).Info("mint refused: unusable ttl", "subject", requestingSub, "ttl", req.TTL)
+		http.Error(w, "ttl must be a positive Go duration such as 2160h", http.StatusBadRequest)
+		return
 	}
 
 	// The PAT records its subject's kind (#255). A self-mint's subject is the
@@ -589,9 +599,23 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 	}
 }
 
+// mintTTL is a mint's lifetime: 24h capped at the host's maximum when
+// requested is empty, else requested, which must be a positive Go duration
+// (ok false otherwise). A requested ttl above the maximum is refused later,
+// by the TokenManager (apitoken.ErrTTLExceedsMax).
+func mintTTL(tm *apitoken.TokenManager, requested string) (time.Duration, bool) {
+	if requested == "" {
+		return tm.CapTTL(24 * time.Hour), true
+	}
+	ttl, err := time.ParseDuration(requested)
+	return ttl, err == nil && ttl > 0
+}
+
 // mintLogFieldLimit caps, in bytes, each caller-written field (audience,
-// action, scope) a mint's audit line quotes: the request body allows 64 KiB,
-// which a V(1) line on every mint should not amplify.
+// action, scope) a mint's audit line quotes: the request body allows 64 KiB
+// of scope, and an audience is as long as the longest the host issues, which
+// a V(1) line on every mint should not amplify. act is capped at
+// apitokenMaxActBytes, below this limit.
 const mintLogFieldLimit = 256
 
 // logMintSucceeded has write log a mint's audit line at V(1), calling it,
