@@ -91,6 +91,11 @@ func newRevocationPair(jti string, at, exp time.Time) revocationPair {
 	return revocationPair{id: revocationID(jti), at: at.UnixNano(), exp: exp.UnixNano()}
 }
 
+// jti is the pair's revocation-store key.
+func (p revocationPair) jti() string {
+	return hex.EncodeToString(p.id[:])
+}
+
 // revocationSet is the value of a counter key: fixed-size pairs, base64.
 type revocationSet []revocationPair
 
@@ -239,4 +244,72 @@ func (tm *TokenManager) refuseMintAtRevocationCap(sub string) error {
 		return ErrRevocationLimit
 	}
 	return nil
+}
+
+// compactRevocations deletes sub's per-key revocations that a subject-wide
+// revocation stored at cutoff supersedes, and drops them from sub's set.
+//
+// An entry stored at or before cutoff, or with no readable time, is
+// superseded: revoked() reads the subject key with the same
+// issuedNoLaterThan rule, and a token issued at or before its entry's time
+// was issued at or before cutoff. An entry stored after cutoff revokes
+// tokens the subject key does not, and is kept.
+//
+// Each entry is expired through its own atomic Update, which writes only
+// when the entry it reads is superseded, so a concurrent re-revoke (a newer
+// time) is never deleted. The set then drops a pair only when its entry was
+// found superseded or gone AND the pair's own time is at or before cutoff,
+// so a pair a concurrent revoke added or refreshed after cutoff stays. The
+// one residue: a revoke that took its time before cutoff but lands after
+// the snapshot can leave a superseded entry uncounted.
+func (tm *TokenManager) compactRevocations(ctx context.Context, sub string, cutoff time.Time) error {
+	current, found, _, err := tm.revocationCache.Get(ctx, revocationCountKey(sub))
+	if err != nil || !found {
+		return err
+	}
+	snapshot := decodeRevocationSet(current).live(time.Now().UnixNano())
+
+	gone := make(map[[sha256.Size]byte]bool, len(snapshot))
+	for _, p := range snapshot {
+		superseded, err := tm.expireSupersededRevocation(ctx, p.jti(), cutoff)
+		if err != nil {
+			return err
+		}
+		if superseded {
+			gone[p.id] = true
+		}
+	}
+	if len(gone) == 0 {
+		return nil
+	}
+
+	drop := func(set revocationSet) (revocationSet, bool) {
+		return slices.DeleteFunc(set, func(p revocationPair) bool {
+			return gone[p.id] && p.at <= cutoff.UnixNano()
+		}), true
+	}
+	guess, _ := drop(slices.Clone(snapshot))
+	return tm.updateRevocationSet(ctx, sub, guess.latest(), drop)
+}
+
+// expireSupersededRevocation expires jti's entry at once when a subject-wide
+// revocation at cutoff supersedes it, and reports whether the entry is
+// superseded or already gone. The cache has no conditional delete, so the
+// entry is rewritten through Update with the shortest ttl: the write lands
+// only if the entry still holds what was read.
+func (tm *TokenManager) expireSupersededRevocation(ctx context.Context, jti string, cutoff time.Time) (bool, error) {
+	var superseded bool
+	_, err := tm.revocationCache.Update(ctx, jti, func(stored string, found bool) (string, bool) {
+		if !found {
+			superseded = true
+			return "", false
+		}
+		if at, perr := time.Parse(time.RFC3339Nano, stored); perr == nil && at.After(cutoff) {
+			superseded = false
+			return "", false
+		}
+		superseded = true
+		return stored, true
+	}, cache.WithTTL(time.Millisecond))
+	return superseded, err
 }

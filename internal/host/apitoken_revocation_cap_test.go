@@ -86,6 +86,18 @@ func TestApitokenRevoke_AllIsNotCapped(t *testing.T) {
 	expectStatus(t, revokeAs(t, hh, "alice", selfServiceGrant, RevokeRequest{All: true, Sub: "alice"}), http.StatusOK)
 }
 
+// A revoke-all compacts the per-key revocations it supersedes, so the
+// subject's cap is free again.
+func TestApitokenRevoke_AllFreesTheCap(t *testing.T) {
+	hh, tm := audActHost(t)
+	fillSubjectRevocations(t, tm, "alice", apitoken.RevocationCap)
+	over := RevokeRequest{Audience: audActAudA, Sub: "alice", Action: "over"}
+	expectRevocationLimit(t, revokeAs(t, hh, "alice", selfServiceGrant, over))
+
+	expectStatus(t, revokeAs(t, hh, "alice", selfServiceGrant, RevokeRequest{All: true, Sub: "alice"}), http.StatusOK)
+	expectStatus(t, revokeAs(t, hh, "alice", selfServiceGrant, over), http.StatusOK)
+}
+
 // Mint refuses a subject AT the cap, self-service and impersonated alike.
 func TestApitokenMint_SubjectAtTheRevocationCapIs429(t *testing.T) {
 	for name, caller := range map[string]struct {

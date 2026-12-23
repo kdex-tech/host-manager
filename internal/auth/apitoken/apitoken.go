@@ -285,16 +285,26 @@ func (tm *TokenManager) revoke(ctx context.Context, sub, jti string, ttl time.Du
 // replica within the clock skew of its revocation on another can fall on
 // either side of it (kdex-tech/host-manager#250).
 func (tm *TokenManager) recordRevocation(ctx context.Context, store cache.Cache, key string, now time.Time, ttl time.Duration) error {
+	_, err := tm.recordRevocationAt(ctx, store, key, now, ttl)
+	return err
+}
+
+// recordRevocationAt is recordRevocation that also returns the time the
+// entry holds afterwards: now, or the later time it kept.
+func (tm *TokenManager) recordRevocationAt(ctx context.Context, store cache.Cache, key string, now time.Time, ttl time.Duration) (time.Time, error) {
+	var held time.Time
 	_, err := store.Update(ctx, key, func(stored string, found bool) (string, bool) {
 		// An entry with no readable time revoked outright; now revokes
 		// every token that exists, so it replaces it and lets the key be
 		// re-minted afterwards.
 		if at, perr := time.Parse(time.RFC3339Nano, stored); found && perr == nil && at.After(now) {
+			held = at
 			return stored, true // refresh the ttl, keep the later time
 		}
+		held = now
 		return now.Format(time.RFC3339Nano), true
 	}, cache.WithTTL(max(ttl, tm.RevocationTTL())))
-	return err
+	return held, err
 }
 
 // CapTTL shortens ttl to the host's maximum. It is for lifetimes the server
@@ -360,13 +370,23 @@ func (tm *TokenManager) RevokeByMetadata(ctx context.Context, aud, sub, act stri
 // including a silent one through an upstream IdP, whose session this does
 // not end) is valid. Like a
 // per-token revocation it lasts at least RevocationTTL and never moves back.
-// See kdex-tech/host-manager#257.
+// It is not counted against RevocationCap, and it compacts the per-key
+// revocations of sub it supersedes (compactRevocations), which resets the
+// count. A failed compaction is logged, not returned: the revocation itself
+// was recorded. See kdex-tech/host-manager#257, #261.
 func (tm *TokenManager) RevokeSubject(ctx context.Context, sub string, ttl time.Duration) error {
 	if tm.revocationCache == nil {
 		return fmt.Errorf("revocation cache not configured")
 	}
 
-	return tm.recordRevocation(ctx, tm.revocationCache, subjectRevocationKey(sub), time.Now().UTC(), ttl)
+	cutoff, err := tm.recordRevocationAt(ctx, tm.revocationCache, subjectRevocationKey(sub), time.Now().UTC(), ttl)
+	if err != nil {
+		return err
+	}
+	if err := tm.compactRevocations(ctx, sub, cutoff); err != nil {
+		logf.FromContext(ctx).Error(err, "the subject is revoked, but its per-key revocations were not compacted")
+	}
+	return nil
 }
 
 // SubjectRevokedSince reports whether sub was revoked (RevokeSubject) at or
