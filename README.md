@@ -190,8 +190,9 @@ rule, so a revoke is never refused for an `aud` or `act` a mint accepted
 
 A refusal is a `400` whose JSON body carries a machine-readable `reason`,
 `invalid_aud`, `invalid_act` or `invalid_sub`, and a `message`:
-`{"reason": "invalid_act", "message": "..."}`. These are the only JSON error
-bodies of the API token endpoints; their other refusals stay plain text.
+`{"reason": "invalid_act", "message": "..."}`. These and the revocation
+cap's `429` (below) are the only JSON error bodies of the API token
+endpoints; their other refusals stay plain text.
 
 Why: the jti encoding is unescaped, so `(A, "x", "y:ACT")` and
 `(A, "x:y", "ACT")` both hashed `A:x:y:ACT`, and subject `x` could revoke
@@ -226,6 +227,43 @@ domain pair, and it is accepted as documented.
 Upgrading: a client that minted with a free-form `aud`, an empty `act`, or
 an `act` holding other characters now gets `400`. Mint with an audience
 above and an `act` the rule accepts.
+
+### The per-subject revocation cap
+
+Every per-key revocation is an entry that lasts at least the revocation
+horizon (10 years, or the host's `maxTTL` if longer), so a subject holds at
+most **256** of them
+([#261](https://github.com/kdex-tech/host-manager/issues/261)):
+
+- A revoke of your own subject (metadata or `token` form) of a key not yet
+  revoked, past 256, is refused with `429` and
+  `{"reason": "revocation_limit", "message": "..."}`. There is no
+  `Retry-After`: retrying does not help.
+- A repeat revoke of a key already revoked is never refused and never
+  counted twice.
+- A mint (`/-/apitokens/mint`, and the resource-PAT mint at the token
+  endpoint) is refused with the same `429` when the subject already holds
+  256. A mint succeeds only below the cap, so the key it hands out can
+  always be revoked, for instance by a client that cleans up after a failed
+  mint. The token endpoint answers in the RFC 6749 shape,
+  `{"error": "revocation_limit", ...}`.
+- A revoke of another subject (`revoke-any`) is counted in the target's
+  revocations but never refused.
+- `all` (the subject-wide revocation) is not counted. It supersedes every
+  per-key revocation of the subject stored at or before it, so it deletes
+  those entries and frees the cap. Entries stored after it are kept. This
+  is also the way out for a subject at the cap: entries otherwise free up
+  only as they expire.
+
+The count is kept in one key per subject, `revcount:<sha256(sub)>`, in the
+revocation cache class: a set of (jti, revocation time, expiry), at most
+16 KiB for 256 entries, updated atomically and pruned of expired entries on
+every write.
+
+Mixed versions: a replica on v0.41.x or earlier does not maintain the
+count, so revocations it serves during a rollout are not counted, and
+the count can be low until those entries expire or the subject is revoked
+with `all`.
 
 ## Token exchange: which functions may exchange into a function
 

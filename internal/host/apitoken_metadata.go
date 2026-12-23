@@ -169,13 +169,29 @@ var (
 // metadataRefusalResponse is the OpenAPI 400 of mint and revoke: the JSON
 // refusal of an aud, act or sub, beside their plain-text 400s.
 func metadataRefusalResponse(description string) *openapi.ResponseRef {
+	return refusalResponse(description, refusalInvalidAud, refusalInvalidAct, refusalInvalidSub)
+}
+
+// revocationLimitResponse is the OpenAPI 429 of mint and revoke
+// (writeRevocationLimit).
+func revocationLimitResponse(description string) *openapi.ResponseRef {
+	return refusalResponse(description, refusalRevocationLimit)
+}
+
+// revocationLimitDescription is what the 429 of mint and revoke shares,
+// built from the cap so the document cannot drift from it.
+var revocationLimitDescription = fmt.Sprintf("A subject holds at most %d per-key revocations; the subject-wide revocation (all) is not counted. The refusal carries reason revocation_limit and no Retry-After: the count goes down only as revocations expire (after max(the revocation horizon, the host's max_ttl)) or when the subject is revoked with all, which compacts the per-key revocations it supersedes.",
+	apitoken.RevocationCap)
+
+// refusalResponse is a JSON refusal response whose reason is one of reasons.
+func refusalResponse(description string, reasons ...any) *openapi.ResponseRef {
 	return &openapi.ResponseRef{Value: &openapi.Response{
 		Description: &description,
 		Content: openapi.NewContentWithSchema(&openapi.Schema{
 			Properties: openapi.Schemas{
 				"reason": &openapi.SchemaRef{Value: &openapi.Schema{
 					Description: "Machine-readable reason of the refusal.",
-					Enum:        []any{refusalInvalidAud, refusalInvalidAct, refusalInvalidSub},
+					Enum:        reasons,
 					Type:        &openapi.Types{openapi.TypeString},
 				}},
 				"message": &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},

@@ -889,6 +889,8 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 							}),
 							openapi.WithStatus(400, metadataRefusalResponse(
 								"Bad request. An aud, act or sub outside the rule is refused with this JSON body and a machine-readable reason (invalid_aud, invalid_act or invalid_sub); the other refusals (an unreadable body, a missing aud or sub, an unusable ttl, a sub that cannot hold a token) are plain text.")),
+							openapi.WithStatus(http.StatusTooManyRequests, revocationLimitResponse(
+								"The subject is at its revocation cap: a mint is refused when the subject already holds the most per-key revocations, so that the key it hands out can always be revoked. "+revocationLimitDescription)),
 							// An anonymous caller now gets 401 + a challenge,
 							// not the 403 this endpoint used to answer for
 							// every denial. /-/openapi is the denial
@@ -1031,7 +1033,7 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 												Properties: openapi.Schemas{
 													"act": &openapi.SchemaRef{Value: &openapi.Schema{Description: apitokenActDescription, Type: &openapi.Types{openapi.TypeString}}},
 													revokeAllField: &openapi.SchemaRef{Value: &openapi.Schema{
-														Description: "Revoke sub on this host as of now: every API token issued for it on any audience, whatever its act, including keys that were never recorded; a refresh token or session that authenticated before it can no longer mint or refresh. Takes sub only. A credential from a later authentication (a re-signup, or a re-login, including a silent one through the upstream IdP, whose session this does not end) is valid. Authorized like a metadata revoke: your own subject, or apitokens:<sub>:revoke-any. Enforced by host-manager v0.28.0 or later; a replica on an earlier version ignores it.",
+														Description: "Revoke sub on this host as of now: every API token issued for it on any audience, whatever its act, including keys that were never recorded; a refresh token or session that authenticated before it can no longer mint or refresh. Takes sub only. A credential from a later authentication (a re-signup, or a re-login, including a silent one through the upstream IdP, whose session this does not end) is valid. Authorized like a metadata revoke: your own subject, or apitokens:<sub>:revoke-any. It is not counted against the per-key revocation cap, and it compacts the per-key revocations of sub it supersedes (those stored at or before it), which frees the cap. Enforced by host-manager v0.28.0 or later; a replica on an earlier version ignores it.",
 														Type:        &openapi.Types{openapi.TypeBoolean},
 													}},
 													"aud": &openapi.SchemaRef{Value: &openapi.Schema{Description: apitokenAudDescription, Type: &openapi.Types{openapi.TypeString}}},
@@ -1068,6 +1070,8 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 							}),
 							openapi.WithStatus(400, metadataRefusalResponse(
 								"Bad request. In the metadata form {aud, sub, act}, an aud, act or sub outside the rule is refused with this JSON body and a machine-readable reason (invalid_aud, invalid_act or invalid_sub): a revoke of your own subject takes the mint rule, so it accepts every aud and act a mint accepted; a revoke of another subject (revoke-any) takes the length caps only. The other refusals (an unreadable body, an invalid token, an incomplete form) are plain text.")),
+							openapi.WithStatus(http.StatusTooManyRequests, revocationLimitResponse(
+								"The subject is at its revocation cap: a revoke of your own subject (metadata or token form) of a key not yet revoked is refused; a repeat of a revoked key never is, and a revoke of another subject (revoke-any) is counted in that subject's revocations but never refused. "+revocationLimitDescription)),
 							// 401 for an anonymous caller, same as mint
 							// above -- pre-existing omission, same reason.
 							openapi.WithStatus(401, &openapi.ResponseRef{

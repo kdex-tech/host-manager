@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
+	ko "github.com/kdex-tech/host-manager/internal/openapi"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 )
 
@@ -117,5 +118,39 @@ func TestApitokenMint_SubjectAtTheRevocationCapIs429(t *testing.T) {
 			expectRevocationLimit(t, mintReqAs(t, hh, caller.sub, caller.entitlements,
 				MintRequest{Audience: audActAudA, Sub: "alice", Action: "at"}))
 		})
+	}
+}
+
+// The OpenAPI document of mint and revoke names the 429 and its reason, and
+// all says it compacts.
+func TestApitokenOpenAPI_DocumentsTheRevocationCap(t *testing.T) {
+	hh, _ := audActHost(t)
+	paths := map[string]ko.PathInfo{}
+	hh.apitokensHandler(http.NewServeMux(), paths)
+
+	for _, path := range []string{"/-/apitokens/mint", "/-/apitokens/revoke"} {
+		t.Run(path, func(t *testing.T) {
+			op := paths[path].API.Paths[path].Post
+			if op == nil {
+				t.Fatalf("%s is not registered", path)
+			}
+			resp := op.Responses.Status(http.StatusTooManyRequests)
+			if resp == nil || resp.Value == nil {
+				t.Fatal("no 429 documented")
+			}
+			if d := *resp.Value.Description; !strings.Contains(d, fmt.Sprint(apitoken.RevocationCap)) || !strings.Contains(d, "Retry-After") {
+				t.Fatalf("429 description = %q, want the cap and the absent Retry-After", d)
+			}
+			reason := resp.Value.Content.Get("application/json").Schema.Value.Properties["reason"].Value
+			if len(reason.Enum) != 1 || reason.Enum[0] != "revocation_limit" {
+				t.Fatalf("429 reason enum = %v, want [revocation_limit]", reason.Enum)
+			}
+		})
+	}
+
+	all := paths["/-/apitokens/revoke"].API.Paths["/-/apitokens/revoke"].Post.RequestBody.Value.
+		Content.Get("application/json").Schema.Value.Properties[revokeAllField].Value.Description
+	if !strings.Contains(all, "compacts") {
+		t.Fatalf("all's description = %q, want it to say it compacts the per-key revocations", all)
 	}
 }
