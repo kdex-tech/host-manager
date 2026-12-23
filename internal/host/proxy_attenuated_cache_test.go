@@ -55,3 +55,29 @@ func TestProxyFATCache_AttenuatedAndNormalCallersNeverShareAFAT(t *testing.T) {
 		})
 	}
 }
+
+// The FAT cache key carries the credential's issue time, for every subject
+// kind. Without it, after a client is removed and re-added (the re-add is a
+// clean slate, with a cutoff at the re-add), a credential issued after the
+// re-add with the same projection is served the FAT cached from one issued
+// before the removal, for up to the FAT cache TTL. #271.
+func TestProxyFATCache_KeyIncludesTheCredentialsIssueTime(t *testing.T) {
+	for _, kind := range []string{"Client", "User"} {
+		t.Run(kind, func(t *testing.T) {
+			context := func(iat float64) auth.AuthContext {
+				return auth.AuthContext{
+					"sub": "ops", auth.ClaimSubjectKind: kind, "entitlements": []any{"functions:read"},
+					auth.ClaimIssuedAt: iat,
+				}
+			}
+			f := newAttenuationFixture(t, "false")
+			first := f.call(t, context(1000), nil)
+
+			// Control: the cache is live, the same credential again is a hit.
+			assert.Equal(t, first, f.call(t, context(1000), nil), "the same issue time hits the cache")
+
+			assert.NotEqual(t, first, f.call(t, context(2000), nil),
+				"a credential issued at another time must not be served the cached FAT")
+		})
+	}
+}

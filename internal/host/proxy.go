@@ -469,11 +469,18 @@ func (hh *HostHandler) reverseProxyHandler(fn *kdexv1alpha1.KDexFunction, issuer
 				// (Traceparent, X-Request-Id, If-None-Match, …) that invalidate
 				// the cache on every call in OTel-instrumented call paths. See
 				// kdex-tech/host-manager#37.
+				//
+				// The credential's issue time is in the key too (missing is 0),
+				// for every subject kind, although the projection never carries
+				// it: after a client is removed and re-added, a credential issued
+				// after the re-add would otherwise be served a FAT cached for one
+				// issued before the removal. A session refresh moves iat, so it
+				// costs one cache miss. See kdex-tech/host-manager#271.
 				projected, err := signer.Project(jwt.MapClaims(authContext))
 				if err != nil {
 					log.Error(err, "failed to project claims")
 				} else {
-					tokenKey := fmt.Sprintf("%s-%s", fn.Name, utils.Hash(projected))
+					tokenKey := fmt.Sprintf("%s-%s-%d", fn.Name, utils.Hash(projected), credentialIssuedAt(authContext))
 
 					if token, exists, isCurrent, _ := tokenCache.Get(preq.In.Context(), tokenKey); exists && isCurrent {
 						preq.Out.Header.Set("Authorization", "Bearer "+token)
@@ -1128,6 +1135,17 @@ func fatCacheTTL(fatTTL time.Duration) time.Duration {
 		return ttl
 	}
 	return fatTTL / 2
+}
+
+// credentialIssuedAt is the caller's credential issue time in Unix seconds,
+// or 0 when the context carries none or an unreadable one. It keys the FAT
+// cache (#271).
+func credentialIssuedAt(ac auth.AuthContext) int64 {
+	iat, err := ac.GetIssuedAt()
+	if err != nil || iat == nil {
+		return 0
+	}
+	return iat.Unix()
 }
 
 // Defaults applied to zero-valued ProxyTimeouts fields. ResponseHeaderTimeout
