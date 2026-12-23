@@ -80,6 +80,7 @@ type scopeProvider struct {
 	exactBindings   map[string][]compiledBinding
 	patternBindings []patternBinding
 	bindingsDigest  string
+	rolesDigest     string
 }
 
 // compiledBinding is one KDexRoleBinding as the matcher holds it. "Any kind"
@@ -138,6 +139,7 @@ func NewRoleProvider(
 
 	rc.rolesMap = rc.buildMappingTable(roles)
 	rc.roles = roleInfos(roles, rc.rolesMap)
+	rc.rolesDigest = rolesDigest(rc.roles)
 
 	bindings, err := rc.collectBindings()
 	if err != nil {
@@ -611,6 +613,39 @@ func (rp *scopeProvider) MatchBindings(key string, kind kdexv1alpha1.SubjectKind
 // whenever a binding's name, subject, subjectKinds or roles do, and only then.
 func (rp *scopeProvider) BindingsDigest() string {
 	return rp.bindingsDigest
+}
+
+// RolesDigest identifies the host's KDexRoles as compiled: it moves whenever
+// a role is added, removed or renamed, or the grants a role compiles to
+// change, and only then. The controller bumps the grant generation when it,
+// or BindingsDigest, moves (#319).
+func (rp *scopeProvider) RolesDigest() string {
+	return rp.rolesDigest
+}
+
+// rolesDigest hashes each role's name and the grants it compiles to. infos
+// are in name order (roleInfos), and each role's grants are hashed sorted,
+// so neither the order the cache lists roles in nor rule order moves the
+// digest: neither changes a grant. Fields are length-prefixed, as in
+// bindingsDigest.
+func rolesDigest(infos []RoleInfo) string {
+	h := sha256.New()
+	field := func(s string) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(s)))
+		h.Write(n[:])
+		h.Write([]byte(s))
+	}
+	for _, info := range infos {
+		grants := slices.Clone(info.Entitlements)
+		slices.Sort(grants)
+		field(info.Name)
+		field(strconv.Itoa(len(grants)))
+		for _, g := range grants {
+			field(g)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // bindingsDigest hashes the matching inputs of every binding, in name order,

@@ -107,6 +107,10 @@ type KDexInternalHostReconciler struct {
 		since time.Time
 	}
 
+	// grantTables is the digest of the KDexRoles and KDexRoleBindings the
+	// last host swap installed; see grantTablesDigest (#319).
+	grantTables grantTablesDigest
+
 	// now is the reconciler's clock; nil means time.Now. Tests inject one.
 	now func() time.Time
 }
@@ -828,6 +832,17 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	hostSet = true
 
 	log.V(3).Info("host has been set")
+
+	// A KDexRole or KDexRoleBinding change rebuilt rp above, but the grant
+	// cache outlives the swap, so cached resolves would keep the old grants
+	// until they expire. Bump only now, after SetHost: a bump before the swap
+	// would let a request re-resolve against the old provider and cache its
+	// grants under the new generation. Never on the first build in this
+	// process, and never when neither table moved (#319).
+	if r.grantTables.changed(rp) {
+		log.Info("KDexRoles or KDexRoleBindings changed; bumping the grant generation")
+		authExchanger.BumpGrantGeneration(ctx)
+	}
 
 	// Function routes are now registered (SetHost above). If the front-end
 	// packages image is still (re)building, or the package set may be stale

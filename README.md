@@ -130,6 +130,10 @@ outage never affects clients, and a Lookup backend that is itself a client
 (it mints its own `client_credentials` token to answer a Lookup) never waits
 on itself.
 
+A `KDexRole` or `KDexRoleBinding` edit, including one applied out of band
+(`kubectl apply`, GitOps), takes effect at the next request after the host
+reconciles it, for every credential (cookie, bearer JWT, PAT).
+
 A user's backend claims reach a function's own `claimMappings` the same way
 on every path: the token endpoint's mint (token exchange), an API token
 (PAT) at the proxy, and a JWT or session cookie at the proxy whose `scope`

@@ -271,6 +271,55 @@ func TestLiveGrantsCache_BumpAfterLostGenerationRestoresCaching(t *testing.T) {
 	assert.Equal(t, before+1, p.lookups.Load(), "one Lookup; the rest are cache hits")
 }
 
+// #319: a KDexRole or KDexRoleBinding edit rebuilds the provider and the
+// Exchanger, but the grant cache outlives the swap (it is Uncycled), so the
+// new Exchanger serves what the old provider resolved until the controller
+// bumps the generation after the swap. From then it re-resolves against the
+// new provider.
+func TestLiveGrantsCache_BumpAfterProviderSwapReResolves(t *testing.T) {
+	cfg, _ := buildGrantTestConfig(t)
+	cm, err := cache.NewCacheManager("", "live-grants-cache-swap-test", nil)
+	require.NoError(t, err)
+
+	oldProvider := &lookupCountingProvider{}
+	oldProvider.roles = []string{"old"}
+	oldEx, err := NewExchanger(context.Background(), *cfg, cm, oldProvider, nil)
+	require.NoError(t, err)
+	token := aliceToken(t, cfg, nil)
+	require.Contains(t, liveRoles(t, oldEx, token), "old", "precondition: cached by the old provider")
+
+	newProvider := &lookupCountingProvider{}
+	newProvider.roles = []string{"new"}
+	newEx, err := NewExchanger(context.Background(), *cfg, cm, newProvider, nil)
+	require.NoError(t, err)
+	require.Contains(t, liveRoles(t, newEx, token), "old",
+		"precondition: without a bump the swap alone serves the cached resolve")
+	require.Zero(t, newProvider.lookups.Load())
+
+	newEx.BumpGrantGeneration(context.Background())
+	roles := liveRoles(t, newEx, token)
+	assert.Contains(t, roles, "new", "the bump makes the cached resolve stale")
+	assert.NotContains(t, roles, "old")
+	assert.Equal(t, int64(1), newProvider.lookups.Load(), "re-resolved against the new provider")
+	assert.Contains(t, liveRoles(t, oldEx, token), "new",
+		"a request still on the old Exchanger shares the generation and the re-resolved entry")
+}
+
+// #319: a bump whose generation write fails is logged, not swallowed; the
+// caller (a reconcile, a proxied membership mutation) carries on, and the
+// grant TTL is the backstop.
+func TestBumpGrantGeneration_FailedWriteIsLogged(t *testing.T) {
+	p := &lookupCountingProvider{}
+	_, ex := newLookupExchanger(t, p)
+	ex.grantGenCache = failingSetCache{ex.grantGenCache}
+
+	var logged strings.Builder
+	logger := funcr.New(func(_, args string) { logged.WriteString(args + "\n") }, funcr.Options{Verbosity: 0})
+	ex.BumpGrantGeneration(logf.IntoContext(context.Background(), logger))
+	assert.Contains(t, logged.String(), "could not bump the grant generation", logged.String())
+	assert.Contains(t, logged.String(), errCacheBackendDown.Error())
+}
+
 // R-6b: a replica that has never seen a generation keeps the first-bump
 // semantics: a missing key is the "" generation, and it caches.
 func TestLiveGrantsCache_NeverBumpedGenerationStillCaches(t *testing.T) {

@@ -61,7 +61,13 @@ func (e *Exchanger) grantGeneration(ctx context.Context) (string, bool) {
 // BumpGrantGeneration advances the shared grant generation so every cached
 // live grant resolve (a browser session's, a bearer JWT's or a PAT's)
 // becomes stale and is re-resolved on the next request.
-// Called from the proxy when a membership mutation succeeds (#203).
+// Called from the proxy when a membership mutation succeeds (#203), and from
+// the KDexInternalHost reconcile after the host swap when the host's
+// KDexRoles or KDexRoleBindings changed (#319).
+//
+// A failed write is logged and not returned: neither caller can undo what
+// it is reporting, and the grant TTL bounds how long a cached resolve can
+// lag it.
 //
 // The token is a per-process random nonce plus a monotonic counter, NOT a
 // wall-clock stamp: the value is used as an equality/cache-key token and must be
@@ -81,7 +87,10 @@ func (e *Exchanger) BumpGrantGeneration(ctx context.Context) {
 	// This replica now knows a bumped generation exists, so from here a
 	// missing key is a lost generation, even if this write failed.
 	e.grantGenSeen.Store(true)
-	_ = e.grantGenCache.Set(ctx, grantGenKey, gen)
+	if err := e.grantGenCache.Set(ctx, grantGenKey, gen); err != nil {
+		logf.FromContext(ctx).Error(err, "could not bump the grant generation; cached grants may lag until they expire",
+			"grantTTL", sessionGrantTTL)
+	}
 }
 
 // takesBackendLookup reports whether a subject bound as bs takes backend

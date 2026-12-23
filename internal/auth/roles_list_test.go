@@ -105,3 +105,40 @@ func TestExchanger_Roles(t *testing.T) {
 	var none *Exchanger
 	assert.Nil(t, none.Roles(), "a host with no exchanger yet lists no roles")
 }
+
+// RolesDigest moves whenever the grants a role compiles to move, and only
+// then: the controller bumps the grant generation on it (#319). It is
+// independent of the order the cache lists roles in and of rule order, since
+// neither changes a grant.
+func TestRolesDigest(t *testing.T) {
+	viewer := func(rules ...kdexv1alpha1.PolicyRule) *kdexv1alpha1.KDexRole {
+		return kdexRole("viewer", "foo", rules...)
+	}
+	pagesRead := kdexv1alpha1.PolicyRule{Resources: []string{"pages"}, Verbs: []string{"read"}}
+	opaque := kdexv1alpha1.PolicyRule{Scopes: []string{"roles_create"}}
+	admin := func() *kdexv1alpha1.KDexRole {
+		return kdexRole("admin", "foo", kdexv1alpha1.PolicyRule{Resources: []string{"roles"}, Verbs: []string{"update"}})
+	}
+	digest := func(objs ...client.Object) string {
+		t.Helper()
+		rp, err := NewRoleProvider(context.Background(), roleListClient(t, objs...), "foo", "ns", nil)
+		require.NoError(t, err)
+		return rp.RolesDigest()
+	}
+
+	base := digest(viewer(pagesRead, opaque), admin())
+	require.NotEmpty(t, base)
+	assert.Equal(t, base, digest(admin(), viewer(pagesRead, opaque)), "list order does not matter")
+	assert.Equal(t, base, digest(viewer(opaque, pagesRead), admin()), "rule order does not matter")
+	assert.Equal(t, base, digest(viewer(pagesRead, opaque), admin(),
+		kdexRole("elsewhere", "bar", pagesRead)), "another host's role does not matter")
+
+	assert.NotEqual(t, base, digest(viewer(kdexv1alpha1.PolicyRule{Resources: []string{"pages"}, Verbs: []string{"update"}}, opaque),
+		admin()), "a rule edit")
+	assert.NotEqual(t, base, digest(viewer(pagesRead), admin()), "a rule removed")
+	assert.NotEqual(t, base, digest(viewer(pagesRead, opaque)), "a role deleted")
+	renamed := kdexRole("editor", "foo", pagesRead, opaque)
+	assert.NotEqual(t, base, digest(renamed, admin()), "a role renamed")
+	assert.NotEqual(t, digest(viewer(pagesRead)), digest(viewer(pagesRead), kdexRole("empty", "foo")),
+		"a role with no grants added")
+}
