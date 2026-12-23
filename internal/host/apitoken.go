@@ -234,30 +234,27 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if req.Token != "" {
-		if err := hh.authConfig.TokenManager.RevokeToken(r.Context(), req.Token); err != nil {
-			log.Error(err, "Failed to revoke token")
-			http.Error(w, "Failed to revoke token", http.StatusInternalServerError)
-			return
+	// A revocation of another subject's keys is counted in that subject's
+	// set but never refused at its cap (#261).
+	var opts []apitoken.RevokeOption
+	if targetSub != requestingSub {
+		opts = append(opts, apitoken.RevokeAny())
+	}
+	err = hh.revokeLocked(r.Context(), log, req, opts)
+	if errors.Is(err, apitoken.ErrRevocationLimit) {
+		log.V(1).Info("revoke refused: the subject is at its revocation cap",
+			"subject", requestingSub, "target", targetSub, "cap", apitoken.RevocationCap)
+		writeRevocationLimit(w)
+		return
+	}
+	if err != nil {
+		msg := "Failed to revoke tokens by metadata"
+		if req.Token != "" {
+			msg = "Failed to revoke token"
 		}
-	} else {
-		// The TokenManager raises any ttl to its revocation lifetime, so a
-		// caller can lengthen a revocation but never shorten one. An unusable
-		// ttl could only have lengthened it, so it is ignored rather than
-		// allowed to fail a security action.
-		ttl := revokeTTL(log, req.TTL)
-
-		var err error
-		if req.All {
-			err = hh.authConfig.TokenManager.RevokeSubject(r.Context(), req.Sub, ttl)
-		} else {
-			err = hh.authConfig.TokenManager.RevokeByMetadata(r.Context(), req.Audience, req.Sub, req.Action, ttl)
-		}
-		if err != nil {
-			log.Error(err, "Failed to revoke tokens by metadata", "all", req.All)
-			http.Error(w, "Failed to revoke tokens by metadata", http.StatusInternalServerError)
-			return
-		}
+		log.Error(err, msg, "all", req.All)
+		http.Error(w, msg, http.StatusInternalServerError)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -266,6 +263,24 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
 		return
 	}
+}
+
+// revokeLocked writes the revocation req asks for: of its token, of its
+// subject (all), or of its metadata key. Caller holds hh.mu.
+func (hh *HostHandler) revokeLocked(ctx context.Context, log logr.Logger, req RevokeRequest, opts []apitoken.RevokeOption) error {
+	tm := hh.authConfig.TokenManager
+	if req.Token != "" {
+		return tm.RevokeToken(ctx, req.Token, opts...)
+	}
+	// The TokenManager raises any ttl to its revocation lifetime, so a
+	// caller can lengthen a revocation but never shorten one. An unusable
+	// ttl could only have lengthened it, so it is ignored rather than
+	// allowed to fail a security action.
+	ttl := revokeTTL(log, req.TTL)
+	if req.All {
+		return tm.RevokeSubject(ctx, req.Sub, ttl)
+	}
+	return tm.RevokeByMetadata(ctx, req.Audience, req.Sub, req.Action, ttl, opts...)
 }
 
 // revokeTTL is a revoke's requested ttl: zero (the revocation's own

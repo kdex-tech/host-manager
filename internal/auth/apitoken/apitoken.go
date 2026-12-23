@@ -138,7 +138,10 @@ type TokenManager struct {
 	keyPairs        KeyPairs
 	maxTTL          time.Duration
 	revocationCache cache.Cache
-	tokenPrefix     string
+	// revocationHorizon replaces RevocationHorizon when positive. It is a
+	// test seam, for revocations that expire within a test.
+	revocationHorizon time.Duration
+	tokenPrefix       string
 }
 
 func APITokenManagerLoader(
@@ -247,13 +250,29 @@ func (tm *TokenManager) MaxTTL() time.Duration {
 // RevocationTTL is the shortest lifetime of a revocation: never shorter than
 // the longest token this host can mint, so a revoked token cannot come back.
 func (tm *TokenManager) RevocationTTL() time.Duration {
-	return max(RevocationHorizon, tm.maxTTL)
+	horizon := RevocationHorizon
+	if tm.revocationHorizon > 0 {
+		horizon = tm.revocationHorizon
+	}
+	return max(horizon, tm.maxTTL)
 }
 
 // revoke records that every token carrying jti and issued up to now is
-// revoked, for at least RevocationTTL, in the revocation store.
-func (tm *TokenManager) revoke(ctx context.Context, jti string, ttl time.Duration) error {
-	return tm.recordRevocation(ctx, tm.revocationCache, jti, ttl)
+// revoked, for at least RevocationTTL, in the revocation store. It counts
+// the revocation in sub's set first (countRevocation), so a crash between
+// the two writes overcounts rather than leaves an entry nobody counted, and
+// a revocation refused at RevocationCap writes nothing.
+func (tm *TokenManager) revoke(ctx context.Context, sub, jti string, ttl time.Duration, opts []RevokeOption) error {
+	var o revokeOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	now := time.Now().UTC()
+	ttl = max(ttl, tm.RevocationTTL())
+	if err := tm.countRevocation(ctx, sub, jti, now, now.Add(ttl), o); err != nil {
+		return err
+	}
+	return tm.recordRevocation(ctx, tm.revocationCache, jti, now, ttl)
 }
 
 // recordRevocation stores now as key's revocation time in store, atomically
@@ -265,8 +284,7 @@ func (tm *TokenManager) revoke(ctx context.Context, jti string, ttl time.Duratio
 // validate again. Replicas are assumed NTP-synced; a token minted on one
 // replica within the clock skew of its revocation on another can fall on
 // either side of it (kdex-tech/host-manager#250).
-func (tm *TokenManager) recordRevocation(ctx context.Context, store cache.Cache, key string, ttl time.Duration) error {
-	now := time.Now().UTC()
+func (tm *TokenManager) recordRevocation(ctx context.Context, store cache.Cache, key string, now time.Time, ttl time.Duration) error {
 	_, err := store.Update(ctx, key, func(stored string, found bool) (string, bool) {
 		// An entry with no readable time revoked outright; now revokes
 		// every token that exists, so it replaces it and lets the key be
@@ -323,12 +341,15 @@ func (tm *TokenManager) KeyPairs() KeyPairs {
 	return tm.keyPairs
 }
 
-func (tm *TokenManager) RevokeByMetadata(ctx context.Context, aud, sub, act string, ttl time.Duration) error {
+// RevokeByMetadata revokes the key (aud, sub, act) as of now. It is counted
+// in sub's revocation set and refused with ErrRevocationLimit for a new key
+// past RevocationCap, unless opts holds RevokeAny.
+func (tm *TokenManager) RevokeByMetadata(ctx context.Context, aud, sub, act string, ttl time.Duration, opts ...RevokeOption) error {
 	if tm.revocationCache == nil {
 		return fmt.Errorf("revocation cache not configured")
 	}
 
-	return tm.revoke(ctx, GenerateJTI(aud, sub, act), ttl)
+	return tm.revoke(ctx, sub, GenerateJTI(aud, sub, act), ttl, opts)
 }
 
 // RevokeSubject revokes, as of now, every API token this host issued for
@@ -345,7 +366,7 @@ func (tm *TokenManager) RevokeSubject(ctx context.Context, sub string, ttl time.
 		return fmt.Errorf("revocation cache not configured")
 	}
 
-	return tm.recordRevocation(ctx, tm.revocationCache, subjectRevocationKey(sub), ttl)
+	return tm.recordRevocation(ctx, tm.revocationCache, subjectRevocationKey(sub), time.Now().UTC(), ttl)
 }
 
 // SubjectRevokedSince reports whether sub was revoked (RevokeSubject) at or
@@ -370,7 +391,10 @@ func subjectRevocationKey(sub string) string {
 	return subjectRevocationPrefix + hex.EncodeToString(hash[:])
 }
 
-func (tm *TokenManager) RevokeToken(ctx context.Context, signed string) error {
+// RevokeToken revokes signed's key as of now. Like RevokeByMetadata it is
+// counted in the token's subject's set and capped unless opts holds
+// RevokeAny; an expired token is not revoked, so not counted.
+func (tm *TokenManager) RevokeToken(ctx context.Context, signed string, opts ...RevokeOption) error {
 	if tm.revocationCache == nil {
 		return fmt.Errorf("revocation cache not configured")
 	}
@@ -411,6 +435,11 @@ func (tm *TokenManager) RevokeToken(ctx context.Context, signed string) error {
 		return err
 	}
 
+	sub, err := token.GetSubject()
+	if err != nil {
+		return err
+	}
+
 	exp, err := token.GetExpiration()
 	if err != nil {
 		return err
@@ -422,7 +451,7 @@ func (tm *TokenManager) RevokeToken(ctx context.Context, signed string) error {
 		return nil
 	}
 
-	return tm.revoke(ctx, jti, ttl)
+	return tm.revoke(ctx, sub, jti, ttl, opts)
 }
 
 // revoked reports whether a revocation covers token: one of its jti or one of

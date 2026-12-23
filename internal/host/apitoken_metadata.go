@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
+	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
 )
 
 // The metadata of an API token -- {aud, sub, act} -- names its revocation
@@ -24,15 +25,17 @@ const (
 	apitokenMaxActBytes = 128
 )
 
-// The machine-readable reasons of a metadata refusal (a 400).
+// The machine-readable reasons of a metadata refusal (a 400), and of the
+// revocation cap's refusal (a 429).
 const (
-	refusalInvalidAud = "invalid_aud"
-	refusalInvalidAct = "invalid_act"
-	refusalInvalidSub = "invalid_sub"
+	refusalInvalidAud      = "invalid_aud"
+	refusalInvalidAct      = "invalid_act"
+	refusalInvalidSub      = "invalid_sub"
+	refusalRevocationLimit = "revocation_limit"
 )
 
-// metadataRefusal is a refused aud, sub or act: its reason and a message for
-// a person.
+// metadataRefusal is a refused aud, sub or act, or a refusal at the
+// revocation cap: its reason and a message for a person.
 type metadataRefusal struct {
 	Reason  string `json:"reason"`
 	Message string `json:"message"`
@@ -131,11 +134,25 @@ func (hh *HostHandler) revokeMetadataRefusalLocked(req RevokeRequest, self bool)
 
 // writeMetadataRefusal answers a refused aud, sub or act with a 400 whose
 // JSON body carries the reason. The other refusals of the API token
-// endpoints stay plain text; this is the only JSON error shape they have.
+// endpoints stay plain text, except the revocation cap's
+// (writeRevocationLimit), which takes this shape.
 func writeMetadataRefusal(w http.ResponseWriter, refusal *metadataRefusal) {
+	writeRefusal(w, http.StatusBadRequest, refusal)
+}
+
+// writeRevocationLimit answers a revoke or mint refused at the subject's
+// revocation cap (apitoken.ErrRevocationLimit) with a 429 and the reason
+// revocation_limit. It sets no Retry-After: the cap frees up only when
+// entries expire or a revoke-all compacts them, not on a retry (#261).
+func writeRevocationLimit(w http.ResponseWriter) {
+	writeRefusal(w, http.StatusTooManyRequests, &metadataRefusal{refusalRevocationLimit,
+		fmt.Sprintf("the subject holds %d per-key revocations, the most this host keeps; they free up as they expire, or when the subject is revoked with all", apitoken.RevocationCap)})
+}
+
+func writeRefusal(w http.ResponseWriter, status int, refusal *metadataRefusal) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusBadRequest)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(refusal)
 }
 
