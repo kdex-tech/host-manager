@@ -1364,7 +1364,16 @@ func (hh *HostHandler) snifferHandler(mux *http.ServeMux, registeredPaths map[st
 		}, registeredPaths)
 
 		const docsPath = "/-/sniffer/docs"
-		mux.HandleFunc("GET "+docsPath, hh.sniffer.DocsHandler)
+		docs := hh.sniffer.DocsHandler
+		mux.HandleFunc("GET "+docsPath, func(w http.ResponseWriter, r *http.Request) {
+			// The docs page is host HTML too (#253). The sniffer package
+			// cannot reach hh, so the headers are set here, before
+			// DocsHandler runs, which keeps them on its 304 as well.
+			hh.mu.RLock()
+			hh.setPageSecurityHeadersLocked(w)
+			hh.mu.RUnlock()
+			docs(w, r)
+		})
 
 		hh.registerPath(docsPath, ko.PathInfo{
 			API: ko.OpenAPI{

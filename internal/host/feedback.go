@@ -625,6 +625,9 @@ func (hh *HostHandler) InspectHandler(w http.ResponseWriter, r *http.Request) {
 
 	// HTML Dashboard
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// Host HTML a cross-origin page could frame: the page security headers
+	// every host render carries (#253). The RLock is already held.
+	hh.setPageSecurityHeadersLocked(w)
 
 	fmt.Fprintf(&out, `<!DOCTYPE html>
 <html>
