@@ -318,6 +318,20 @@ func (tm *TokenManager) refuseMintAtRevocationCap(ctx context.Context, sub strin
 	return nil
 }
 
+// RefuseMint runs the store checks a mint of the key (aud, sub, act) would
+// make now (refuseMint: the subject's revocation cap and the key's skew
+// margin), for a caller that must refuse a mint before it spends something
+// it cannot give back: the token endpoint, which would otherwise redeem a
+// refresh token or an authorization code only to have the resource-PAT
+// mint refuse it (#261, #250). It is advisory: the mint still checks, so a
+// revocation landing between the two is still refused there. It returns
+// ErrRevocationLimit at the cap, a RevocationSettlingError inside the
+// margin, an error when the store cannot be read, and nil otherwise or with
+// no revocation store.
+func (tm *TokenManager) RefuseMint(ctx context.Context, aud, sub, act string) error {
+	return tm.refuseMint(ctx, sub, GenerateJTI(aud, sub, act), tm.clock())
+}
+
 // compactRevocations deletes sub's per-key revocations that a subject-wide
 // revocation stored at cutoff supersedes, and drops them from sub's set.
 //

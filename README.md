@@ -250,7 +250,11 @@ keys never push it to the cap:
   256 self-service revocations. A mint succeeds only below the cap, so the
   key it hands out can always be revoked, for instance by a client that
   cleans up after a failed mint. The token endpoint answers in the RFC 6749
-  shape, `{"error": "revocation_limit", ...}`.
+  shape, `{"error": "revocation_limit", ...}`, and it checks before it
+  redeems the grant: the authorization code or refresh token is read, not
+  spent, so it still works once the subject is below the cap. (The same
+  holds for the `503 revocation_settling` below; a revocation that lands
+  between the check and the mint is still refused, after redemption.)
 - A revoke of another subject (`revoke-any`) is recorded in the target's
   revocations, so `all` compacts it, but it never counts toward the
   target's cap and is never refused. An admin who revokes 300 of a user's

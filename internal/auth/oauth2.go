@@ -503,6 +503,22 @@ func (o *OAuth2) clientCredentialsGrant(w http.ResponseWriter, r *http.Request, 
 	return ts, false, err
 }
 
+// refuseScopeNotAllowed answers 400 invalid_scope, and returns the error
+// for the audit log, when scope names a scope client's AllowedScopes (when
+// it has any) does not hold.
+func refuseScopeNotAllowed(w http.ResponseWriter, client AuthClient, scope string) error {
+	if len(client.AllowedScopes) == 0 || scope == "" {
+		return nil
+	}
+	for s := range strings.SplitSeq(scope, " ") {
+		if s != "" && !slices.Contains(client.AllowedScopes, s) {
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidScope, "requested scope is not allowed for this client")
+			return fmt.Errorf("scope %s not allowed for this client", s)
+		}
+	}
+	return nil
+}
+
 func (o *OAuth2) OAuth2TokenHandler(w http.ResponseWriter, r *http.Request) {
 	var clientId, clientSecret, code, codeVerifier, grantType, password, redirectURI, resource, scope, username string
 	// clientSource is the Secret that supplied the client (namespace/name) for
@@ -634,14 +650,15 @@ func (o *OAuth2) OAuth2TokenHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(client.AllowedScopes) > 0 && scope != "" {
-		for s := range strings.SplitSeq(scope, " ") {
-			if s != "" && !slices.Contains(client.AllowedScopes, s) {
-				err = fmt.Errorf("scope %s not allowed for this client", s)
-				writeOAuthError(w, http.StatusBadRequest, errCodeInvalidScope, "requested scope is not allowed for this client")
-				return
-			}
-		}
+	if err = refuseScopeNotAllowed(w, client, scope); err != nil {
+		return
+	}
+
+	// A resource-PAT mint that would be refused is refused here, before the
+	// switch below redeems (spends) the code or refresh token (#261, #250).
+	if sub, handled, herr := o.refuseResourcePATBeforeRedemption(w, r, grantType, resource, clientId); handled {
+		ts.Subject, err = sub, herr
+		return
 	}
 
 	switch grantType {
@@ -759,28 +776,12 @@ func (o *OAuth2) OAuth2TokenHandler(w http.ResponseWriter, r *http.Request) {
 // authorization_code, and for refresh_token the client RedeemRefreshToken
 // has checked against the refresh record's. The PAT records it (#295).
 func (o *OAuth2) writeResourcePATResponse(ctx context.Context, w http.ResponseWriter, grantType, resource, clientID string, ts TokenSet) (bool, error) {
-	if grantType != GRANT_TYPE_AUTHORIZATION_CODE && grantType != GRANT_TYPE_REFRESH_TOKEN {
-		return false, nil
-	}
-	if resource == "" || !o.ResourceAudiences[resource] {
+	if !o.isResourcePATGrant(grantType, resource) {
 		return false, nil
 	}
 
 	pat, ttl, err := o.AuthExchanger.MintResourcePAT(ctx, resource, ts.Subject, clientID, ts.Scope, o.AccessTokenTTL)
-	if errors.Is(err, apitoken.ErrRevocationLimit) {
-		// No Retry-After: the cap frees up only as revocations expire or
-		// the subject is revoked with all, not on a retry (#261).
-		writeOAuthError(w, http.StatusTooManyRequests, errCodeRevocationLimit,
-			"the subject holds as many per-key API token revocations as this host keeps")
-		return true, fmt.Errorf("failed to mint resource PAT: %w", err)
-	}
-	if settling := (*apitoken.RevocationSettlingError)(nil); errors.As(err, &settling) {
-		// The resource PAT's key was revoked moments ago, and a PAT minted
-		// now would be revoked with it: retryable once the revocation's
-		// skew margin has passed (#250).
-		w.Header().Set("Retry-After", strconv.Itoa(settling.RetryAfterSeconds()))
-		writeOAuthError(w, http.StatusServiceUnavailable, errCodeRevocationSettling,
-			"the API token's key was revoked moments ago; retry after Retry-After")
+	if writeResourcePATRefusal(w, err) {
 		return true, fmt.Errorf("failed to mint resource PAT: %w", err)
 	}
 	if err != nil {
@@ -810,6 +811,32 @@ func (o *OAuth2) writeResourcePATResponse(ctx context.Context, w http.ResponseWr
 		return true, fmt.Errorf("failed to encode token response: %w", err)
 	}
 	return true, nil
+}
+
+// writeResourcePATRefusal answers a resource-PAT mint that err refuses, and
+// reports whether it wrote: the subject at its revocation cap (429
+// revocation_limit, #261) or the key inside a fresh revocation's skew
+// margin (503 revocation_settling with Retry-After, #250). Any other err,
+// nil included, is left to the caller. Both the pre-redemption check
+// (refuseResourcePATBeforeRedemption) and the mint answer through it.
+func writeResourcePATRefusal(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, apitoken.ErrRevocationLimit) {
+		// No Retry-After: the cap frees up only as revocations expire or
+		// the subject is revoked with all, not on a retry (#261).
+		writeOAuthError(w, http.StatusTooManyRequests, errCodeRevocationLimit,
+			"the subject holds as many per-key API token revocations as this host keeps")
+		return true
+	}
+	if settling := (*apitoken.RevocationSettlingError)(nil); errors.As(err, &settling) {
+		// The resource PAT's key was revoked moments ago, and a PAT minted
+		// now would be revoked with it: retryable once the revocation's
+		// skew margin has passed (#250).
+		w.Header().Set("Retry-After", strconv.Itoa(settling.RetryAfterSeconds()))
+		writeOAuthError(w, http.StatusServiceUnavailable, errCodeRevocationSettling,
+			"the API token's key was revoked moments ago; retry after Retry-After")
+		return true
+	}
+	return false
 }
 
 // TokenResponse represents the OAuth2 token response.
