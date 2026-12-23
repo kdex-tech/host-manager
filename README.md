@@ -232,38 +232,75 @@ above and an `act` the rule accepts.
 
 Every per-key revocation is an entry that lasts at least the revocation
 horizon (10 years, or the host's `maxTTL` if longer), so a subject holds at
-most **256** of them
-([#261](https://github.com/kdex-tech/host-manager/issues/261)):
+most **256** self-service ones
+([#261](https://github.com/kdex-tech/host-manager/issues/261)). Only a
+subject's own revocations count; another principal's revocations of its
+keys never push it to the cap:
 
 - A revoke of your own subject (metadata or `token` form) of a key not yet
   revoked, past 256, is refused with `429` and
   `{"reason": "revocation_limit", "message": "..."}`. There is no
   `Retry-After`: retrying does not help.
 - A repeat revoke of a key already revoked is never refused and never
-  counted twice.
+  counted twice. A key first revoked by another principal and then by its
+  own subject counts toward the cap (the subject spent its quota on it),
+  unless the subject is already at the cap.
 - A mint (`/-/apitokens/mint`, and the resource-PAT mint at the token
   endpoint) is refused with the same `429` when the subject already holds
-  256. A mint succeeds only below the cap, so the key it hands out can
-  always be revoked, for instance by a client that cleans up after a failed
-  mint. The token endpoint answers in the RFC 6749 shape,
-  `{"error": "revocation_limit", ...}`.
-- A revoke of another subject (`revoke-any`) is counted in the target's
-  revocations but never refused.
+  256 self-service revocations. A mint succeeds only below the cap, so the
+  key it hands out can always be revoked, for instance by a client that
+  cleans up after a failed mint. The token endpoint answers in the RFC 6749
+  shape, `{"error": "revocation_limit", ...}`.
+- A revoke of another subject (`revoke-any`) is recorded in the target's
+  revocations, so `all` compacts it, but it never counts toward the
+  target's cap and is never refused. An admin who revokes 300 of a user's
+  keys leaves that user free to mint and to revoke.
 - `all` (the subject-wide revocation) is not counted. It supersedes every
   per-key revocation of the subject stored at or before it, so it deletes
-  those entries and frees the cap. Entries stored after it are kept. This
-  is also the way out for a subject at the cap: entries otherwise free up
-  only as they expire.
+  those entries and frees the cap. Entries stored after it are kept,
+  including any per-key revocation still inside its skew margin (see
+  below). This is also the way out for a subject at the cap: entries
+  otherwise free up only as they expire.
 
 The count is kept in one key per subject, `revcount:<sha256(sub)>`, in the
-revocation cache class: a set of (jti, revocation time, expiry), at most
-16 KiB for 256 entries, updated atomically and pruned of expired entries on
-every write.
+revocation cache class: a set of (jti, revocation time, expiry, self or
+`revoke-any`), about 16 KiB for 256 entries and 65 KiB at its bound of 1024
+(self and `revoke-any` together), updated atomically and pruned of expired
+entries on every write. Past the bound, a `revoke-any` is still a
+revocation but is no longer counted, so `all` does not compact it; a
+self-service revoke within the cap takes the place of the oldest
+`revoke-any` entry instead. A count written by the first release of the
+counter (no self flag) reads as all `revoke-any`, so it never locks anyone
+out.
+
+Mint now reads the revocation store (the subject's count and the key's own
+entry), where before it needed only the signing key. A store outage
+therefore fails every mint: `500` (`server_error` at the token endpoint),
+or the `503` of the subject-revocation check that a self-mint at
+`/-/apitokens/mint` already made before this release.
 
 Mixed versions: a replica on v0.41.x or earlier does not maintain the
 count, so revocations it serves during a rollout are not counted, and
 the count can be low until those entries expire or the subject is revoked
 with `all`.
+
+### The revocation skew margin
+
+A per-key revocation (metadata or `token` form, of your own keys or
+`revoke-any`) revokes the tokens issued up to its time plus **2 s**
+([#250](https://github.com/kdex-tech/host-manager/issues/250)). Replicas
+are assumed NTP-synced; the margin covers a token minted, just before the
+revoke, on a replica whose clock runs up to 2 s ahead.
+
+A re-mint of the same key (the same `aud`, `sub` and `act`) inside that
+margin would be revoked on arrival, so it is refused with `503`, a
+`Retry-After` in whole seconds, and
+`{"reason": "revocation_settling", "message": "..."}`. Retry after
+`Retry-After` and the mint succeeds. The token endpoint's resource-PAT mint
+answers `503` with `Retry-After` and `{"error": "revocation_settling", ...}`.
+
+The subject-wide revocation (`all`) gets no margin, so a re-login right
+after it is a valid session.
 
 ## Token exchange: which functions may exchange into a function
 

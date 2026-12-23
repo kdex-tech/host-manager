@@ -193,8 +193,15 @@ func revocationLimitResponse(description string) *openapi.ResponseRef {
 
 // revocationLimitDescription is what the 429 of mint and revoke shares,
 // built from the cap so the document cannot drift from it.
-var revocationLimitDescription = fmt.Sprintf("A subject holds at most %d per-key revocations; the subject-wide revocation (all) is not counted. The refusal carries reason revocation_limit and no Retry-After: the count goes down only as revocations expire (after max(the revocation horizon, the host's max_ttl)) or when the subject is revoked with all, which compacts the per-key revocations it supersedes.",
+var revocationLimitDescription = fmt.Sprintf("A subject holds at most %d self-service per-key revocations (a revoke of its own keys, metadata or token form); a revoke-any of its keys by another principal is recorded but never counts toward the cap, and the subject-wide revocation (all) is not counted. The refusal carries reason revocation_limit and no Retry-After: the count goes down only as revocations expire (after max(the revocation horizon, the host's max_ttl)) or when the subject is revoked with all, which compacts the per-key revocations it supersedes.",
 	apitoken.RevocationCap)
+
+// revocationSettlingResponse is the OpenAPI 503 of mint: the JSON refusal of
+// a re-mint inside a revocation's skew margin (writeRevocationSettling),
+// beside the plain-text 503s of the same endpoint, named in description.
+func revocationSettlingResponse(description string) *openapi.ResponseRef {
+	return refusalResponse(description, refusalRevocationSettling)
+}
 
 // refusalResponse is a JSON refusal response whose reason is one of reasons.
 func refusalResponse(description string, reasons ...any) *openapi.ResponseRef {

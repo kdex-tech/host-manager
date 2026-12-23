@@ -930,11 +930,8 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 							openapi.WithStatus(500, &openapi.ResponseRef{
 								Ref: ko.RespRefInternalServerError,
 							}),
-							openapi.WithStatus(503, &openapi.ResponseRef{
-								Value: &openapi.Response{
-									Description: new("The Lookup that attributes a provisioned subject is unavailable; retry after Retry-After."),
-								},
-							}),
+							openapi.WithStatus(503, revocationSettlingResponse(
+								"Retry after Retry-After (seconds). A re-mint of a key (the same aud, sub and act) inside the 2 s skew margin of its fresh per-key revocation is refused with this JSON body and reason revocation_settling: the token would be revoked on arrival (#250). The other 503s are plain text: the Lookup that attributes a provisioned subject, or the revocation store, could not be read.")),
 						),
 						// Alternatives: mint for yourself, impersonate to mint
 						// for another subject, or mint as a client for a
@@ -1091,7 +1088,7 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 							openapi.WithStatus(400, metadataRefusalResponse(
 								"Bad request. In the metadata form {aud, sub, act}, an aud, act or sub outside the rule is refused with this JSON body and a machine-readable reason (invalid_aud, invalid_act or invalid_sub): a revoke of your own subject takes the mint rule, so it accepts every aud and act a mint accepted; a revoke of another subject (revoke-any) takes the length caps only. The other refusals (an unreadable body, an invalid token, an incomplete form) are plain text.")),
 							openapi.WithStatus(http.StatusTooManyRequests, revocationLimitResponse(
-								"The subject is at its revocation cap: a revoke of your own subject (metadata or token form) of a key not yet revoked is refused; a repeat of a revoked key never is, and a revoke of another subject (revoke-any) is counted in that subject's revocations but never refused. "+revocationLimitDescription)),
+								"The subject is at its revocation cap: a revoke of your own subject (metadata or token form) of a key not yet revoked is refused; a repeat of a revoked key never is, and a revoke of another subject (revoke-any) is recorded in that subject's revocations but never counted toward its cap nor refused. "+revocationLimitDescription)),
 							// 401 for an anonymous caller, same as mint
 							// above -- pre-existing omission, same reason.
 							openapi.WithStatus(401, &openapi.ResponseRef{
