@@ -626,7 +626,9 @@ Until then:
   `devMode` host: `DEPRECATED: devMode enables the Request Sniffer, which is
   deprecated and will be removed in the next minor release
   (kdex-tech/host-manager#335). ...`
-- Every `/-/sniffer/*` response carries `Deprecation: true` and
+- Every `/-/sniffer/*` response, and the 303 that announces a draft
+  `KDexFunction`, carries `Deprecation: @1797984000` (an RFC 9745 date,
+  2026-12-23T00:00:00Z, when the sniffer was deprecated) and
   `Link: <https://github.com/kdex-tech/host-manager/issues/335>; rel="deprecation"`.
 - The workbench and docs pages carry the same browser security headers as
   every host page (`X-Frame-Options: SAMEORIGIN`,

@@ -401,6 +401,8 @@ func (hh *HostHandler) serveMatched(
 
 		w.Header().Set("Location", inspectURL)
 		w.Header().Set("X-KDex-Sniffer-Docs", "/-/sniffer/docs")
+		// The draft-created redirect is a sniffer response too (#335).
+		setSnifferDeprecationHeaders(w.Header())
 		w.WriteHeader(http.StatusSeeOther)
 
 		// Fallback body for those who don't follow redirects

@@ -11,7 +11,7 @@ const wantSnifferDeprecationLink = `<https://github.com/kdex-tech/host-manager/i
 
 func requireSnifferDeprecationHeaders(t *testing.T, h http.Header) {
 	t.Helper()
-	require.Equal(t, "true", h.Get("Deprecation"))
+	require.Equal(t, "@1797984000", h.Get("Deprecation"), "RFC 9745: a Structured Field Date, 2026-12-23T00:00:00Z")
 	require.Equal(t, wantSnifferDeprecationLink, h.Get("Link"))
 }
 

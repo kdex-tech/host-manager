@@ -1311,13 +1311,25 @@ func (hh *HostHandler) schemaHandler(mux *http.ServeMux, registeredPaths map[str
 // the issue that removes it in the next minor release.
 const snifferDeprecationLink = `<https://github.com/kdex-tech/host-manager/issues/335>; rel="deprecation"`
 
+// snifferDeprecationDate is the Deprecation header value: RFC 9745 (final)
+// defines it as a Structured Field Date, "@" and Unix seconds, not the
+// draft's "true". 1797984000 is 2026-12-23T00:00:00Z, when the sniffer was
+// deprecated (#335).
+const snifferDeprecationDate = "@1797984000"
+
+// setSnifferDeprecationHeaders marks a Request Sniffer response deprecated
+// (RFC 9745) and links the removal issue (#335).
+func setSnifferDeprecationHeaders(h http.Header) {
+	h.Set("Deprecation", snifferDeprecationDate)
+	h.Add("Link", snifferDeprecationLink)
+}
+
 // snifferDeprecated marks every Request Sniffer response deprecated, in the
 // RFC 9745 style: the headers are set before the handler runs, so a 304, a
 // 404 and every format carry them (#335).
 func snifferDeprecated(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Deprecation", "true")
-		w.Header().Add("Link", snifferDeprecationLink)
+		setSnifferDeprecationHeaders(w.Header())
 		next(w, r)
 	}
 }

@@ -70,6 +70,9 @@ func TestHostHandler_DesignMiddleware(t *testing.T) {
 				assert.Equal(t, http.StatusSeeOther, w.Code)
 				assert.Contains(t, w.Header().Get("Location"), "/-/sniffer/inspect/")
 				assert.Contains(t, w.Body.String(), "➔ API Draft Created. View at:")
+				// The draft-created redirect is a sniffer response too (#335).
+				assert.Equal(t, "@1797984000", w.Header().Get("Deprecation"))
+				assert.Equal(t, `<https://github.com/kdex-tech/host-manager/issues/335>; rel="deprecation"`, w.Header().Get("Link"))
 			},
 		},
 	}
