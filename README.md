@@ -445,6 +445,18 @@ lists each as `<reason>: <message>`, separated by ` | `. Causes with the same
 reason are merged into one. Each cause lists at most 10 names, sorted, then
 `and N more`, and the whole message is capped at 4096 bytes.
 
+## A page requirement with an unbindable placeholder
+
+A page has no per-request store identity, so a page (or host-level)
+security requirement with a `{placeholder}`, such as
+`vector_stores:{vector_store_id}:read`, can never be bound. Such a page
+still denies every caller, as before. The host's `Degraded` condition now
+also turns `True` with reason `UnbindablePageRequirement`, naming each page
+whose own requirement is unbindable. An unbindable host-level requirement
+(the fallback of every page without its own security) is reported once, as
+host-level, rather than page by page
+([#196](https://github.com/kdex-tech/host-manager/issues/196)).
+
 ## Auth Event Hooks (`http-event-hook` Secret)
 
 The host-manager can notify (advisory) or gate (enforcing) external HTTP

@@ -577,6 +577,12 @@ type rebuildSnapshot struct {
 	// longer collides clears a previously-recorded collision instead of
 	// leaving it stale.
 	routeCollisions []RouteCollision
+	// unbindablePages and unbindableHostLevel are this build's pages whose
+	// own security requirement declares a {placeholder} a page cannot bind,
+	// and whether the host-level one does (see UnbindablePages). Always
+	// assigned, like routeCollisions, so a fix clears them.
+	unbindablePages     []string
+	unbindableHostLevel bool
 	// tree and pageSetDigest are published together; see
 	// HostHandler.pageSetDigest.
 	tree          pageIndex
@@ -707,6 +713,8 @@ func (hh *HostHandler) rebuildMuxNow() bool {
 	hh.applyRegisteredPathsLocked(paths)
 	hh.Mux = snap.mux
 	hh.routeCollisions = snap.routeCollisions
+	hh.unbindablePages = snap.unbindablePages
+	hh.unbindableHostLevel = snap.unbindableHostLevel
 	hh.pageSetDigest = snap.pageSetDigest
 	hh.tree = snap.tree
 	if snap.hasFunctionHandlers {
@@ -952,6 +960,10 @@ func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, error) {
 	checker := authCheckerToken(hh.authChecker)
 	pageReqs := make(map[string]pageRequirementsEntry, len(pageHandlers))
 	parsedUpdates := map[string]*entitlements.ParsedRequirements{}
+	// unbindablePages (in name order, as pageHandlers is sorted below) and
+	// unbindableHostLevel are what UnbindablePages reports (#196).
+	var unbindablePages []string
+	unbindableHostLevel := false
 	// Name order, so that when two pages claim one basePath the same one
 	// wins on every rebuild and every replica, and the tree describes the
 	// page the route serves. Pages.List() iterates a map.
@@ -976,10 +988,20 @@ func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, error) {
 			reqs := hh.pageRequirements(&ph)
 			entry, ok := hh.pageRequirementsCache[ph.Name]
 			if !ok || !entry.parsedFrom(checker, reqs) {
-				parsed := hh.parsePageRequirementsFailClosed(reqs, ph.Name, basePath)
-				entry = pageRequirementsEntry{checker: checker, reqs: cloneSecurityRequirements(reqs), parsed: &parsed}
+				parsed, unbindable := hh.parsePageRequirementsFailClosed(reqs, ph.Name, basePath)
+				entry = pageRequirementsEntry{checker: checker, reqs: cloneSecurityRequirements(reqs), parsed: &parsed, unbindable: unbindable}
 			}
 			pageReqs[ph.Name] = entry
+			// A page without its own security falls back to the host's: an
+			// unbindable one there is reported once, as host-level, not
+			// for every page that inherits it.
+			if entry.unbindable {
+				if ph.Page.Security == nil {
+					unbindableHostLevel = true
+				} else {
+					unbindablePages = append(unbindablePages, ph.Name)
+				}
+			}
 			if ph.ParsedRequirements != entry.parsed {
 				parsedUpdates[ph.Name] = entry.parsed
 			}
@@ -1079,6 +1101,8 @@ func (hh *HostHandler) rebuildMuxSnapshot() (rebuildSnapshot, error) {
 		functionHandlers:    actualHandlers,
 		hasFunctionHandlers: true,
 		routeCollisions:     routes.collisions,
+		unbindablePages:     unbindablePages,
+		unbindableHostLevel: unbindableHostLevel,
 		tree:                tree,
 		pageSetDigest:       hh.computePageSetDigest(tree),
 	}, nil
@@ -1651,18 +1675,21 @@ var unbindablePageDenyRequirements = []kdexv1alpha1.SecurityRequirement{
 // site. The guard is err != nil rather than errors.Is(ErrUnboundPlaceholder)
 // so the future strict flip -- which makes BindRequirements also return
 // ErrWildcardRequirement here -- stays fail-closed instead of falling through.
+//
+// The bool reports the substitution, so the rebuild can name the page and
+// the controller can mark the host Degraded (#196).
 func (hh *HostHandler) parsePageRequirementsFailClosed(
 	reqs []kdexv1alpha1.SecurityRequirement,
 	pageName string,
 	basePath string,
-) entitlements.ParsedRequirements {
+) (entitlements.ParsedRequirements, bool) {
 	parsed := hh.authChecker.ParseRequirements(reqs)
 	if _, err := hh.authChecker.BindRequirements(parsed, nil); err != nil {
 		hh.log.Error(err, "page security requirement declares an unbindable {placeholder}; denying all access to this page",
 			"page", pageName, "basePath", basePath)
-		return hh.authChecker.ParseRequirements(unbindablePageDenyRequirements)
+		return hh.authChecker.ParseRequirements(unbindablePageDenyRequirements), true
 	}
-	return parsed
+	return parsed, false
 }
 
 func (hh *HostHandler) pageRequirements(ph *page.PageHandler) []kdexv1alpha1.SecurityRequirement {

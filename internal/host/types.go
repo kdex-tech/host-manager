@@ -169,6 +169,8 @@ type HostHandler struct {
 	pageRenders          singleflight.Group
 	pageMigrations       sync.Map
 	routeCollisions      []RouteCollision
+	unbindablePages      []string
+	unbindableHostLevel  bool
 	status               *kdexv1alpha1.KDexObjectStatus
 	themeAssets          []kdexv1alpha1.Asset
 	translationResources map[string]kdexv1alpha1.KDexTranslationSpec
@@ -254,6 +256,18 @@ func (hh *HostHandler) RouteCollisions() []RouteCollision {
 	hh.mu.RLock()
 	defer hh.mu.RUnlock()
 	return slices.Clone(hh.routeCollisions)
+}
+
+// UnbindablePages returns, from the most recent RebuildMux, the pages whose
+// own security requirement declares a {placeholder} a page cannot bind, in
+// name order, and whether the host-level requirement (the fallback of every
+// page without its own) does. Each such page still denies every caller (the
+// fail-closed deny is unchanged); the KDexInternalHost reconciler reports
+// them on the Degraded condition (#196).
+func (hh *HostHandler) UnbindablePages() (pages []string, hostLevel bool) {
+	hh.mu.RLock()
+	defer hh.mu.RUnlock()
+	return slices.Clone(hh.unbindablePages), hh.unbindableHostLevel
 }
 
 type HostStatus string

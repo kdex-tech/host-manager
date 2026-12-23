@@ -2339,12 +2339,41 @@ const routeCollisionConditionReason kdexv1alpha1.ConditionReason = "RouteCollisi
 //
 // It is the host's single Degraded computation: causes holds the ones the
 // reconcile found (an empty ingressPath, #187), route collisions are added
-// first, and setDegradedCauses renders them all into one condition.
+// first, the HostHandler's unbindable page requirements last (#196), and
+// setDegradedCauses renders them all into one condition.
 func (r *KDexInternalHostReconciler) setRouteCollisionCondition(internalHost *kdexv1alpha1.KDexInternalHost, causes []degradedCause) {
 	if collisions := r.HostHandler.RouteCollisions(); len(collisions) > 0 {
 		causes = append([]degradedCause{routeCollisionCause(collisions)}, causes...)
 	}
+	causes = append(causes, unbindablePageCauses(r.HostHandler.UnbindablePages())...)
 	setDegradedCauses(&internalHost.Status.Conditions, causes)
+}
+
+// unbindablePageConditionReason is the Degraded reason when a page's (or
+// the host-level) security requirement declares a {placeholder} a page
+// cannot bind, so the page denies every caller (#196).
+const unbindablePageConditionReason kdexv1alpha1.ConditionReason = "UnbindablePageRequirement"
+
+// unbindablePageCauses is one UnbindablePageRequirement cause naming each
+// page with its own unbindable requirement, and the host-level requirement
+// once when it is unbindable, or nil when there is neither.
+func unbindablePageCauses(pages []string, hostLevel bool) []degradedCause {
+	if len(pages) == 0 && !hostLevel {
+		return nil
+	}
+	const hostLevelSummary = "the host-level security requirement declares a {placeholder} a page cannot bind, so every page without its own security denies every caller"
+	names := make([]string, len(pages))
+	for i, p := range pages {
+		names[i] = fmt.Sprintf("page %q", p)
+	}
+	summary := "%d page(s) declare a security requirement with a {placeholder} a page cannot bind and deny every caller"
+	switch {
+	case hostLevel && len(pages) == 0:
+		summary = hostLevelSummary
+	case hostLevel:
+		summary = hostLevelSummary + "; and " + summary
+	}
+	return []degradedCause{{reason: unbindablePageConditionReason, summary: summary, names: names}}
 }
 
 // emptyIngressPathConditionReason is the Degraded reason when a configured
@@ -2389,7 +2418,11 @@ func (c degradedCause) message() string {
 	if more := len(names) - len(shown); more > 0 {
 		list += fmt.Sprintf("; and %d more", more)
 	}
-	return fmt.Sprintf(c.summary, len(names)) + ": " + list
+	summary := c.summary
+	if strings.Contains(summary, "%d") {
+		summary = fmt.Sprintf(summary, len(names))
+	}
+	return summary + ": " + list
 }
 
 // mergeDegradedCauses folds causes that share a reason into the first of

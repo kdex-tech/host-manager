@@ -11,17 +11,23 @@ You may obtain a copy of the License at
 package controller
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
 
+	"github.com/kdex-tech/host-manager/internal/auth"
+	"github.com/kdex-tech/host-manager/internal/cache"
 	"github.com/kdex-tech/host-manager/internal/host"
+	"github.com/kdex-tech/host-manager/internal/page"
 )
 
 // TestFormatRouteCollisions pins the Degraded(RouteCollision) message for a
@@ -175,5 +181,104 @@ func TestSplitEmptyIngressPaths(t *testing.T) {
 	}
 	if len(skipped) != 2 || skipped[0].Name != "empty" || skipped[1].Name != "empty-server" {
 		t.Fatalf("skipped: %+v", skipped)
+	}
+}
+
+// TestUnbindablePageCauses: one UnbindablePageRequirement cause naming each
+// page, at most 10 then "and N more"; a host-level requirement is reported
+// once; none is no cause (#196).
+func TestUnbindablePageCauses(t *testing.T) {
+	if got := unbindablePageCauses(nil, false); got != nil {
+		t.Fatalf("nothing unbindable, no cause: %+v", got)
+	}
+
+	pages := make([]string, 12)
+	for i := range pages {
+		pages[i] = fmt.Sprintf("p%02d", i)
+	}
+	var conds []metav1.Condition
+	setDegradedCauses(&conds, unbindablePageCauses(pages, false))
+	c := meta.FindStatusCondition(conds, string(kdexv1alpha1.ConditionTypeDegraded))
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "UnbindablePageRequirement" {
+		t.Fatalf("pages: %+v", c)
+	}
+	for _, part := range []string{"12 page(s)", `page "p00"`, `page "p09"`, "and 2 more"} {
+		if !strings.Contains(c.Message, part) {
+			t.Fatalf("message %q lacks %q", c.Message, part)
+		}
+	}
+	if strings.Contains(c.Message, `page "p10"`) {
+		t.Fatalf("message %q lists more than 10 pages", c.Message)
+	}
+
+	setDegradedCauses(&conds, unbindablePageCauses(nil, true))
+	c = meta.FindStatusCondition(conds, string(kdexv1alpha1.ConditionTypeDegraded))
+	if c == nil || c.Reason != "UnbindablePageRequirement" || !strings.Contains(c.Message, "host-level") || strings.Contains(c.Message, "page \"") {
+		t.Fatalf("host-level only: %+v", c)
+	}
+
+	setDegradedCauses(&conds, unbindablePageCauses([]string{"store"}, true))
+	c = meta.FindStatusCondition(conds, string(kdexv1alpha1.ConditionTypeDegraded))
+	if c == nil || c.Reason != "UnbindablePageRequirement" || !strings.Contains(c.Message, "host-level") ||
+		!strings.Contains(c.Message, `1 page(s)`) || !strings.Contains(c.Message, `page "store"`) {
+		t.Fatalf("host-level and a page: %+v", c)
+	}
+}
+
+// unbindableHostHandler is a HostHandler whose one page, "store", declares
+// a security requirement with a {placeholder} a page cannot bind.
+func unbindableHostHandler(t *testing.T) *host.HostHandler {
+	t.Helper()
+	cm, err := cache.NewCacheManager("", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hh := host.NewHostHandler(nil, "test-host", "default", logr.Discard(), cm)
+	hh.SetHost(
+		context.Background(),
+		&kdexv1alpha1.KDexHostSpec{DefaultLang: "en"},
+		nil, nil, nil, nil, "", nil, nil,
+		&auth.Exchanger{}, &auth.Config{}, "http", nil, time.Now(),
+	)
+	hh.Pages.Set(page.PageHandler{
+		Name:         "store",
+		MainTemplate: "<html><body>store</body></html>",
+		Page: &kdexv1alpha1.KDexPageSpec{
+			Label:    "store",
+			Paths:    kdexv1alpha1.Paths{BasePath: "/store"},
+			Security: &[]kdexv1alpha1.SecurityRequirement{{"bearer": {"vector_stores:{vector_store_id}:read"}}},
+		},
+		Status: &kdexv1alpha1.KDexObjectStatus{ObservedGeneration: 1, Attributes: map[string]string{"archetype.generation": "1"}},
+	})
+	hh.FlushRebuild()
+	return hh
+}
+
+// TestSetRouteCollisionCondition_UnbindablePage: the host's single Degraded
+// computation reads the HostHandler's unbindable pages: alone, reason
+// UnbindablePageRequirement naming the page; with an empty-ingressPath
+// backend, reason Multiple and both messages (#196).
+func TestSetRouteCollisionCondition_UnbindablePage(t *testing.T) {
+	r := &KDexInternalHostReconciler{HostHandler: unbindableHostHandler(t)}
+
+	ih := &kdexv1alpha1.KDexInternalHost{}
+	r.setRouteCollisionCondition(ih, nil)
+	c := meta.FindStatusCondition(ih.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "UnbindablePageRequirement" || !strings.Contains(c.Message, `page "store"`) {
+		t.Fatalf("unbindable page alone: %+v", c)
+	}
+
+	ih = &kdexv1alpha1.KDexInternalHost{}
+	r.setRouteCollisionCondition(ih, emptyIngressPathCauses([]resolvedBackend{
+		{Kind: "KDexScriptLibrary", Namespace: "default", Name: "empty-lib", Backend: kdexv1alpha1.Backend{StaticImage: "example.test/lib:1"}},
+	}))
+	c = meta.FindStatusCondition(ih.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "Multiple" {
+		t.Fatalf("with an empty ingressPath: %+v", c)
+	}
+	for _, part := range []string{"UnbindablePageRequirement: ", `page "store"`, "EmptyIngressPath: ", "KDexScriptLibrary/default/empty-lib"} {
+		if !strings.Contains(c.Message, part) {
+			t.Fatalf("message %q lacks %q", c.Message, part)
+		}
 	}
 }

@@ -65,6 +65,10 @@ type pageRequirementsEntry struct {
 	checker any
 	reqs    []kdexv1alpha1.SecurityRequirement
 	parsed  *entitlements.ParsedRequirements
+	// unbindable is whether reqs declare a {placeholder} a page cannot bind,
+	// so parsed is the fail-closed deny. Kept on the entry, so a rebuild
+	// that reuses it still reports the page (#196).
+	unbindable bool
 }
 
 // parsedFrom reports whether e is the parse checker would make of reqs. A
