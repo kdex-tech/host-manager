@@ -146,7 +146,7 @@ func signedPATWith(tm *TokenManager, knd any, extra map[string]any) string {
 func TestMintClientKey_RecordsClient(t *testing.T) {
 	tm := subjectlessTokenManager(t)
 
-	signed, err := tm.MintClientKey("https://a.example", "alice", kdexv1alpha1.SubjectKindUser, "mcp", "s", "dcr_abc", time.Hour)
+	signed, err := tm.MintClientKey(t.Context(), "https://a.example", "alice", kdexv1alpha1.SubjectKindUser, "mcp", "s", "dcr_abc", time.Hour)
 	require.NoError(t, err)
 	data, err := tm.ValidateToken(context.Background(), signed, "https://a.example")
 	require.NoError(t, err)
@@ -159,7 +159,7 @@ func TestMintClientKey_RecordsClient(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, data.ClientID)
 
-	_, err = tm.MintClientKey("https://a.example", "alice", kdexv1alpha1.SubjectKindUser, "mcp", "s", "", time.Hour)
+	_, err = tm.MintClientKey(t.Context(), "https://a.example", "alice", kdexv1alpha1.SubjectKindUser, "mcp", "s", "", time.Hour)
 	assert.Error(t, err)
 }
 

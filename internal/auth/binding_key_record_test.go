@@ -113,7 +113,7 @@ func (f recordFixture) userPAT(t *testing.T, sub string) *apitoken.TokenData {
 // authorization_code grant naming an oauth2-protected resource.
 func (f recordFixture) resourcePAT(t *testing.T, sub string) *apitoken.TokenData {
 	t.Helper()
-	pat, _, err := f.ex.MintResourcePAT(recResource, sub, rbcClientID, "openid", time.Hour)
+	pat, _, err := f.ex.MintResourcePAT(t.Context(), recResource, sub, rbcClientID, "openid", time.Hour)
 	require.NoError(t, err)
 	data, err := f.tm.ValidateToken(context.Background(), pat, recResource)
 	require.NoError(t, err)

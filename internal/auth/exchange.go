@@ -923,12 +923,14 @@ const ResourcePATAction = "mcp"
 // PAT's jti is sha256(resource:sub:"mcp"), the same for every client of one
 // subject on one resource, so "pat:<jti>" could not tell those clients apart
 // (#295).
-func (e *Exchanger) MintResourcePAT(resource, subject, clientID, scope string, ttl time.Duration) (string, time.Duration, error) {
+//
+// The mint's revocation-store reads run on ctx, the token request's.
+func (e *Exchanger) MintResourcePAT(ctx context.Context, resource, subject, clientID, scope string, ttl time.Duration) (string, time.Duration, error) {
 	if e.config.TokenManager == nil {
 		return "", 0, fmt.Errorf("no token manager configured")
 	}
 	ttl = e.config.TokenManager.CapTTL(ttl)
-	pat, err := e.config.TokenManager.MintClientKey(resource, subject, kdexv1alpha1.SubjectKindUser, ResourcePATAction, scope, clientID, ttl)
+	pat, err := e.config.TokenManager.MintClientKey(ctx, resource, subject, kdexv1alpha1.SubjectKindUser, ResourcePATAction, scope, clientID, ttl)
 	return pat, ttl, err
 }
 

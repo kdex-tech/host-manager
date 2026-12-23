@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -714,7 +715,7 @@ func (o *OAuth2) OAuth2TokenHandler(w http.ResponseWriter, r *http.Request) {
 	// RFC 8707 resource-bound access token path. Handled returns true when the
 	// grant/resource pair is oauth2-protected and the response has already been
 	// written (success or error); fall through only for standard-JWT grants.
-	if handled, herr := o.writeResourcePATResponse(w, grantType, resource, clientId, ts); handled {
+	if handled, herr := o.writeResourcePATResponse(r.Context(), w, grantType, resource, clientId, ts); handled {
 		err = herr
 		return
 	}
@@ -756,7 +757,7 @@ func (o *OAuth2) OAuth2TokenHandler(w http.ResponseWriter, r *http.Request) {
 // clientID is the client the grant authenticated: the code's client for
 // authorization_code, and for refresh_token the client RedeemRefreshToken
 // has checked against the refresh record's. The PAT records it (#295).
-func (o *OAuth2) writeResourcePATResponse(w http.ResponseWriter, grantType, resource, clientID string, ts TokenSet) (bool, error) {
+func (o *OAuth2) writeResourcePATResponse(ctx context.Context, w http.ResponseWriter, grantType, resource, clientID string, ts TokenSet) (bool, error) {
 	if grantType != GRANT_TYPE_AUTHORIZATION_CODE && grantType != GRANT_TYPE_REFRESH_TOKEN {
 		return false, nil
 	}
@@ -764,7 +765,7 @@ func (o *OAuth2) writeResourcePATResponse(w http.ResponseWriter, grantType, reso
 		return false, nil
 	}
 
-	pat, ttl, err := o.AuthExchanger.MintResourcePAT(resource, ts.Subject, clientID, ts.Scope, o.AccessTokenTTL)
+	pat, ttl, err := o.AuthExchanger.MintResourcePAT(ctx, resource, ts.Subject, clientID, ts.Scope, o.AccessTokenTTL)
 	if errors.Is(err, apitoken.ErrRevocationLimit) {
 		// No Retry-After: the cap frees up only as revocations expire or
 		// the subject is revoked with all, not on a retry (#261).

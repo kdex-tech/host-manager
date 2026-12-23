@@ -531,18 +531,20 @@ func revokedNoEarlierThan(revokedAt string, issuedAt time.Time) bool {
 // MintStatelessKey mints a PASETO API token for sub, recording kind, the kind
 // of sub, in sign.ClaimSubjectKind. The PAT's roles are resolved with that
 // kind for its whole life, so a kind this release does not know (or none) is
-// refused with ErrUnknownSubjectKind rather than recorded.
+// refused with ErrUnknownSubjectKind rather than recorded. It takes no
+// context and has no production caller; the store reads of its mint run on
+// context.Background().
 func (tm *TokenManager) MintStatelessKey(aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope string, ttl time.Duration) (string, error) {
-	signed, _, err := tm.mintKey(aud, sub, kind, action, scope, "", ttl)
+	signed, _, err := tm.mintKey(context.Background(), aud, sub, kind, action, scope, "", ttl)
 	return signed, err
 }
 
 // MintStatelessKeyExpiring is MintStatelessKey that also returns the expiry
 // the token carries, for a caller that reports it (the mint's audit line,
 // #334) instead of recomputing it from the clock. It is the zero time when
-// no token is minted.
-func (tm *TokenManager) MintStatelessKeyExpiring(aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope string, ttl time.Duration) (string, time.Time, error) {
-	return tm.mintKey(aud, sub, kind, action, scope, "", ttl)
+// no token is minted. The mint's store reads run on ctx.
+func (tm *TokenManager) MintStatelessKeyExpiring(ctx context.Context, aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope string, ttl time.Duration) (string, time.Time, error) {
+	return tm.mintKey(ctx, aud, sub, kind, action, scope, "", ttl)
 }
 
 // MintClientKey is MintStatelessKey for a PAT issued to an OAuth client: it
@@ -551,18 +553,19 @@ func (tm *TokenManager) MintStatelessKeyExpiring(aud, sub string, kind kdexv1alp
 // resource-PAT mint calls it, with the client the grant authenticated; no
 // caller-facing mint surface takes a client, so a caller cannot choose one.
 // The client is not part of the jti, so revocation keys do not change with it.
-func (tm *TokenManager) MintClientKey(aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope, clientID string, ttl time.Duration) (string, error) {
+// The mint's store reads run on ctx.
+func (tm *TokenManager) MintClientKey(ctx context.Context, aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope, clientID string, ttl time.Duration) (string, error) {
 	if clientID == "" {
 		return "", fmt.Errorf("refusing to mint a client API token for no client")
 	}
-	signed, _, err := tm.mintKey(aud, sub, kind, action, scope, clientID, ttl)
+	signed, _, err := tm.mintKey(ctx, aud, sub, kind, action, scope, clientID, ttl)
 	return signed, err
 }
 
 // mintKey mints a PASETO API token, recording clientID when it is non-empty,
 // and returns it with the expiry it carries (whole seconds, as the token
-// records it).
-func (tm *TokenManager) mintKey(aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope, clientID string, ttl time.Duration) (string, time.Time, error) {
+// records it). Its revocation-store reads run on ctx.
+func (tm *TokenManager) mintKey(ctx context.Context, aud, sub string, kind kdexv1alpha1.SubjectKind, action, scope, clientID string, ttl time.Duration) (string, time.Time, error) {
 	// FAIL CLOSED, the PASETO half of the JWT rule in sign.Signer. A PAT is a
 	// credential; a credential that names nobody is not a supported
 	// configuration. paseto.Token.SetSubject would happily write `sub: ""`,
@@ -591,7 +594,7 @@ func (tm *TokenManager) mintKey(aud, sub string, kind kdexv1alpha1.SubjectKind, 
 
 	// Every mint path signs here, so the revocation cap holds whichever one
 	// mints, the resource-PAT mint included (#261).
-	if err := tm.refuseMintAtRevocationCap(sub); err != nil {
+	if err := tm.refuseMintAtRevocationCap(ctx, sub); err != nil {
 		return "", time.Time{}, err
 	}
 

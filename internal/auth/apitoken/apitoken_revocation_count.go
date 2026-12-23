@@ -9,28 +9,34 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/kdex-tech/host-manager/internal/cache"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// RevocationCap is how many per-key revocation entries one subject may hold.
-// A self-service revoke of a new key past it is refused with
-// ErrRevocationLimit; a repeat of a key already counted never is. The
-// subject-wide key (RevokeSubject) is not counted. See
-// kdex-tech/host-manager#261.
+// RevocationCap is how many self-service per-key revocation entries one
+// subject may hold. A self-service revoke of a new key past it is refused
+// with ErrRevocationLimit; a repeat of a key already recorded never is. A
+// revoke-any (RevokeAny) is recorded in the subject's set but never counts
+// toward it, so another principal's revocations cannot lock the subject out
+// of minting or revoking. The subject-wide key (RevokeSubject) is not
+// counted. See kdex-tech/host-manager#261.
 const RevocationCap = 256
 
-// revocationSetMax bounds a subject's counter set. A revoke-any (RevokeAny)
-// is counted but never refused, so without it the set would grow without
-// bound; past it a revoke-any is still recorded, only not counted, and so
-// not compacted by a revoke-all.
+// revocationSetMax bounds a subject's counter set, self and revoke-any
+// pairs together. A revoke-any is never refused, so without it the set
+// would grow without bound. Past it a revoke-any is still recorded, only
+// not counted, and so not compacted by a revoke-all; a self-service revoke
+// within the cap takes the place of the oldest revoke-any pair instead,
+// which then is in the same uncounted state.
 const revocationSetMax = 4 * RevocationCap
 
 // ErrRevocationLimit refuses a self-service revoke of a new key, and a mint,
-// for a subject at RevocationCap. The count goes down only when entries
-// expire (RevocationTTL) or a revoke-all compacts them, not on a retry.
+// for a subject holding RevocationCap self-service revocations. The count
+// goes down only when entries expire (RevocationTTL) or a revoke-all
+// compacts them, not on a retry.
 var ErrRevocationLimit = errors.New("the subject holds as many per-key revocations as this host allows")
 
 // errRevocationSetContended is updateRevocationSet's answer when the set's
@@ -58,23 +64,35 @@ type revokeOptions struct {
 }
 
 // RevokeAny marks a revocation made for another subject (revoke-any): it is
-// recorded in that subject's set, so a revoke-all compacts it, but it is
-// never refused at RevocationCap.
+// recorded in that subject's set, flagged revoke-any, so a revoke-all
+// compacts it, but it never counts toward RevocationCap and is never
+// refused at it.
 func RevokeAny() RevokeOption {
 	return func(o *revokeOptions) { o.uncapped = true }
 }
 
 // revocationPair is one per-key revocation in a subject's set: the jti it
-// stored, the time it stored and when it expires, in Unix nanoseconds.
+// stored, the time it stored and when it expires, in Unix nanoseconds, and
+// whether a self-service revoke recorded it (self) or only a revoke-any.
+// Only self pairs count toward RevocationCap.
 type revocationPair struct {
-	id  [sha256.Size]byte
-	at  int64
-	exp int64
+	id   [sha256.Size]byte
+	at   int64
+	exp  int64
+	self bool
 }
 
-// revocationPairBytes is a pair's encoded size: the jti's 32 bytes and two
-// 8-byte times.
-const revocationPairBytes = sha256.Size + 8 + 8
+// revocationPairBytes is a pair's encoded size: the jti's 32 bytes, two
+// 8-byte times and the self flag's byte.
+const revocationPairBytes = sha256.Size + 8 + 8 + 1
+
+// legacyRevocationPairBytes is a pair's size in the unversioned format the
+// first counter release wrote, which had no self flag.
+const legacyRevocationPairBytes = sha256.Size + 8 + 8
+
+// revocationSetVersion prefixes every value encode writes. ':' is outside
+// the base64 alphabet, so a value without it is the legacy format.
+const revocationSetVersion = "v2:"
 
 // revocationID is a jti's 32 bytes. Every jti is GenerateJTI's sha256 hex;
 // anything else is hashed, which still names it uniquely.
@@ -87,8 +105,8 @@ func revocationID(jti string) [sha256.Size]byte {
 	return sha256.Sum256([]byte(jti))
 }
 
-func newRevocationPair(jti string, at, exp time.Time) revocationPair {
-	return revocationPair{id: revocationID(jti), at: at.UnixNano(), exp: exp.UnixNano()}
+func newRevocationPair(jti string, at, exp time.Time, self bool) revocationPair {
+	return revocationPair{id: revocationID(jti), at: at.UnixNano(), exp: exp.UnixNano(), self: self}
 }
 
 // jti is the pair's revocation-store key.
@@ -96,7 +114,8 @@ func (p revocationPair) jti() string {
 	return hex.EncodeToString(p.id[:])
 }
 
-// revocationSet is the value of a counter key: fixed-size pairs, base64.
+// revocationSet is the value of a counter key: revocationSetVersion, then
+// fixed-size pairs, base64.
 type revocationSet []revocationPair
 
 func (s revocationSet) encode() string {
@@ -105,27 +124,63 @@ func (s revocationSet) encode() string {
 		buf = append(buf, p.id[:]...)
 		buf = binary.BigEndian.AppendUint64(buf, uint64(p.at))
 		buf = binary.BigEndian.AppendUint64(buf, uint64(p.exp))
+		var flag byte
+		if p.self {
+			flag = 1
+		}
+		buf = append(buf, flag)
 	}
-	return base64.RawStdEncoding.EncodeToString(buf)
+	return revocationSetVersion + base64.RawStdEncoding.EncodeToString(buf)
 }
 
 // decodeRevocationSet reads a counter's value. One that cannot be read
 // counts as empty: the counter bounds storage, and refusing every revoke of
-// the subject over a bad value would be worse than an undercount.
+// the subject over a bad value would be worse than an undercount. A value
+// in the legacy format (no version, no flag) decodes as all revoke-any, so
+// it bounds the set but never refuses the subject anything.
 func decodeRevocationSet(value string) revocationSet {
+	size := legacyRevocationPairBytes
+	if rest, ok := strings.CutPrefix(value, revocationSetVersion); ok {
+		value, size = rest, revocationPairBytes
+	}
 	buf, err := base64.RawStdEncoding.DecodeString(value)
-	if err != nil || len(buf)%revocationPairBytes != 0 {
+	if err != nil || len(buf)%size != 0 {
 		return nil
 	}
-	set := make(revocationSet, 0, len(buf)/revocationPairBytes)
-	for rec := range slices.Chunk(buf, revocationPairBytes) {
+	set := make(revocationSet, 0, len(buf)/size)
+	for rec := range slices.Chunk(buf, size) {
 		var p revocationPair
 		copy(p.id[:], rec)
 		p.at = int64(binary.BigEndian.Uint64(rec[sha256.Size:]))
 		p.exp = int64(binary.BigEndian.Uint64(rec[sha256.Size+8:]))
+		p.self = size == revocationPairBytes && rec[sha256.Size+16] == 1
 		set = append(set, p)
 	}
 	return set
+}
+
+// selfCount is how many of s's pairs a self-service revoke recorded: the
+// count RevocationCap bounds.
+func (s revocationSet) selfCount() int {
+	n := 0
+	for _, p := range s {
+		if p.self {
+			n++
+		}
+	}
+	return n
+}
+
+// oldestAny is the index of s's revoke-any pair with the earliest time, -1
+// when s holds none.
+func (s revocationSet) oldestAny() int {
+	oldest := -1
+	for i, p := range s {
+		if !p.self && (oldest < 0 || p.at < s[oldest].at) {
+			oldest = i
+		}
+	}
+	return oldest
 }
 
 // live is s without the pairs that have expired at now.
@@ -179,23 +234,35 @@ func (tm *TokenManager) updateRevocationSet(ctx context.Context, sub string, gue
 }
 
 // countRevocation records the revocation of jti at `at`, expiring at exp, in
-// sub's set. A key already in the set is refreshed, never counted twice. A
-// new key past RevocationCap is refused with ErrRevocationLimit, unless the
-// revocation is uncapped (RevokeAny).
+// sub's set, flagged self unless the revocation is RevokeAny. A key already
+// in the set is refreshed, never counted twice; on a repeat self wins (the
+// subject spent its quota on the key) while the subject is below the cap,
+// and a revoke-any repeat never clears the flag. A new self-service key past
+// RevocationCap self pairs is refused with ErrRevocationLimit; revoke-any
+// pairs never count toward it.
 func (tm *TokenManager) countRevocation(ctx context.Context, sub, jti string, at, exp time.Time, o revokeOptions) error {
-	pair := newRevocationPair(jti, at, exp)
-	var refused, uncounted bool
+	self := !o.uncapped
+	pair := newRevocationPair(jti, at, exp, self)
+	var refused, uncounted, displaced bool
 	err := tm.updateRevocationSet(ctx, sub, pair.exp, func(set revocationSet) (revocationSet, bool) {
-		refused, uncounted = false, false
+		refused, uncounted, displaced = false, false, false
 		if i := slices.IndexFunc(set, func(p revocationPair) bool { return p.id == pair.id }); i >= 0 {
 			set[i].at = max(set[i].at, pair.at)
 			set[i].exp = max(set[i].exp, pair.exp)
+			if self && !set[i].self && set.selfCount() < RevocationCap {
+				set[i].self = true
+			}
 			return set, true
 		}
 		switch {
-		case len(set) >= RevocationCap && !o.uncapped:
+		case self && set.selfCount() >= RevocationCap:
 			refused = true
 			return nil, false
+		case self && len(set) >= revocationSetMax:
+			// Below the cap, so the full set holds a revoke-any pair.
+			oldest := set.oldestAny()
+			set = slices.Delete(set, oldest, oldest+1)
+			displaced = true
 		case len(set) >= revocationSetMax:
 			uncounted = true
 			return nil, false
@@ -210,11 +277,15 @@ func (tm *TokenManager) countRevocation(ctx context.Context, sub, jti string, at
 	case uncounted:
 		logf.FromContext(ctx).Info("a revoke-any revocation is recorded but not counted: the subject's revocation set is full",
 			"max", revocationSetMax)
+	case displaced:
+		logf.FromContext(ctx).Info("a self-service revocation displaced the oldest revoke-any pair, which stays recorded but no longer counted: the subject's revocation set is full",
+			"max", revocationSetMax)
 	}
 	return nil
 }
 
-// revocationCount is how many live per-key revocations sub's set holds.
+// revocationCount is how many live self-service per-key revocations sub's
+// set holds: the count RevocationCap bounds.
 func (tm *TokenManager) revocationCount(ctx context.Context, sub string) (int, error) {
 	current, found, _, err := tm.revocationCache.Get(ctx, revocationCountKey(sub))
 	if err != nil {
@@ -223,20 +294,21 @@ func (tm *TokenManager) revocationCount(ctx context.Context, sub string) (int, e
 	if !found {
 		return 0, nil
 	}
-	return len(decodeRevocationSet(current).live(time.Now().UnixNano())), nil
+	return decodeRevocationSet(current).live(time.Now().UnixNano()).selfCount(), nil
 }
 
 // refuseMintAtRevocationCap refuses, with ErrRevocationLimit, a mint for a
-// subject AT RevocationCap. The headroom is the point: a client that drops a
-// key it was just handed (eum's mint-failure cleanup) can always revoke it,
-// since a mint succeeds only below the cap. A count that cannot be read fails
-// the mint. mintKey's callers take no context, so the read runs on
-// context.Background(), bounded by the store client's own timeouts.
-func (tm *TokenManager) refuseMintAtRevocationCap(sub string) error {
+// subject AT RevocationCap self-service revocations. The headroom is the
+// point: a client that drops a key it was just handed (eum's mint-failure
+// cleanup) can always revoke it, since a mint succeeds only below the cap.
+// A count that cannot be read fails the mint. ctx is the mint caller's
+// (context.Background() for MintStatelessKey, which has no production
+// caller).
+func (tm *TokenManager) refuseMintAtRevocationCap(ctx context.Context, sub string) error {
 	if tm.revocationCache == nil {
 		return nil
 	}
-	count, err := tm.revocationCount(context.Background(), sub)
+	count, err := tm.revocationCount(ctx, sub)
 	if err != nil {
 		return err
 	}

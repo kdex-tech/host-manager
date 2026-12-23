@@ -16,7 +16,7 @@ func TestMintStatelessKeyExpiring_ReturnsTheTokensExp(t *testing.T) {
 	tm := subjectlessTokenManager(t)
 	before := time.Now()
 
-	token, exp, err := tm.MintStatelessKeyExpiring("aud", "alice", "User", "key-1", "", time.Hour)
+	token, exp, err := tm.MintStatelessKeyExpiring(t.Context(), "aud", "alice", "User", "key-1", "", time.Hour)
 	require.NoError(t, err)
 
 	data, err := tm.ValidateToken(context.Background(), token, "aud")
@@ -24,7 +24,7 @@ func TestMintStatelessKeyExpiring_ReturnsTheTokensExp(t *testing.T) {
 	assert.Equal(t, data.Expiration, exp.Unix(), "the expiry returned is the token's exp")
 	assert.WithinRange(t, exp, before.Add(time.Hour).Add(-time.Second), time.Now().Add(time.Hour))
 
-	_, exp, err = tm.MintStatelessKeyExpiring("aud", "", "User", "key-1", "", time.Hour)
+	_, exp, err = tm.MintStatelessKeyExpiring(t.Context(), "aud", "", "User", "key-1", "", time.Hour)
 	require.Error(t, err)
 	assert.True(t, exp.IsZero(), "no expiry without a token")
 }

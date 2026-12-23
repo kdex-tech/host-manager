@@ -108,7 +108,8 @@ func TestRevocationCap_TokenFormCounts(t *testing.T) {
 }
 
 // revoke-any acts on another subject's keys: it is recorded in the TARGET's
-// set, so revoke-all compaction covers it, but never refused at the cap.
+// set, so revoke-all compaction covers it, but never refused at the cap and
+// never counted toward it (only self-service revocations are).
 func TestRevocationCap_RevokeAnyIsRecordedButNotCapped(t *testing.T) {
 	for name, newTM := range capBackends {
 		t.Run(name, func(t *testing.T) {
@@ -119,10 +120,12 @@ func TestRevocationCap_RevokeAnyIsRecordedButNotCapped(t *testing.T) {
 			fillRevocations(t, tm, "alice", RevocationCap)
 
 			require.NoError(t, tm.RevokeByMetadata(ctx, capAud, "alice", "by-metadata", 0, RevokeAny()))
-			requireCount(t, tm, "alice", RevocationCap+1)
+			requireCount(t, tm, "alice", RevocationCap)
+			requireSetLen(t, tm, "alice", RevocationCap+1)
 
 			require.NoError(t, tm.RevokeToken(ctx, token, RevokeAny()))
-			requireCount(t, tm, "alice", RevocationCap+2)
+			requireCount(t, tm, "alice", RevocationCap)
+			requireSetLen(t, tm, "alice", RevocationCap+2)
 			_, err = tm.ValidateToken(ctx, token, capAud)
 			assert.Error(t, err, "the revoke-any token revoke took effect")
 		})
@@ -170,20 +173,30 @@ func TestRevocationCount_KeyAndTTL(t *testing.T) {
 		"a shorter revocation does not shorten the counter below the latest expiry")
 }
 
-// revocationSetBytesAt256 is the encoded size of a full set: 48 bytes per
-// pair (jti, revokedAt, expiry), base64. Valkey rewrites the whole value on
-// every revoke, so a change to the encoding must be deliberate.
-const revocationSetBytesAt256 = 16384
+// revocationSetBytesAt256 and revocationSetBytesAtMax are the encoded sizes
+// of a set at RevocationCap and at revocationSetMax (4 x the cap): the
+// 3-byte version prefix "v2:", then 49 bytes per pair (jti, revokedAt,
+// expiry, the self flag), base64. Valkey rewrites the whole value on every
+// revoke, so a change to the encoding must be deliberate.
+const (
+	revocationSetBytesAt256 = 16729
+	revocationSetBytesAtMax = 66905
+)
 
-func TestRevocationSet_EncodedSizeAt256(t *testing.T) {
-	now := time.Now()
-	set := make(revocationSet, 0, RevocationCap)
-	for i := range RevocationCap {
-		set = append(set, newRevocationPair(GenerateJTI(capAud, "alice", capAct(i)), now, now.Add(RevocationHorizon)))
+func TestRevocationSet_EncodedSize(t *testing.T) {
+	for n, want := range map[int]int{RevocationCap: revocationSetBytesAt256, revocationSetMax: revocationSetBytesAtMax} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			now := time.Now()
+			set := make(revocationSet, 0, n)
+			for i := range n {
+				// Every other pair self-service, so the flag round-trips both ways.
+				set = append(set, newRevocationPair(GenerateJTI(capAud, "alice", capAct(i)), now, now.Add(RevocationHorizon), i%2 == 0))
+			}
+			encoded := set.encode()
+			assert.Len(t, encoded, want)
+			assert.Equal(t, set, decodeRevocationSet(encoded))
+		})
 	}
-	encoded := set.encode()
-	assert.Len(t, encoded, revocationSetBytesAt256)
-	assert.Equal(t, set, decodeRevocationSet(encoded))
 }
 
 // revoke-any is not capped, but the set is bounded: past revocationSetMax a
@@ -194,7 +207,8 @@ func TestRevocationSet_IsBounded(t *testing.T) {
 	for i := range revocationSetMax + 1 {
 		require.NoError(t, tm.RevokeByMetadata(ctx, capAud, "alice", capAct(i), 0, RevokeAny()))
 	}
-	requireCount(t, tm, "alice", revocationSetMax)
+	requireSetLen(t, tm, "alice", revocationSetMax)
+	requireCount(t, tm, "alice", 0)
 	_, found, _, err := tm.revocationCache.Get(ctx, GenerateJTI(capAud, "alice", capAct(revocationSetMax)))
 	require.NoError(t, err)
 	assert.True(t, found, "the uncounted revoke-any still revokes")
@@ -216,9 +230,9 @@ func TestMint_RefusesASubjectAtItsRevocationCap(t *testing.T) {
 
 			_, err = tm.MintStatelessKey(capAud, "alice", "User", "next", "", time.Hour)
 			require.ErrorIs(t, err, ErrRevocationLimit)
-			_, _, err = tm.MintStatelessKeyExpiring(capAud, "alice", "User", "next", "", time.Hour)
+			_, _, err = tm.MintStatelessKeyExpiring(ctx, capAud, "alice", "User", "next", "", time.Hour)
 			require.ErrorIs(t, err, ErrRevocationLimit)
-			_, err = tm.MintClientKey(capAud, "alice", "User", "mcp", "", "client", time.Hour)
+			_, err = tm.MintClientKey(ctx, capAud, "alice", "User", "mcp", "", "client", time.Hour)
 			require.ErrorIs(t, err, ErrRevocationLimit, "the resource-PAT mint takes the cap too")
 
 			_, err = tm.MintStatelessKey(capAud, "bob", "User", "next", "", time.Hour)

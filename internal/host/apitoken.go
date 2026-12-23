@@ -234,8 +234,9 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// A revocation of another subject's keys is counted in that subject's
-	// set but never refused at its cap (#261).
+	// A revocation of another subject's keys is recorded in that subject's
+	// set, flagged revoke-any, but never counts toward its cap nor is
+	// refused at it (#261).
 	var opts []apitoken.RevokeOption
 	if targetSub != requestingSub {
 		opts = append(opts, apitoken.RevokeAny())
@@ -590,7 +591,7 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	token, expires, err := hh.authConfig.TokenManager.MintStatelessKeyExpiring(audience, subject, kind, req.Action, req.Scope, ttl)
+	token, expires, err := hh.authConfig.TokenManager.MintStatelessKeyExpiring(r.Context(), audience, subject, kind, req.Action, req.Scope, ttl)
 	if errors.Is(err, apitoken.ErrTTLExceedsMax) {
 		log.V(1).Info("mint refused: ttl above the host maximum", "subject", requestingSub, "target", subject, "error", err.Error())
 		http.Error(w, err.Error(), http.StatusBadRequest)
