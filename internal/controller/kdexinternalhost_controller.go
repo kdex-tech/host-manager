@@ -2382,6 +2382,24 @@ const degradedNamesCap = 10
 // fails over it.
 const degradedMessageCap = 4096
 
+// degradedNameCap bounds one name in a cause's list, in bytes, so one long
+// pattern, basePath or object name cannot crowd out the rest.
+const degradedNameCap = 256
+
+// capDegradedName cuts name to at most degradedNameCap bytes on a rune
+// boundary, marking the cut with "…".
+func capDegradedName(name string) string {
+	if len(name) <= degradedNameCap {
+		return name
+	}
+	const ellipsis = "…"
+	cut := degradedNameCap - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut] + ellipsis
+}
+
 // message renders the cause.
 func (c degradedCause) message() string {
 	if len(c.names) == 0 {
@@ -2393,7 +2411,11 @@ func (c degradedCause) message() string {
 	if len(shown) > degradedNamesCap {
 		shown = shown[:degradedNamesCap]
 	}
-	list := strings.Join(shown, "; ")
+	capped := make([]string, len(shown))
+	for i, n := range shown {
+		capped[i] = capDegradedName(n)
+	}
+	list := strings.Join(capped, "; ")
 	if more := len(names) - len(shown); more > 0 {
 		list += fmt.Sprintf("; and %d more", more)
 	}
@@ -2438,7 +2460,9 @@ func truncateMessage(s string, limit int) string {
 // the caller set them): False with no causes; with one, its reason and
 // message; with several, reason Multiple and every cause as
 // "<reason>: <message>", joined by " | ". Causes sharing a reason are merged
-// first, and the message is capped at degradedMessageCap bytes.
+// first. The message is capped at degradedMessageCap bytes, and with several
+// causes each gets an equal share of that budget, so every reason label and
+// summary stays visible however long another cause's names are.
 func setDegradedCauses(conditions *[]metav1.Condition, causes []degradedCause) {
 	if len(causes) == 0 {
 		kdexv1alpha1.SetConditions(
@@ -2450,15 +2474,17 @@ func setDegradedCauses(conditions *[]metav1.Condition, causes []degradedCause) {
 		return
 	}
 
+	const separator = " | "
 	causes = mergeDegradedCauses(causes)
 	reason, message := causes[0].reason, causes[0].message()
 	if len(causes) > 1 {
 		reason = multipleDegradedCausesReason
+		share := (degradedMessageCap - len(separator)*(len(causes)-1)) / len(causes)
 		parts := make([]string, len(causes))
 		for i, c := range causes {
-			parts[i] = fmt.Sprintf("%s: %s", c.reason, c.message())
+			parts[i] = truncateMessage(fmt.Sprintf("%s: %s", c.reason, c.message()), share)
 		}
-		message = strings.Join(parts, " | ")
+		message = strings.Join(parts, separator)
 	}
 	kdexv1alpha1.SetConditions(
 		conditions,

@@ -106,6 +106,67 @@ func TestDegradedMessageCap(t *testing.T) {
 	}
 }
 
+// TestDegradedMessageCap_EveryReasonSurvives: with three long causes, each
+// gets an equal share of the 4096-byte budget, so every reason label and
+// summary stays in the message, rather than the tail ones being cut off.
+func TestDegradedMessageCap_EveryReasonSurvives(t *testing.T) {
+	long := func(prefix string) []string {
+		out := make([]string, 10)
+		for i := range out {
+			out[i] = fmt.Sprintf("%s%02d-%s", prefix, i, strings.Repeat("x", 600))
+		}
+		return out
+	}
+	var conds []metav1.Condition
+	setDegradedCauses(&conds, []degradedCause{
+		{reason: routeCollisionConditionReason, summary: "%d route collision(s)", names: long("a")},
+		{reason: emptyIngressPathConditionReason, summary: "%d backend(s)", names: long("b")},
+		{reason: unbindablePageConditionReason, summary: "%d page(s) denied", names: long("c")},
+	})
+	c := meta.FindStatusCondition(conds, string(kdexv1alpha1.ConditionTypeDegraded))
+	if c == nil || c.Reason != "Multiple" {
+		t.Fatalf("cause: %+v", c)
+	}
+	if len(c.Message) > 4096 {
+		t.Fatalf("message is %d bytes, cap is 4096", len(c.Message))
+	}
+	for _, part := range []string{
+		"RouteCollision: 10 route collision(s): a00-",
+		"EmptyIngressPath: 10 backend(s): b00-",
+		"UnbindablePageRequirement: 10 page(s) denied: c00-",
+	} {
+		if !strings.Contains(c.Message, part) {
+			t.Fatalf("message lacks %q:\n%s", part, c.Message)
+		}
+	}
+}
+
+// TestDegradedNameCap: one name is at most 256 bytes, cut on a rune
+// boundary and marked with "…".
+func TestDegradedNameCap(t *testing.T) {
+	// "ab" then two-byte runes: byte 253 falls inside a rune.
+	name := "ab" + strings.Repeat("é", 300)
+	var conds []metav1.Condition
+	setDegradedCauses(&conds, []degradedCause{{reason: emptyIngressPathConditionReason, summary: "%d backend(s)", names: []string{name}}})
+	c := meta.FindStatusCondition(conds, string(kdexv1alpha1.ConditionTypeDegraded))
+	if c == nil {
+		t.Fatal("no Degraded condition")
+	}
+	got, ok := strings.CutPrefix(c.Message, "1 backend(s): ")
+	if !ok {
+		t.Fatalf("message: %.80s", c.Message)
+	}
+	if len(got) > 256 {
+		t.Fatalf("name is %d bytes, cap is 256", len(got))
+	}
+	if !strings.HasSuffix(got, "…") || !strings.HasPrefix(got, "abé") {
+		t.Fatalf("name not marked as cut: %q", got)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatal("name was cut inside a rune")
+	}
+}
+
 // TestSetDegradedCausesMergesReason: two causes with the same reason are one
 // cause (its reason, not Multiple), their names merged and counted together.
 func TestSetDegradedCausesMergesReason(t *testing.T) {

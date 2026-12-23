@@ -85,6 +85,26 @@ func TestHTTPLookups_EveryActiveSecretInNameOrder(t *testing.T) {
 	assert.Empty(t, none)
 }
 
+// Two Secrets with the same name in different namespaces do not tie: the
+// order is namespace/name, as grantInputsDigest's is, not Filter's
+// newest-first (#235).
+func TestHTTPLookupSecrets_NamespaceThenName(t *testing.T) {
+	now := time.Now()
+	inB := httpLookupSecretAt("a-lookup", now) // newest: Filter puts it first
+	inB.Namespace = "ns-b"
+	inA := httpLookupSecretAt("a-lookup", now.Add(-2*time.Hour))
+	inA.Namespace = "ns-a"
+	inA2 := httpLookupSecretAt("b-lookup", now.Add(-time.Hour))
+	inA2.Namespace = "ns-a"
+
+	selected := httpLookupSecrets(kdexv1alpha1.Secrets{inB, inA2, inA})
+	got := make([]string, len(selected))
+	for i, s := range selected {
+		got[i] = s.Namespace + "/" + s.Name
+	}
+	assert.Equal(t, []string{"ns-a/a-lookup", "ns-a/b-lookup", "ns-b/a-lookup"}, got)
+}
+
 // One bad active http-lookup-auth Secret fails the whole selection, as one
 // bad Secret failed the reconcile before (#235).
 func TestHTTPLookups_OneBadSecretFails(t *testing.T) {

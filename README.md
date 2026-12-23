@@ -143,7 +143,8 @@ GitOps). The inputs are:
   `KDexHostExtension`.
 
 Every active `http-lookup-auth` Secret (`kdex.dev/active-key: "true"`) is
-used, not only the newest. Their lookups run in Secret name order, after the
+used, not only the newest. Their lookups run in Secret `namespace/name`
+order (so two Secrets with one name in different namespaces never tie), after the
 `ldap` lookup and the `subject` Secrets. When two answer the same claim, the
 first one in that order wins, and a warning naming the claim key and both
 Secrets (never a value or the subject) is logged at most once per 5 s per
@@ -453,7 +454,10 @@ serving (route collisions, empty ingressPaths). With one cause it carries
 that cause's reason; with several, the reason is `Multiple` and the message
 lists each as `<reason>: <message>`, separated by ` | `. Causes with the same
 reason are merged into one. Each cause lists at most 10 names, sorted, then
-`and N more`, and the whole message is capped at 4096 bytes.
+`and N more`; each name is cut to 256 bytes (marked `…`). The whole message
+is capped at 4096 bytes, and with several causes each gets an equal share of
+that budget, so every cause's reason and summary stay visible however long
+another cause's names are.
 
 ## A page requirement with an unbindable placeholder
 

@@ -851,6 +851,20 @@ func collisionProvider(t *testing.T) (*scopeProvider, *strings.Builder, *time.Ti
 	return rp, &logged, &now
 }
 
+// The collision warning's rate-limit id holds at most 256 bytes of the
+// claim name, so a backend's very long claim names cannot each pin a large
+// map key (#235).
+func TestClaimCollisionRateLimitKeyIsCapped(t *testing.T) {
+	rp, _, _ := collisionProvider(t)
+	rp.logClaimCollision(strings.Repeat("k", 5000), 0, 1)
+	assert.Len(t, rp.claimCollisions.windows, 1)
+	for id := range rp.claimCollisions.windows {
+		key, _, ok := strings.Cut(id, "\x00")
+		assert.True(t, ok, "the id has no separator")
+		assert.LessOrEqual(t, len(key), 256, "the claim-name part of the id is capped")
+	}
+}
+
 // Several http lookups merge first-wins per key (#235): the earlier lookup's
 // value is kept, the later one's keys that are new are added.
 func TestResolveClaims_FirstWinsAcrossHTTPLookups(t *testing.T) {

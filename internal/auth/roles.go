@@ -354,6 +354,21 @@ func (rp *scopeProvider) mergeClaims(merged jwt.MapClaims, setBy map[string]int,
 // Past it the memory starts over: at worst a collision logs again early.
 const maxClaimCollisionLogs = 1_000
 
+// maxClaimCollisionKeyBytes bounds the claim-name part of a collision's
+// rate-limit id: the name is backend-chosen, and a very long one must not
+// pin a large map key up to maxClaimCollisionLogs times. Two names sharing
+// their first maxClaimCollisionKeyBytes bytes share a window.
+const maxClaimCollisionKeyBytes = 256
+
+// claimCollisionKeyPart is key cut to maxClaimCollisionKeyBytes bytes, for
+// the rate-limit id only; the log line names the key in full.
+func claimCollisionKeyPart(key string) string {
+	if len(key) <= maxClaimCollisionKeyBytes {
+		return key
+	}
+	return key[:maxClaimCollisionKeyBytes]
+}
+
 // claimCollisionLogs rate-limits the claim-collision warning per (key,
 // lookup pair) to once per grantFailureTTL per replica, with the logWindow
 // pattern. The zero value is ready to use.
@@ -398,7 +413,7 @@ func (rp *scopeProvider) logClaimCollision(key string, kept, dropped int) {
 	if rp.now != nil {
 		now = rp.now
 	}
-	if !rp.claimCollisions.allow(key+"\x00"+keptID+"\x00"+droppedID, now()) {
+	if !rp.claimCollisions.allow(claimCollisionKeyPart(key)+"\x00"+keptID+"\x00"+droppedID, now()) {
 		return
 	}
 	log := lookupLog

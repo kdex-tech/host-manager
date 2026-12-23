@@ -11,6 +11,7 @@ You may obtain a copy of the License at
 package controller
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -24,7 +25,9 @@ import (
 // httpLookupSecrets selects every active http-lookup-auth Secret
 // (kdex.dev/secret-type=http-lookup-auth, kdex.dev/active-key=true), in
 // name order. Filter sorts newest-first, so the order is set here, after
-// it, and the caller's slice is left as it was. It is the one selection
+// it, and the caller's slice is left as it was. The order is
+// namespace/name, as grantInputsDigest's is, so two Secrets with one name
+// in different namespaces never tie. It is the one selection
 // both the lookups (httpLookups) and the grant-input digest
 // (grantInputsDigest) read, so the two cannot drift (#235).
 func httpLookupSecrets(secrets kdexv1alpha1.Secrets) []corev1.Secret {
@@ -33,7 +36,7 @@ func httpLookupSecrets(secrets kdexv1alpha1.Secrets) []corev1.Secret {
 			s.Annotations["kdex.dev/active-key"] == "true"
 	})
 	slices.SortFunc(selected, func(a, b corev1.Secret) int {
-		return strings.Compare(a.Name, b.Name)
+		return cmp.Or(strings.Compare(a.Namespace, b.Namespace), strings.Compare(a.Name, b.Name))
 	})
 	return selected
 }
