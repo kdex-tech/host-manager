@@ -266,10 +266,18 @@ keys never push it to the cap:
   below). This is also the way out for a subject at the cap: entries
   otherwise free up only as they expire. `all` answers once the
   subject-wide revocation is written; the compaction runs after it in the
-  background (at most 8 entry updates at a time, 30 s at most, unaffected
-  by the client hanging up), so the cap frees up moments after the `200`.
-  A failed compaction is logged and not retried; a later `all` compacts
-  what it left.
+  background, unaffected by the client hanging up, so the cap frees up
+  eventually, typically well under a second after the `200`. A mint right
+  after `all` can therefore still get `429 revocation_limit`; retry it
+  shortly. The compaction updates at most 8 entries at a time and gives
+  them 30 s, then rewrites the count on its own 5 s deadline, so the
+  entries it did delete stop counting even when the 30 s ran out. One
+  subject compacts at most once at a time (an `all` that arrives meanwhile
+  runs it once more afterwards, never more), and a replica compacts at
+  most 4 subjects at a time; the others wait their turn in the background,
+  never in the request. A failed or panicking compaction is logged and not
+  retried, and the replica keeps serving; a later `all` compacts what it
+  left.
 
 The count is kept in one key per subject, `revcount:<sha256(sub)>`, in the
 revocation cache class: a set of (jti, revocation time, expiry, self or

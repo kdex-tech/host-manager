@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -148,11 +149,30 @@ type TokenManager struct {
 	// compactions tracks the background compactions RevokeSubject starts,
 	// for WaitForCompactions.
 	compactions sync.WaitGroup
+	// compactMu guards compacting and compactSlots.
+	compactMu sync.Mutex
+	// compacting holds each subject with a compaction in flight
+	// (compactInBackground), so a revoke-all meanwhile marks a rerun
+	// instead of starting another.
+	compacting map[string]*pendingCompaction
+	// compactSlots bounds the subjects compacting at once to
+	// maxConcurrentCompactions.
+	compactSlots chan struct{}
+	// compactionEntryTimeout replaces compactionTimeout when positive. It
+	// is a test seam, for an entry phase that times out within a test.
+	compactionEntryTimeout time.Duration
+	// compactionRun, when set, is called as each compaction run starts,
+	// and the func it returns as the run ends. It is a test seam, to count
+	// the runs in flight.
+	compactionRun func(sub string, cutoff time.Time) (done func())
 }
 
 // WaitForCompactions blocks until every compaction RevokeSubject has
-// started in the background has finished. Tests use it to observe a
-// compacted store deterministically; a shutdown may use it to let them end.
+// started in the background has finished, reruns included. It is for
+// tests, to observe a compacted store deterministically, called after the
+// RevokeSubject calls return. Nothing in production calls it: a shutdown
+// would need to stop new revoke-alls first, since a Wait racing a new
+// compaction's start is a misuse of sync.WaitGroup.
 func (tm *TokenManager) WaitForCompactions() {
 	tm.compactions.Wait()
 }
@@ -418,27 +438,111 @@ func (tm *TokenManager) RevokeSubject(ctx context.Context, sub string, ttl time.
 	return nil
 }
 
-// compactionTimeout bounds one background compaction (compactInBackground).
+// compactionTimeout bounds a compaction's entry phase: the counter read and
+// the per-key entry Updates (compactRevocations).
 const compactionTimeout = 30 * time.Second
+
+// counterRewriteTimeout bounds a compaction's final counter rewrite. It is
+// its own deadline, so the rewrite still runs when the entry phase used up
+// compactionTimeout.
+const counterRewriteTimeout = 5 * time.Second
+
+// maxConcurrentCompactions bounds the subjects one TokenManager compacts at
+// a time.
+const maxConcurrentCompactions = 4
+
+// pendingCompaction is a subject's compaction in flight. A revoke-all that
+// arrives while it runs sets rerun and raises cutoff to its own.
+type pendingCompaction struct {
+	cutoff time.Time
+	rerun  bool
+}
 
 // compactInBackground runs compactRevocations for a revoke-all after the
 // revoke-all has answered: it costs a store transaction per per-key entry
 // (up to revocationSetMax), which the caller should not wait on, and a
 // client that hangs up must not abort it halfway. It runs on a context
-// detached from ctx (keeping its values, so its logger) with its own
-// compactionTimeout, tracked by tm.compactions (WaitForCompactions). A
-// failure is logged and not retried: the subject-wide revocation is
-// recorded either way; what is left uncompacted stays counted until it
-// expires or a later revoke-all compacts it. See kdex-tech/host-manager#261.
+// detached from ctx (keeping its values, so its logger), tracked by
+// tm.compactions (WaitForCompactions).
+//
+// At most one compaction of a subject is in flight per TokenManager. A
+// revoke-all that arrives while one runs marks it to run once more, with the
+// newest cutoff, when it ends; a burst of revoke-alls never stacks runs. At
+// most maxConcurrentCompactions subjects compact at a time; a subject past
+// the bound waits its turn in its goroutine, never in the request.
+//
+// A failure, and a panic, is logged and not retried: the subject-wide
+// revocation is recorded either way; what is left uncompacted stays counted
+// until it expires or a later revoke-all compacts it. See
+// kdex-tech/host-manager#261.
 func (tm *TokenManager) compactInBackground(ctx context.Context, sub string, cutoff time.Time) {
-	log := logf.FromContext(ctx)
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compactionTimeout)
+	ctx = context.WithoutCancel(ctx)
+
+	tm.compactMu.Lock()
+	if p, ok := tm.compacting[sub]; ok {
+		p.rerun = true
+		if cutoff.After(p.cutoff) {
+			p.cutoff = cutoff
+		}
+		tm.compactMu.Unlock()
+		return
+	}
+	if tm.compacting == nil {
+		tm.compacting = make(map[string]*pendingCompaction)
+		tm.compactSlots = make(chan struct{}, maxConcurrentCompactions)
+	}
+	p := &pendingCompaction{cutoff: cutoff}
+	tm.compacting[sub] = p
+	slots := tm.compactSlots
+	tm.compactMu.Unlock()
+
 	tm.compactions.Go(func() {
-		defer cancel()
-		if err := tm.compactRevocations(ctx, sub, cutoff); err != nil {
-			log.Error(err, "the subject is revoked, but its per-key revocations were not compacted")
+		defer func() {
+			if r := recover(); r != nil {
+				logf.FromContext(ctx).Error(fmt.Errorf("panic: %v", r), "the revocation compaction panicked",
+					"stack", string(debug.Stack()))
+			}
+			// The subject is free for the next revoke-all, even after a
+			// panic.
+			tm.compactMu.Lock()
+			if tm.compacting[sub] == p {
+				delete(tm.compacting, sub)
+			}
+			tm.compactMu.Unlock()
+		}()
+		slots <- struct{}{}
+		defer func() { <-slots }()
+		for {
+			tm.compactOnce(ctx, sub, cutoff)
+			tm.compactMu.Lock()
+			if !p.rerun {
+				delete(tm.compacting, sub)
+				tm.compactMu.Unlock()
+				return
+			}
+			p.rerun, cutoff = false, p.cutoff
+			tm.compactMu.Unlock()
 		}
 	})
+}
+
+// compactOnce is one compaction run of compactInBackground. A failure is
+// logged; a panic is recovered and logged with its stack, so compaction
+// never ends the process.
+func (tm *TokenManager) compactOnce(ctx context.Context, sub string, cutoff time.Time) {
+	log := logf.FromContext(ctx)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error(fmt.Errorf("panic: %v", r), "the revocation compaction panicked",
+				"stack", string(debug.Stack()))
+		}
+	}()
+	if tm.compactionRun != nil {
+		defer tm.compactionRun(sub, cutoff)()
+	}
+	if err := tm.compactRevocations(ctx, sub, cutoff); err != nil {
+		log.Error(err, "the subject is revoked, but its per-key revocations were not compacted")
+	}
 }
 
 // SubjectRevokedSince reports whether sub was revoked (RevokeSubject) at or

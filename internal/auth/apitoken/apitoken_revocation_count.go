@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -349,11 +350,14 @@ const compactionConcurrency = 8
 // was issued at or before cutoff. An entry stored after cutoff revokes
 // tokens the subject key does not, and is kept.
 //
-// It all runs on the background context compactInBackground gives it, with
-// at most compactionConcurrency entry Updates in flight, and rewrites the
-// set once at the end. A failed entry Update does not stop the others: the
-// pairs whose entries were confirmed superseded are still dropped, and the
-// errors are returned together.
+// It runs on the background context compactInBackground gives it. The entry
+// phase (the counter read and the entry Updates, at most
+// compactionConcurrency in flight) has compactionTimeout; the set is then
+// rewritten once, on a fresh counterRewriteTimeout of its own, so it still
+// drops the pairs whose entries did expire when the entry phase ran out of
+// time. A failed entry Update, or a panicking one, does not stop the others:
+// the pairs whose entries were confirmed superseded are still dropped, and
+// the first entry error is returned, joined with the rewrite's.
 //
 // Each entry is expired through its own atomic Update, which writes only
 // when the entry it reads is superseded, so a concurrent re-revoke (a newer
@@ -363,7 +367,14 @@ const compactionConcurrency = 8
 // one residue: a revoke that took its time before cutoff but lands after
 // the snapshot can leave a superseded entry uncounted.
 func (tm *TokenManager) compactRevocations(ctx context.Context, sub string, cutoff time.Time) error {
-	current, found, _, err := tm.revocationCache.Get(ctx, revocationCountKey(sub))
+	timeout := compactionTimeout
+	if tm.compactionEntryTimeout > 0 {
+		timeout = tm.compactionEntryTimeout
+	}
+	entryCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	current, found, _, err := tm.revocationCache.Get(entryCtx, revocationCountKey(sub))
 	if err != nil || !found {
 		return err
 	}
@@ -374,10 +385,17 @@ func (tm *TokenManager) compactRevocations(ctx context.Context, sub string, cuto
 	var g errgroup.Group
 	g.SetLimit(compactionConcurrency)
 	for _, p := range snapshot {
-		g.Go(func() error {
-			superseded, err := tm.expireSupersededRevocation(ctx, p.jti(), cutoff)
-			if err != nil {
-				return err
+		g.Go(func() (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("compacting a revocation entry panicked: %v", r)
+					logf.FromContext(ctx).Error(err, "the revocation entry was not compacted",
+						"stack", string(debug.Stack()))
+				}
+			}()
+			superseded, expireErr := tm.expireSupersededRevocation(entryCtx, p.jti(), cutoff)
+			if expireErr != nil {
+				return expireErr
 			}
 			if superseded {
 				mu.Lock()
@@ -398,7 +416,9 @@ func (tm *TokenManager) compactRevocations(ctx context.Context, sub string, cuto
 		}), true
 	}
 	guess, _ := drop(slices.Clone(snapshot))
-	return errors.Join(expireErr, tm.updateRevocationSet(ctx, sub, guess.latest(), drop))
+	rewriteCtx, cancelRewrite := context.WithTimeout(context.WithoutCancel(ctx), counterRewriteTimeout)
+	defer cancelRewrite()
+	return errors.Join(expireErr, tm.updateRevocationSet(rewriteCtx, sub, guess.latest(), drop))
 }
 
 // expireSupersededRevocation expires jti's entry at once when a subject-wide
