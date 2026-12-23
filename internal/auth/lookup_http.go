@@ -36,7 +36,10 @@ const (
 )
 
 type httpLookup struct {
-	url string
+	// name is the Secret's namespace/name: the lookup's identity in logs
+	// (Name), e.g. the claim-collision warning (#235).
+	name string
+	url  string
 	// resolveURL is the optional password-less subject->claims endpoint used by
 	// ResolveClaims (kdex-tech/host-manager#138). Empty when the Secret omits
 	// data.resolve-url — the token bridge then simply gets no fresh backend
@@ -86,6 +89,7 @@ func NewHTTPLookup(secret corev1.Secret) (*httpLookup, error) {
 	}
 
 	return &httpLookup{
+		name:         secret.Namespace + "/" + secret.Name,
 		url:          url,
 		resolveURL:   string(secret.Data["resolve-url"]),
 		sharedSecret: sharedSecret,
@@ -151,6 +155,12 @@ func (hl *httpLookup) ResolveClaims(subject string) (jwt.MapClaims, error) {
 
 func (hl *httpLookup) Type() string {
 	return HTTP
+}
+
+// Name is the namespace/name of the Secret the lookup was built from. Not
+// secret: it identifies the lookup in logs when several are wired (#235).
+func (hl *httpLookup) Name() string {
+	return hl.name
 }
 
 func (hl *httpLookup) FindInternal(subject string, password string) (bool, jwt.MapClaims, error) {

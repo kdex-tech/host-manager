@@ -437,6 +437,27 @@ func TestInternalHostReconcile_LookupSecretChangeBumpsGrantGeneration(t *testing
 		require.NoError(t, err)
 		assert.Empty(t, b.servedNew, "a Secret no lookup reads does not bump")
 	})
+
+	// Every active http-lookup Secret is wired (#235), so each is a grant
+	// input: adding a second bumps, and so does an edit to either one.
+	t.Run("a second active http-lookup Secret", func(t *testing.T) {
+		r, c, b := grantInputsReconciler(t)
+		require.NoError(t, c.Create(context.Background(), grantSecret("http-lookup-b", auth.HTTPLookupSecretType, map[string]string{
+			"url":           "http://lookup-b.example/check",
+			"shared-secret": strings.Repeat("t", 32),
+		})))
+		_, err := reconcileConflictHost(t, r)
+		require.NoError(t, err)
+		require.Len(t, b.servedNew, 1, "a second active http-lookup Secret added bumps the generation")
+		assertStillReady(t, c)
+
+		for i, name := range []string{"http-lookup", "http-lookup-b"} {
+			editSecret(t, c, name, "resolve-url", "http://"+name+".example/resolve")
+			_, err = reconcileConflictHost(t, r)
+			require.NoError(t, err)
+			assert.Len(t, b.servedNew, 2+i, "an edit to %s bumps the generation", name)
+		}
+	})
 }
 
 func TestInternalHostReconcile_ClaimMappingsChangeBumpsGrantGeneration(t *testing.T) {

@@ -9,13 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
+	"github.com/go-logr/logr"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kdex-tech/host-manager/internal"
 	"github.com/oasdiff/yaml"
@@ -81,6 +85,13 @@ type scopeProvider struct {
 	patternBindings []patternBinding
 	bindingsDigest  string
 	rolesDigest     string
+
+	// claimLog, when set (tests), replaces lookupLog for the claim-collision
+	// warning; now, when set (tests), replaces time.Now for its rate limit.
+	// claimCollisions is that rate limit. Zero values are ready (#235).
+	claimLog        logr.Logger
+	now             func() time.Time
+	claimCollisions claimCollisionLogs
 }
 
 // compiledBinding is one KDexRoleBinding as the matcher holds it. "Any kind"
@@ -278,19 +289,13 @@ func (rp *scopeProvider) ResolveClaims(subject string) jwt.MapClaims {
 		return nil
 	}
 	var merged jwt.MapClaims
-	for _, lookup := range rp.lookups {
+	var setBy map[string]int
+	for i, lookup := range rp.lookups {
 		claims, err := lookup.ResolveClaims(subject)
 		if err != nil || len(claims) == 0 {
 			continue
 		}
-		if merged == nil {
-			merged = jwt.MapClaims{}
-		}
-		for k, v := range claims {
-			if _, exists := merged[k]; !exists {
-				merged[k] = v
-			}
-		}
+		merged, setBy = rp.mergeClaims(merged, setBy, i, claims)
 	}
 	// Diagnostic: the merged backend claims the wired
 	// lookup(s) resolved for this subject on the token-bridge path, before they
@@ -309,7 +314,8 @@ func (rp *scopeProvider) ResolveClaimsWithError(subject string) (jwt.MapClaims, 
 		return nil, nil
 	}
 	var merged jwt.MapClaims
-	for _, lookup := range rp.lookups {
+	var setBy map[string]int
+	for i, lookup := range rp.lookups {
 		claims, err := lookup.ResolveClaims(subject)
 		if err != nil {
 			return nil, fmt.Errorf("resolve backend claims: %w", err)
@@ -317,16 +323,90 @@ func (rp *scopeProvider) ResolveClaimsWithError(subject string) (jwt.MapClaims, 
 		if len(claims) == 0 {
 			continue
 		}
-		if merged == nil {
-			merged = jwt.MapClaims{}
-		}
-		for k, v := range claims {
-			if _, exists := merged[k]; !exists {
-				merged[k] = v
-			}
-		}
+		merged, setBy = rp.mergeClaims(merged, setBy, i, claims)
 	}
 	return merged, nil
+}
+
+// mergeClaims adds the claims lookup i answered to merged, first writer
+// wins per key (setBy records which lookup set each key). A later lookup
+// answering a key already set with a different value is a collision: it is
+// dropped and logged (logClaimCollision). Both resolve loops share it.
+func (rp *scopeProvider) mergeClaims(merged jwt.MapClaims, setBy map[string]int, i int, claims jwt.MapClaims) (jwt.MapClaims, map[string]int) {
+	if merged == nil {
+		merged = jwt.MapClaims{}
+		setBy = map[string]int{}
+	}
+	for k, v := range claims {
+		if kept, exists := merged[k]; exists {
+			if !reflect.DeepEqual(kept, v) {
+				rp.logClaimCollision(k, setBy[k], i)
+			}
+			continue
+		}
+		merged[k] = v
+		setBy[k] = i
+	}
+	return merged, setBy
+}
+
+// maxClaimCollisionLogs bounds the remembered (key, lookup pair) windows.
+// Past it the memory starts over: at worst a collision logs again early.
+const maxClaimCollisionLogs = 1_000
+
+// claimCollisionLogs rate-limits the claim-collision warning per (key,
+// lookup pair) to once per grantFailureTTL per replica, with the logWindow
+// pattern. The zero value is ready to use.
+type claimCollisionLogs struct {
+	mu      sync.Mutex
+	windows map[string]*logWindow
+}
+
+// allow reports whether the collision named by id may be logged now.
+func (c *claimCollisionLogs) allow(id string, now time.Time) bool {
+	c.mu.Lock()
+	w, ok := c.windows[id]
+	if !ok {
+		if c.windows == nil || len(c.windows) >= maxClaimCollisionLogs {
+			c.windows = map[string]*logWindow{}
+		}
+		w = &logWindow{}
+		c.windows[id] = w
+	}
+	c.mu.Unlock()
+	return w.allow(now)
+}
+
+// lookupIdentity names lookup i for a log line: its Name when it has one
+// (an http lookup's Secret), else its Type, with its position in the chain.
+func (rp *scopeProvider) lookupIdentity(i int) string {
+	l := rp.lookups[i]
+	if named, ok := l.(interface{ Name() string }); ok && named.Name() != "" {
+		return fmt.Sprintf("%s[%d] %s", l.Type(), i, named.Name())
+	}
+	return fmt.Sprintf("%s[%d]", l.Type(), i)
+}
+
+// logClaimCollision warns at V(0) that lookup dropped answered key with a
+// value other than the one lookup kept set: first wins, so the operator
+// should know two backends disagree (#235). It names the key and both
+// lookups, never a value or the subject, and is rate-limited per (key,
+// lookup pair).
+func (rp *scopeProvider) logClaimCollision(key string, kept, dropped int) {
+	keptID, droppedID := rp.lookupIdentity(kept), rp.lookupIdentity(dropped)
+	now := time.Now
+	if rp.now != nil {
+		now = rp.now
+	}
+	if !rp.claimCollisions.allow(key+"\x00"+keptID+"\x00"+droppedID, now()) {
+		return
+	}
+	log := lookupLog
+	if rp.claimLog.GetSink() != nil {
+		log = rp.claimLog
+	}
+	log.Info("two lookups answered one claim with different values; the first is kept",
+		"key", key, "kept", keptID, "dropped", droppedID)
 }
 
 // RoleInfo is one of the host's KDexRoles: its rules as stored and exactly the

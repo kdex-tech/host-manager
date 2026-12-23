@@ -137,10 +137,20 @@ GitOps). The inputs are:
 
 - the host's `KDexRole`s and `KDexRoleBinding`s;
 - the lookup Secrets the host's `secretSelector` selects: the `ldap` Secret,
-  every `subject` Secret, and the active `http-lookup-auth` Secret (any
+  every `subject` Secret, and every active `http-lookup-auth` Secret (any
   write to one counts, as does one added, removed or renamed);
 - the host's `claimMappings`, and those of every applied
   `KDexHostExtension`.
+
+Every active `http-lookup-auth` Secret (`kdex.dev/active-key: "true"`) is
+used, not only the newest. Their lookups run in Secret name order, after the
+`ldap` lookup and the `subject` Secrets. When two answer the same claim, the
+first one in that order wins, and a warning naming the claim key and both
+Secrets (never a value or the subject) is logged at most once per 5 s per
+key and pair. One invalid active `http-lookup-auth` Secret (missing `url`,
+short `shared-secret`, bad `timeout-ms`) still fails the host's reconcile,
+as it did before
+([#235](https://github.com/kdex-tech/host-manager/issues/235)).
 
 If the host cannot write the new grant generation to the shared cache, it
 retries on its next reconcile, which it requeues; until then, cached grants
@@ -470,7 +480,7 @@ A Secret is picked up as an event hook when it:
 - is annotated with `kdex.dev/secret-type: http-event-hook`
 - is annotated with `kdex.dev/active-key: "true"`
 
-Unlike `http-lookup-auth` (only the newest active one is used), **every**
+Like `http-lookup-auth` (see "Backend Lookup claims are for users"), **every**
 active `http-event-hook` Secret becomes a hook — multiple hooks may run
 side by side. When more than one enforcing hook subscribes to the same
 event, they are evaluated in Secret-name order (sorted lexicographically).

@@ -728,18 +728,15 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		auth.NewSecretLookup(secrets),
 	}
 
-	httpLookupSecret := secrets.Find(func(s corev1.Secret) bool {
-		return s.Annotations["kdex.dev/secret-type"] == auth.HTTPLookupSecretType &&
-			s.Annotations["kdex.dev/active-key"] == "true"
-	})
-	if httpLookupSecret != nil {
-		httpLookup, err := auth.NewHTTPLookup(*httpLookupSecret)
-		if err != nil {
-			return fail(err)
-		}
-		authLookups = append(authLookups, httpLookup)
-		lookupSources = append(lookupSources, *httpLookupSecret)
+	// Every active http-lookup-auth Secret, in name order, after the
+	// SecretLookup: [ldap?, SecretLookup, http lookups...]. The digest reads
+	// the same selection (httpLookupSecrets), so it covers each one (#235).
+	httpAuthLookups, err := httpLookups(secrets)
+	if err != nil {
+		return fail(err)
 	}
+	authLookups = append(authLookups, httpAuthLookups...)
+	lookupSources = append(lookupSources, httpLookupSecrets(secrets)...)
 
 	ldapSecret := secrets.Find(func(s corev1.Secret) bool { return s.Annotations["kdex.dev/secret-type"] == "ldap" })
 	if ldapSecret != nil {

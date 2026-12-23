@@ -4,8 +4,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-logr/logr/funcr"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/crypto/bcrypt"
 	v1 "k8s.io/api/core/v1"
@@ -808,4 +812,94 @@ func TestBuildMappingTable_RefusesMalformedGrantParts(t *testing.T) {
 		"docs::write",
 		"ok_scope",
 	}, table["r"])
+}
+
+// resolvingHTTPLookup is an http lookup named ns/<name> whose resolve
+// endpoint answers claims.
+func resolvingHTTPLookup(t *testing.T, name, claims string) Lookup {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"claims": ` + claims + `}`))
+	}))
+	t.Cleanup(srv.Close)
+	secret := makeHTTPLookupSecret(t, srv.URL, "1000", make([]byte, 32))
+	secret.Name, secret.Namespace = name, "ns"
+	secret.Data["resolve-url"] = []byte(srv.URL)
+	l, err := NewHTTPLookup(secret)
+	if err != nil {
+		t.Fatalf("NewHTTPLookup: %v", err)
+	}
+	return l
+}
+
+// collisionProvider is a scopeProvider over two http lookups that both
+// answer "team", with different values, logging at V(0) into the returned
+// builder, on a clock the test moves.
+func collisionProvider(t *testing.T) (*scopeProvider, *strings.Builder, *time.Time) {
+	t.Helper()
+	var logged strings.Builder
+	now := time.Unix(1_700_000_000, 0)
+	rp := &scopeProvider{
+		lookups: []Lookup{
+			resolvingHTTPLookup(t, "lookup-a", `{"team": "value-from-a", "only_a": "x"}`),
+			resolvingHTTPLookup(t, "lookup-b", `{"team": "value-from-b", "only_b": "y", "same": "z"}`),
+			resolvingHTTPLookup(t, "lookup-c", `{"same": "z"}`),
+		},
+		claimLog: funcr.New(func(_, args string) { logged.WriteString(args + "\n") }, funcr.Options{Verbosity: 0}),
+		now:      func() time.Time { return now },
+	}
+	return rp, &logged, &now
+}
+
+// Several http lookups merge first-wins per key (#235): the earlier lookup's
+// value is kept, the later one's keys that are new are added.
+func TestResolveClaims_FirstWinsAcrossHTTPLookups(t *testing.T) {
+	rp, _, _ := collisionProvider(t)
+	for name, resolve := range map[string]func(string) (jwt.MapClaims, error){
+		"ResolveClaims":          func(s string) (jwt.MapClaims, error) { return rp.ResolveClaims(s), nil },
+		"ResolveClaimsWithError": rp.ResolveClaimsWithError,
+	} {
+		claims, err := resolve("alice")
+		assert.NoError(t, err, name)
+		assert.Equal(t, "value-from-a", claims["team"], "%s: the first lookup wins", name)
+		assert.Equal(t, "x", claims["only_a"], name)
+		assert.Equal(t, "y", claims["only_b"], "%s: a later lookup's new key is added", name)
+		assert.Equal(t, "z", claims["same"], name)
+	}
+}
+
+// A key two lookups answer with different values is logged at V(0), naming
+// the key and both lookups, never a value or the subject; once per window
+// per (key, lookup pair). The same value from two lookups is no collision.
+func TestResolveClaims_CollisionWarningIsRateLimited(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		resolve func(rp *scopeProvider)
+	}{
+		{"ResolveClaims", func(rp *scopeProvider) { rp.ResolveClaims("alice") }},
+		{"ResolveClaimsWithError", func(rp *scopeProvider) { _, _ = rp.ResolveClaimsWithError("alice") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rp, logged, now := collisionProvider(t)
+			tc.resolve(rp)
+			lines := strings.Split(strings.TrimSpace(logged.String()), "\n")
+			if assert.Len(t, lines, 1, "one warning: only team collides; same has equal values") {
+				line := lines[0]
+				for _, part := range []string{`"key"="team"`, "ns/lookup-a", "ns/lookup-b"} {
+					assert.Contains(t, line, part)
+				}
+				for _, secret := range []string{"value-from-a", "value-from-b", "alice"} {
+					assert.NotContains(t, line, secret, "the warning never logs a value or the subject")
+				}
+				assert.NotContains(t, line, "ns/lookup-c")
+			}
+
+			tc.resolve(rp)
+			assert.Equal(t, 1, strings.Count(logged.String(), "\n"), "the same collision within the window is not logged again")
+
+			*now = now.Add(grantFailureTTL)
+			tc.resolve(rp)
+			assert.Equal(t, 2, strings.Count(logged.String(), "\n"), "logged again once the window passed")
+		})
+	}
 }
