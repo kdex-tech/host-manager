@@ -77,6 +77,12 @@ const (
 	// (apitoken.ErrRevocationLimit), so no API token is minted for it, the
 	// same refusal /-/apitokens/mint answers. See kdex-tech/host-manager#261.
 	errCodeRevocationLimit = "revocation_limit"
+	// errCodeRevocationSettling is an extension code (RFC 6749 8.5), sent
+	// with a 503 and a Retry-After: the resource PAT's key was revoked
+	// moments ago (apitoken.ErrRevocationSettling), inside the revocation's
+	// skew margin, so a PAT minted now would be revoked on arrival. The same
+	// refusal /-/apitokens/mint answers. See kdex-tech/host-manager#250.
+	errCodeRevocationSettling = "revocation_settling"
 )
 
 // genericServerErrorDescription is what an unauthenticated caller sees when

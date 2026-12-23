@@ -2,6 +2,7 @@ package apitoken
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,14 +11,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ctxCache records the context of the last Get.
+// ctxCache records the context of the last Get. The mint's two reads run
+// concurrently, hence the lock.
 type ctxCache struct {
 	cache.Cache
+	mu  sync.Mutex
 	got context.Context
 }
 
 func (c *ctxCache) Get(ctx context.Context, key string) (string, bool, bool, error) {
+	c.mu.Lock()
 	c.got = ctx
+	c.mu.Unlock()
 	return c.Cache.Get(ctx, key)
 }
 

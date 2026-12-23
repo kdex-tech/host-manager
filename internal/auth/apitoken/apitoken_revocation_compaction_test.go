@@ -62,6 +62,9 @@ func TestRevokeSubject_CompactsTheEntriesItSupersedes(t *testing.T) {
 			fillRevocations(t, tm, "alice", RevocationCap)
 			require.NoError(t, tm.RevokeByMetadata(ctx, capAud, "bob", "laptop", 0))
 
+			// The revoke-all comes after every per-key entry's skew margin
+			// (#250), so it supersedes them all; the clock stays there.
+			tm.now = func() time.Time { return time.Now().Add(revocationSkewMargin + time.Second) }
 			require.NoError(t, tm.RevokeSubject(ctx, "alice", 0))
 			settle(s)
 
@@ -176,6 +179,11 @@ func TestRevokeSubject_ConcurrentReRevokeOfASupersededKeyIsKept(t *testing.T) {
 	require.NoError(t, a.RevokeByMetadata(ctx, capAud, "alice", "laptop", 0))
 	jti := GenerateJTI(capAud, "alice", "laptop")
 
+	// Both replicas past the entry's skew margin (#250): the revoke-all
+	// supersedes it, and b's re-mint is not settling.
+	later := func() time.Time { return time.Now().Add(revocationSkewMargin + time.Second) }
+	a.now, b.now = later, later
+
 	var between string
 	a.revocationCache = &parkingCache{Cache: a.revocationCache, key: jti, hook: func() {
 		var err error
@@ -200,6 +208,8 @@ func TestRevokeSubject_ConcurrentRevokeDuringTheCounterRewriteIsCounted(t *testi
 	ctx := t.Context()
 	a, b, s := twoReplicas(t)
 	fillRevocations(t, a, "alice", 3)
+	// The revoke-all comes after the entries' skew margin (#250).
+	a.now = func() time.Time { return time.Now().Add(revocationSkewMargin + time.Second) }
 
 	fired := false
 	a.revocationCache = &parkingCache{Cache: a.revocationCache, key: revocationCountKey("alice"), hook: func() {

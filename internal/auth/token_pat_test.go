@@ -229,6 +229,28 @@ func TestOAuth2TokenHandlerMintsPATForResource(t *testing.T) {
 		assert.EqualValues(t, 1800, data.Expiration-data.IssuedAt)
 	})
 
+	// A re-mint of the resource PAT inside a fresh revocation's skew margin
+	// (#250) would be revoked on arrival, so it is a retryable 503 with a
+	// Retry-After and the extension code revocation_settling. The revoke is
+	// revoke-any, so it leaves the next subtest's cap count alone.
+	t.Run("a re-mint inside the revocation margin is a retryable 503", func(t *testing.T) {
+		require.NoError(t, tm.RevokeByMetadata(context.Background(), resource, "alice@example.com", ResourcePATAction, 0, apitoken.RevokeAny()))
+		w := post(url.Values{
+			"grant_type":    {"authorization_code"},
+			"client_id":     {"valid-client"},
+			"client_secret": {"valid-secret"},
+			"code":          {newCode()},
+			"redirect_uri":  {"http://localhost/cb"},
+			"resource":      {resource},
+		})
+		require.Equal(t, http.StatusServiceUnavailable, w.Result().StatusCode, w.Body.String())
+		var resp map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, "revocation_settling", resp["error"])
+		assert.Contains(t, []string{"1", "2"}, w.Header().Get("Retry-After"))
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	})
+
 	// A subject at its revocation cap gets no resource PAT: the same 429
 	// revocation_limit as /-/apitokens/mint, in the RFC 6749 5.2 shape.
 	// Runs last: it fills the subject's revocations (#261).

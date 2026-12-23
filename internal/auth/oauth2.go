@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -771,6 +772,15 @@ func (o *OAuth2) writeResourcePATResponse(ctx context.Context, w http.ResponseWr
 		// the subject is revoked with all, not on a retry (#261).
 		writeOAuthError(w, http.StatusTooManyRequests, errCodeRevocationLimit,
 			"the subject holds as many per-key API token revocations as this host keeps")
+		return true, fmt.Errorf("failed to mint resource PAT: %w", err)
+	}
+	if settling := (*apitoken.RevocationSettlingError)(nil); errors.As(err, &settling) {
+		// The resource PAT's key was revoked moments ago, and a PAT minted
+		// now would be revoked with it: retryable once the revocation's
+		// skew margin has passed (#250).
+		w.Header().Set("Retry-After", strconv.Itoa(settling.RetryAfterSeconds()))
+		writeOAuthError(w, http.StatusServiceUnavailable, errCodeRevocationSettling,
+			"the API token's key was revoked moments ago; retry after Retry-After")
 		return true, fmt.Errorf("failed to mint resource PAT: %w", err)
 	}
 	if err != nil {

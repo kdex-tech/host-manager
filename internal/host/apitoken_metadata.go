@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	openapi "github.com/getkin/kin-openapi/openapi3"
 	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
@@ -25,13 +26,15 @@ const (
 	apitokenMaxActBytes = 128
 )
 
-// The machine-readable reasons of a metadata refusal (a 400), and of the
-// revocation cap's refusal (a 429).
+// The machine-readable reasons of a metadata refusal (a 400), of the
+// revocation cap's refusal (a 429), and of a mint inside a revocation's skew
+// margin (a 503).
 const (
-	refusalInvalidAud      = "invalid_aud"
-	refusalInvalidAct      = "invalid_act"
-	refusalInvalidSub      = "invalid_sub"
-	refusalRevocationLimit = "revocation_limit"
+	refusalInvalidAud         = "invalid_aud"
+	refusalInvalidAct         = "invalid_act"
+	refusalInvalidSub         = "invalid_sub"
+	refusalRevocationLimit    = "revocation_limit"
+	refusalRevocationSettling = "revocation_settling"
 )
 
 // metadataRefusal is a refused aud, sub or act, or a refusal at the
@@ -147,6 +150,16 @@ func writeMetadataRefusal(w http.ResponseWriter, refusal *metadataRefusal) {
 func writeRevocationLimit(w http.ResponseWriter) {
 	writeRefusal(w, http.StatusTooManyRequests, &metadataRefusal{refusalRevocationLimit,
 		fmt.Sprintf("the subject holds %d per-key revocations, the most this host keeps; they free up as they expire, or when the subject is revoked with all", apitoken.RevocationCap)})
+}
+
+// writeRevocationSettling answers a mint refused inside a fresh per-key
+// revocation's skew margin (apitoken.ErrRevocationSettling) with a 503, a
+// Retry-After of the time left (RetryAfterSeconds: whole seconds, rounded
+// up, at least 1), and the reason revocation_settling (#250).
+func writeRevocationSettling(w http.ResponseWriter, settling *apitoken.RevocationSettlingError) {
+	w.Header().Set("Retry-After", strconv.Itoa(settling.RetryAfterSeconds()))
+	writeRefusal(w, http.StatusServiceUnavailable, &metadataRefusal{refusalRevocationSettling,
+		"the key was revoked moments ago, and a token minted now would be revoked with it; retry after Retry-After"})
 }
 
 func writeRefusal(w http.ResponseWriter, status int, refusal *metadataRefusal) {

@@ -134,17 +134,18 @@ func TestRevocationCap_RevokeAnyIsRecordedButNotCapped(t *testing.T) {
 
 // Pairs whose revocation has expired are pruned on the next write.
 // recordRevocation raises every ttl to RevocationTTL(), so the test lowers the
-// horizon through the revocationHorizon seam.
+// horizon through the revocationHorizon seam. A per-key revocation lives for
+// the horizon plus its skew margin (#250).
 func TestRevocationCap_ExpiredPairsArePruned(t *testing.T) {
 	for name, newTM := range capBackends {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			tm := newTM(t)
-			tm.revocationHorizon = 2 * time.Second
+			tm.revocationHorizon = time.Second
 			fillRevocations(t, tm, "alice", RevocationCap)
 			require.ErrorIs(t, tm.RevokeByMetadata(ctx, capAud, "alice", "over", 0), ErrRevocationLimit)
 
-			time.Sleep(tm.revocationHorizon + 100*time.Millisecond)
+			time.Sleep(tm.revocationHorizon + revocationSkewMargin + 100*time.Millisecond)
 			require.NoError(t, tm.RevokeByMetadata(ctx, capAud, "alice", "over", 0))
 			requireCount(t, tm, "alice", 1)
 		})

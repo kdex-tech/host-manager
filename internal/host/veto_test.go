@@ -262,7 +262,7 @@ func (h *vetoHost) verify(pat string) *httptest.ResponseRecorder {
 // revoked PAT, so a consumer deciding liveness through it refuses pat too.
 func (h *vetoHost) assertVerifiesAsRevoked(t *testing.T, pat string) {
 	t.Helper()
-	revoked := h.pat("someone-revoked", kdexv1alpha1.SubjectKindUser)
+	revoked := h.pat("someone-revoked-"+t.Name(), kdexv1alpha1.SubjectKindUser)
 	require.NoError(t, h.tm.RevokeToken(t.Context(), revoked))
 	want := h.verify(revoked)
 	require.Equal(t, http.StatusUnauthorized, want.Code, "precondition: verify refuses a revoked PAT")

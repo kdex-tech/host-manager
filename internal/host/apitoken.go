@@ -592,15 +592,7 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 	}
 
 	token, expires, err := hh.authConfig.TokenManager.MintStatelessKeyExpiring(r.Context(), audience, subject, kind, req.Action, req.Scope, ttl)
-	if errors.Is(err, apitoken.ErrTTLExceedsMax) {
-		log.V(1).Info("mint refused: ttl above the host maximum", "subject", requestingSub, "target", subject, "error", err.Error())
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if errors.Is(err, apitoken.ErrRevocationLimit) {
-		log.V(1).Info("mint refused: the subject is at its revocation cap",
-			"subject", requestingSub, "target", subject, "cap", apitoken.RevocationCap)
-		writeRevocationLimit(w)
+	if writeMintRefusal(w, log, err, requestingSub, subject) {
 		return
 	}
 	if err != nil {
@@ -634,6 +626,33 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
 		return
 	}
+}
+
+// writeMintRefusal answers a mint the TokenManager refused for a reason the
+// caller can act on, and reports whether it did: a ttl above the host
+// maximum (400), the subject at its revocation cap (429 revocation_limit,
+// #261), or the key's revocation inside its skew margin (503
+// revocation_settling with a Retry-After, #250). Its log lines carry the
+// caller (subject) and the token's subject (target).
+func writeMintRefusal(w http.ResponseWriter, log logr.Logger, err error, subject, target string) bool {
+	var settling *apitoken.RevocationSettlingError
+	switch {
+	case errors.Is(err, apitoken.ErrTTLExceedsMax):
+		log.V(1).Info("mint refused: ttl above the host maximum",
+			"subject", subject, "target", target, "error", err.Error())
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, apitoken.ErrRevocationLimit):
+		log.V(1).Info("mint refused: the subject is at its revocation cap",
+			"subject", subject, "target", target, "cap", apitoken.RevocationCap)
+		writeRevocationLimit(w)
+	case errors.As(err, &settling):
+		log.V(1).Info("mint refused: the key's revocation is inside its skew margin",
+			"subject", subject, "target", target, "retryAfter", settling.RetryAfter.String())
+		writeRevocationSettling(w, settling)
+	default:
+		return false
+	}
+	return true
 }
 
 // mintTTL is a mint's lifetime: 24h capped at the host's maximum when

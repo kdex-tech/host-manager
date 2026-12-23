@@ -95,6 +95,9 @@ func TestApitokenRevoke_AllFreesTheCap(t *testing.T) {
 	over := RevokeRequest{Audience: audActAudA, Sub: "alice", Action: "over"}
 	expectRevocationLimit(t, revokeAs(t, hh, "alice", selfServiceGrant, over))
 
+	// Past the per-key entries' skew margin (#250), so the revoke-all
+	// supersedes them all.
+	time.Sleep(2*time.Second + 50*time.Millisecond)
 	expectStatus(t, revokeAs(t, hh, "alice", selfServiceGrant, RevokeRequest{All: true, Sub: "alice"}), http.StatusOK)
 	expectStatus(t, revokeAs(t, hh, "alice", selfServiceGrant, over), http.StatusOK)
 }

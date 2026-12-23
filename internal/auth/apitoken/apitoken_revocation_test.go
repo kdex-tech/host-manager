@@ -21,9 +21,10 @@ func TestRevokeByMetadata_RevokesTokensIssuedUpToTheRevocationOnly(t *testing.T)
 	before, err := tm.MintStatelessKey("aud", "alice", "User", "laptop", "", time.Hour)
 	require.NoError(t, err)
 	require.NoError(t, tm.RevokeByMetadata(ctx, "aud", "alice", "laptop", 0))
-	// iat carries sub-second precision, so a key re-minted in the same second
-	// as the revocation is not revoked on arrival.
-	time.Sleep(time.Millisecond)
+	// The revocation holds for its skew margin (#250); past it, a key
+	// re-minted under the same name is not revoked on arrival. iat carries
+	// sub-second precision, so 1 ms past it is enough.
+	tm.now = func() time.Time { return time.Now().Add(revocationSkewMargin + time.Millisecond) }
 	after, err := tm.MintStatelessKey("aud", "alice", "User", "laptop", "", time.Hour)
 	require.NoError(t, err)
 
@@ -74,7 +75,8 @@ func TestRevokeByMetadata_ReplacesAnUntimedEntrySoTheKeyCanBeReminted(t *testing
 	_, perr := time.Parse(time.RFC3339Nano, stored)
 	require.NoError(t, perr, "the untimed entry is replaced by a timed one")
 
-	time.Sleep(time.Millisecond)
+	// Past the revocation's skew margin (#250).
+	tm.now = func() time.Time { return time.Now().Add(revocationSkewMargin + time.Millisecond) }
 	token, err := tm.MintStatelessKey("aud", "alice", "User", "laptop", "", time.Hour)
 	require.NoError(t, err)
 	_, err = tm.ValidateToken(ctx, token, "aud")

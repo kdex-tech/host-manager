@@ -141,7 +141,18 @@ type TokenManager struct {
 	// revocationHorizon replaces RevocationHorizon when positive. It is a
 	// test seam, for revocations that expire within a test.
 	revocationHorizon time.Duration
-	tokenPrefix       string
+	// now replaces time.Now when set. It is a test seam: two TokenManagers
+	// on one store with different clocks are two replicas with clock skew.
+	now         func() time.Time
+	tokenPrefix string
+}
+
+// clock is the TokenManager's current time: time.Now, or the now seam.
+func (tm *TokenManager) clock() time.Time {
+	if tm.now != nil {
+		return tm.now()
+	}
+	return time.Now()
 }
 
 func APITokenManagerLoader(
@@ -257,22 +268,28 @@ func (tm *TokenManager) RevocationTTL() time.Duration {
 	return max(horizon, tm.maxTTL)
 }
 
-// revoke records that every token carrying jti and issued up to now is
-// revoked, for at least RevocationTTL, in the revocation store. It counts
-// the revocation in sub's set first (countRevocation), so a crash between
-// the two writes overcounts rather than leaves an entry nobody counted, and
-// a revocation refused at RevocationCap writes nothing.
+// revoke records that every token carrying jti and issued up to now plus
+// revocationSkewMargin is revoked, for at least RevocationTTL, in the
+// revocation store. The margin goes into the one now that both the counter
+// pair and the entry take, so compaction compares like with like (#250). It
+// counts the revocation in sub's set first (countRevocation), so a crash
+// between the two writes overcounts rather than leaves an entry nobody
+// counted, and a revocation refused at RevocationCap writes nothing.
 func (tm *TokenManager) revoke(ctx context.Context, sub, jti string, ttl time.Duration, opts []RevokeOption) error {
 	var o revokeOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
-	now := time.Now().UTC()
+	now := tm.clock().UTC().Add(revocationSkewMargin)
 	ttl = max(ttl, tm.RevocationTTL())
 	if err := tm.countRevocation(ctx, sub, jti, now, now.Add(ttl), o); err != nil {
 		return err
 	}
-	return tm.recordRevocation(ctx, tm.revocationCache, jti, now, ttl)
+	// The entry outlives every token it revokes: one minted inside the
+	// margin expires up to ttl after now, which is the margin past the
+	// clock, so the entry's lifetime takes the margin too and ends with
+	// its counter pair's.
+	return tm.recordRevocation(ctx, tm.revocationCache, jti, now, ttl+revocationSkewMargin)
 }
 
 // recordRevocation stores now as key's revocation time in store, atomically
@@ -281,9 +298,9 @@ func (tm *TokenManager) revoke(ctx context.Context, sub, jti string, ttl time.Du
 //
 // The stored time never moves backwards: a re-revocation on a replica whose
 // clock lags keeps the later time, or the tokens issued in between would
-// validate again. Replicas are assumed NTP-synced; a token minted on one
-// replica within the clock skew of its revocation on another can fall on
-// either side of it (kdex-tech/host-manager#250).
+// validate again. Replicas are assumed NTP-synced; a per-key revocation
+// stores its time plus revocationSkewMargin (revoke), so a token minted on a
+// replica up to that far ahead is still revoked (kdex-tech/host-manager#250).
 func (tm *TokenManager) recordRevocation(ctx context.Context, store cache.Cache, key string, now time.Time, ttl time.Duration) error {
 	_, err := tm.recordRevocationAt(ctx, store, key, now, ttl)
 	return err
@@ -372,14 +389,17 @@ func (tm *TokenManager) RevokeByMetadata(ctx context.Context, aud, sub, act stri
 // per-token revocation it lasts at least RevocationTTL and never moves back.
 // It is not counted against RevocationCap, and it compacts the per-key
 // revocations of sub it supersedes (compactRevocations), which resets the
-// count. A failed compaction is logged, not returned: the revocation itself
-// was recorded. See kdex-tech/host-manager#257, #261.
+// count; a per-key entry still inside its skew margin is stored after it and
+// survives until a later revoke-all. Unlike a per-key revocation it stores
+// now with no skew margin, or a re-login right after it would read as a
+// revoked session (#250). A failed compaction is logged, not returned: the
+// revocation itself was recorded. See kdex-tech/host-manager#257, #261.
 func (tm *TokenManager) RevokeSubject(ctx context.Context, sub string, ttl time.Duration) error {
 	if tm.revocationCache == nil {
 		return fmt.Errorf("revocation cache not configured")
 	}
 
-	cutoff, err := tm.recordRevocationAt(ctx, tm.revocationCache, subjectRevocationKey(sub), time.Now().UTC(), ttl)
+	cutoff, err := tm.recordRevocationAt(ctx, tm.revocationCache, subjectRevocationKey(sub), tm.clock().UTC(), ttl)
 	if err != nil {
 		return err
 	}
@@ -592,13 +612,15 @@ func (tm *TokenManager) mintKey(ctx context.Context, aud, sub string, kind kdexv
 		return "", time.Time{}, fmt.Errorf("%w: requested %s, maximum %s", ErrTTLExceedsMax, ttl, tm.maxTTL)
 	}
 
-	// Every mint path signs here, so the revocation cap holds whichever one
-	// mints, the resource-PAT mint included (#261).
-	if err := tm.refuseMintAtRevocationCap(ctx, sub); err != nil {
+	// Every mint path signs here, so the revocation cap (#261) and the
+	// per-key revocation's skew margin (#250) hold whichever one mints, the
+	// resource-PAT mint included.
+	now := tm.clock()
+	jti := GenerateJTI(aud, sub, action)
+	if err := tm.refuseMint(ctx, sub, jti, now); err != nil {
 		return "", time.Time{}, err
 	}
 
-	now := time.Now()
 	exp := now.Add(ttl)
 
 	token := paseto.NewToken()
@@ -621,7 +643,7 @@ func (tm *TokenManager) mintKey(ctx context.Context, aud, sub string, kind kdexv
 	// this line with token.SetIssuedAt(now).
 	token.SetString("iat", now.UTC().Format(time.RFC3339Nano))
 	token.SetIssuer(tm.issuer)
-	token.SetJti(GenerateJTI(aud, sub, action))
+	token.SetJti(jti)
 	token.SetNotBefore(now)
 	token.SetSubject(sub)
 
@@ -732,7 +754,7 @@ func (tm *TokenManager) validate(ctx context.Context, signed string, audienceRul
 
 	parser.AddRule(paseto.IssuedBy(tm.issuer))
 	parser.AddRule(paseto.NotExpired())
-	parser.AddRule(paseto.ValidAt(time.Now()))
+	parser.AddRule(paseto.ValidAt(tm.clock()))
 	if audienceRule != nil {
 		parser.AddRule(audienceRule)
 	}
