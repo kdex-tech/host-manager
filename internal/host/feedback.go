@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"strings"
@@ -351,6 +352,10 @@ func (hh *HostHandler) serveMatched(
 			// it: an entitlement grant that fixes the suppression must
 			// not be shadowed by a cached "you lack it".
 			ew.PreserveHeader("Cache-Control", "no-store")
+			// The header names the suppressed sniffer, so this 404 is a
+			// sniffer response too and announces its deprecation (#335).
+			ew.PreserveHeader("Deprecation", snifferDeprecationDate)
+			ew.PreserveHeader("Link", snifferDeprecationLink)
 		}
 		invokeSniffer = false
 	}
@@ -697,8 +702,11 @@ func (hh *HostHandler) InspectHandler(w http.ResponseWriter, r *http.Request) {
 		defaultTheme.TextCode,
 		defaultTheme.BtnSuccess,
 		defaultTheme.BtnHover,
-		result.OriginalRequest.Method,
-		result.OriginalRequest.URL.Path,
+		// Every request-derived value is HTML-escaped, quotes included:
+		// the path also lands in an attribute, and URL.Path is the
+		// percent-decoded path (#253).
+		html.EscapeString(result.OriginalRequest.Method),
+		html.EscapeString(result.OriginalRequest.URL.Path),
 		generateLintHTML(result.Lints),
 		renderSpecHTML(specStr))
 
@@ -714,13 +722,9 @@ func generateLintHTML(lints []string) string {
 	}
 	var b strings.Builder
 	for _, l := range lints {
-		fmt.Fprintf(&b, `<div class="lint-item"><span class="lint-icon" style="color: %s">⚠</span> <span>%s</span></div>`, defaultTheme.TextLint, htmlEscape(l))
+		fmt.Fprintf(&b, `<div class="lint-item"><span class="lint-icon" style="color: %s">⚠</span> <span>%s</span></div>`, defaultTheme.TextLint, html.EscapeString(l))
 	}
 	return b.String()
-}
-
-func htmlEscape(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, "&", "&amp;"), "<", "&lt;")
 }
 
 func renderSpecHTML(spec string) string {
@@ -731,7 +735,7 @@ func renderSpecHTML(spec string) string {
 			break
 		}
 		// We use a separate span for the line number and the content
-		fmt.Fprintf(&b, `<span class="ln">%d</span><span class="lc">%s</span>`+"\n", i+1, htmlEscape(line))
+		fmt.Fprintf(&b, `<span class="ln">%d</span><span class="lc">%s</span>`+"\n", i+1, html.EscapeString(line))
 	}
 	return b.String()
 }

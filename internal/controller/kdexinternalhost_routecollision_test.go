@@ -30,12 +30,12 @@ import (
 	"github.com/kdex-tech/host-manager/internal/page"
 )
 
-// TestFormatRouteCollisions pins the Degraded(RouteCollision) message for a
+// TestRouteCollisionCause pins the Degraded(RouteCollision) message for a
 // page-vs-page collision (unchanged) and for a refused KDexFunction route,
 // whose conflicting route is either a tracked page/function or an untracked
 // built-in route. The entries are sorted, so the message is byte-stable
 // whatever order the HostHandler recorded them in.
-func TestFormatRouteCollisions(t *testing.T) {
+func TestRouteCollisionCause(t *testing.T) {
 	collisions := []host.RouteCollision{
 		{Pattern: "GET /fr/{$}", WinnerName: "home", WinnerBasePath: "/", LoserName: "fr-page", LoserBasePath: "/fr"},
 		{Pattern: "/x/v1/", ConflictingPattern: "GET /x/{path...}", WinnerName: "catchall", WinnerBasePath: "/x", LoserName: "KDexFunction/api", LoserBasePath: "/x/v1"},
@@ -47,12 +47,12 @@ func TestFormatRouteCollisions(t *testing.T) {
 		`/api conflicts with /api claimed by function "a" (basePath "/api"), refused for function "b" (basePath "/api"); ` +
 		`/x/v1/ conflicts with GET /x/{path...} claimed by page "catchall" (basePath "/x"), refused for function "api" (basePath "/x/v1"); ` +
 		`GET /fr/{$} claimed by page "home" (basePath "/"), refused for page "fr-page" (basePath "/fr")`
-	if got := formatRouteCollisions(collisions); got != want {
-		t.Fatalf("formatRouteCollisions:\n got: %s\nwant: %s", got, want)
+	if got := routeCollisionCause(collisions).message(); got != want {
+		t.Fatalf("routeCollisionCause:\n got: %s\nwant: %s", got, want)
 	}
 	slices.Reverse(collisions)
-	if got := formatRouteCollisions(collisions); got != want {
-		t.Fatalf("formatRouteCollisions, reversed input:\n got: %s\nwant: %s", got, want)
+	if got := routeCollisionCause(collisions).message(); got != want {
+		t.Fatalf("routeCollisionCause, reversed input:\n got: %s\nwant: %s", got, want)
 	}
 }
 
@@ -191,7 +191,7 @@ func TestSetDegradedCauses(t *testing.T) {
 	var conds []metav1.Condition
 	setDegradedCauses(&conds, nil)
 	c := meta.FindStatusCondition(conds, string(kdexv1alpha1.ConditionTypeDegraded))
-	if c == nil || c.Status != metav1.ConditionFalse {
+	if c == nil || c.Status != metav1.ConditionFalse || c.Message != "no degraded causes" {
 		t.Fatalf("no causes: %+v", c)
 	}
 
@@ -315,22 +315,22 @@ func unbindableHostHandler(t *testing.T) *host.HostHandler {
 	return hh
 }
 
-// TestSetRouteCollisionCondition_UnbindablePage: the host's single Degraded
+// TestSetDegradedCondition_UnbindablePage: the host's single Degraded
 // computation reads the HostHandler's unbindable pages: alone, reason
 // UnbindablePageRequirement naming the page; with an empty-ingressPath
 // backend, reason Multiple and both messages (#196).
-func TestSetRouteCollisionCondition_UnbindablePage(t *testing.T) {
+func TestSetDegradedCondition_UnbindablePage(t *testing.T) {
 	r := &KDexInternalHostReconciler{HostHandler: unbindableHostHandler(t)}
 
 	ih := &kdexv1alpha1.KDexInternalHost{}
-	r.setRouteCollisionCondition(ih, nil)
+	r.setDegradedCondition(ih, nil)
 	c := meta.FindStatusCondition(ih.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))
 	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "UnbindablePageRequirement" || !strings.Contains(c.Message, `page "store"`) {
 		t.Fatalf("unbindable page alone: %+v", c)
 	}
 
 	ih = &kdexv1alpha1.KDexInternalHost{}
-	r.setRouteCollisionCondition(ih, emptyIngressPathCauses([]resolvedBackend{
+	r.setDegradedCondition(ih, emptyIngressPathCauses([]resolvedBackend{
 		{Kind: "KDexScriptLibrary", Namespace: "default", Name: "empty-lib", Backend: kdexv1alpha1.Backend{StaticImage: "example.test/lib:1"}},
 	}))
 	c = meta.FindStatusCondition(ih.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))

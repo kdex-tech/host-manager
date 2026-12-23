@@ -30,8 +30,11 @@ func TestApitokenOpenAPI_DocumentsTheRevocationSettling503(t *testing.T) {
 		t.Fatal("503 documents no JSON body")
 	}
 	reason := content.Schema.Value.Properties["reason"].Value
-	if len(reason.Enum) != 1 || reason.Enum[0] != "revocation_settling" {
-		t.Fatalf("503 reason enum = %v, want [revocation_settling]", reason.Enum)
+	if len(reason.Enum) != 2 || reason.Enum[0] != "revocation_settling" || reason.Enum[1] != "revocation_store_timeout" {
+		t.Fatalf("503 reason enum = %v, want [revocation_settling revocation_store_timeout]", reason.Enum)
+	}
+	if d := *resp.Value.Description; !strings.Contains(d, "revocation_store_timeout") {
+		t.Fatalf("503 description = %q, want revocation_store_timeout", d)
 	}
 }
 

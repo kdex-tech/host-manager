@@ -288,14 +288,30 @@ func (tm *TokenManager) MaxTTL() time.Duration {
 	return tm.maxTTL
 }
 
+// MaxRevocationLifetime bounds every revocation's lifetime, whatever a
+// caller asks for (a ttl override), a revoked token carries (its exp) or the
+// host's maxTTL is. The counter pair stores its expiry in Unix nanoseconds,
+// which wrap past the year 2262: an unbounded lifetime would give a pair
+// that is pruned at once and never counts against RevocationCap (#261). 100
+// years leaves well over a century of headroom.
+const MaxRevocationLifetime = 100 * 365 * 24 * time.Hour
+
 // RevocationTTL is the shortest lifetime of a revocation: never shorter than
-// the longest token this host can mint, so a revoked token cannot come back.
+// the longest token this host can mint, so a revoked token cannot come back,
+// up to MaxRevocationLifetime.
 func (tm *TokenManager) RevocationTTL() time.Duration {
 	horizon := RevocationHorizon
 	if tm.revocationHorizon > 0 {
 		horizon = tm.revocationHorizon
 	}
-	return max(horizon, tm.maxTTL)
+	return min(max(horizon, tm.maxTTL), MaxRevocationLifetime)
+}
+
+// revocationLifetime is how long a revocation asked to last ttl lasts:
+// raised to RevocationTTL, so no caller shortens one, and bounded by
+// MaxRevocationLifetime, so no caller overflows one.
+func (tm *TokenManager) revocationLifetime(ttl time.Duration) time.Duration {
+	return min(max(ttl, tm.RevocationTTL()), MaxRevocationLifetime)
 }
 
 // revoke records that every token carrying jti and issued up to now plus
@@ -311,7 +327,8 @@ func (tm *TokenManager) revoke(ctx context.Context, sub, jti string, ttl time.Du
 		opt(&o)
 	}
 	now := tm.clock().UTC().Add(revocationSkewMargin)
-	ttl = max(ttl, tm.RevocationTTL())
+	// Bounded before any UnixNano use (newRevocationPair).
+	ttl = tm.revocationLifetime(ttl)
 	if err := tm.countRevocation(ctx, sub, jti, now, now.Add(ttl), o); err != nil {
 		return err
 	}
@@ -324,7 +341,9 @@ func (tm *TokenManager) revoke(ctx context.Context, sub, jti string, ttl time.Du
 
 // recordRevocation stores now as key's revocation time in store, atomically
 // against concurrent revocations. A shorter ttl than RevocationTTL is raised,
-// so no caller can shorten a revocation by re-revoking with a small one.
+// so no caller can shorten a revocation by re-revoking with a small one, and
+// a longer one than MaxRevocationLifetime (plus the skew margin a per-key
+// entry takes, see revoke) is bounded.
 //
 // The stored time never moves backwards: a re-revocation on a replica whose
 // clock lags keeps the later time, or the tokens issued in between would
@@ -350,7 +369,7 @@ func (tm *TokenManager) recordRevocationAt(ctx context.Context, store cache.Cach
 		}
 		held = now
 		return now.Format(time.RFC3339Nano), true
-	}, cache.WithTTL(max(ttl, tm.RevocationTTL())))
+	}, cache.WithTTL(min(max(ttl, tm.RevocationTTL()), MaxRevocationLifetime+revocationSkewMargin)))
 	return held, err
 }
 

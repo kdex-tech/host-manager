@@ -70,6 +70,10 @@ make undeploy
 
 Rollback below v0.28.0 is no longer supported: API-token revocations live only in the `apitoken-revocation-v2` cache class, and the legacy `apitoken-revocation` class that releases before v0.28.0 read is no longer written or read. A replica older than v0.28.0 would not see revocations made since, so upgrade from v0.28.0 or later and never roll back below it ([#259](https://github.com/kdex-tech/host-manager/issues/259)).
 
+With more than one active `http-lookup-auth` Secret, the Secret that vouches for passwords moves from the newest to the first by `namespace/name`; keep exactly one active, or name them so the intended one sorts first (see "Backend Lookup claims are for users", [#235](https://github.com/kdex-tech/host-manager/issues/235)).
+
+During a rolling upgrade from v0.41.x, replicas on the old version write per-key revocations without the 2 s skew margin and without counting them, so the per-subject revocation cap undercounts until those entries expire or the subject is revoked with `all` (safe: it never refuses more); a revoke-all served by an old replica does not compact, so the count falls only at the next `all` a new replica serves; and a mint on an old replica inside a new replica's skew margin is not refused, so its token is revoked on arrival, as before this release ([#261](https://github.com/kdex-tech/host-manager/issues/261), [#250](https://github.com/kdex-tech/host-manager/issues/250)).
+
 ## Project Distribution
 
 Following the options to release and provide this solution to the users.
@@ -160,6 +164,26 @@ the chain, so a user known only to a later http lookup cannot log in with
 a password. The later Secrets only add backend claims on the token-bridge
 path (token exchange, PATs, JWTs and cookies at the proxy).
 
+This moves the password authority on a host with more than one active
+`http-lookup-auth` Secret. Before this release only the newest active
+Secret was used at all; now the one that vouches for passwords is the
+first by `namespace/name`, no longer the newest, and every other active
+Secret is wired too (an invalid one fails the reconcile, and each takes
+part in claim merging). Before upgrading, keep exactly one
+`kdex.dev/active-key: "true"` `http-lookup-auth` Secret per host, or name
+them so the intended one sorts first. A host with a single active Secret
+is unaffected.
+
+The backend claims host-manager itself reads to authorize something, today
+`provisioned_by` (which client may mint API tokens for a subject it
+provisioned, [#237](https://github.com/kdex-tech/host-manager/issues/237)),
+are taken only from that same first http lookup, never merged from
+another lookup: a later http lookup, the `ldap` lookup or a `subject`
+Secret that answers `provisioned_by` is ignored, even when the first
+omits it. Absence in the first lookup is authoritative, so a stale or
+foreign lookup cannot keep a claimed account mintable by the client that
+provisioned it.
+
 If the host cannot write the new grant generation to the shared cache, it
 retries on its next reconcile, which it requeues; until then, cached grants
 expire within the grant TTL (60 s).
@@ -224,9 +248,11 @@ rule, so a revoke is never refused for an `aud` or `act` a mint accepted
 
 A refusal is a `400` whose JSON body carries a machine-readable `reason`,
 `invalid_aud`, `invalid_act` or `invalid_sub`, and a `message`:
-`{"reason": "invalid_act", "message": "..."}`. These and the revocation
-cap's `429` (below) are the only JSON error bodies of the API token
-endpoints; their other refusals stay plain text.
+`{"reason": "invalid_act", "message": "..."}`. The refusals that carry a
+`reason` in that shape are: these `400`s, `revocation_limit` (`429`),
+`revocation_settling` (`503`), `revocation_contended` (`503`) and
+`revocation_store_timeout` (`503`), all below. The other refusals of the
+API token endpoints stay plain text.
 
 Why: the jti encoding is unescaped, so `(A, "x", "y:ACT")` and
 `(A, "x:y", "ACT")` both hashed `A:x:y:ACT`, and subject `x` could revoke
@@ -251,16 +277,28 @@ Where the rule applies:
   the host may no longer route and treats any non-2xx as fatal, and a
   caller who may revoke any subject gains nothing from the ambiguity.
 
-Known residual: any two routing domains where one is the other plus a
-`:suffix` (a port such as `h` and `h:8443`, or an IPv6 literal such as
-`[::1]` and `[::1]:80`) give allowlisted audiences whose triples still
-collide: `(https://h, "8443:x", ACT)` and `(https://h:8443, "x", ACT)` both
-hash `https://h:8443:x:ACT`, so a subject named `8443:x` can revoke subject
-`x`'s key on `https://h:8443`. Only `spec.routing.domains` entries can form
-such a pair (a basePath cannot hold `:`), and the CRD does not validate
-those entries as hostnames, so nothing refuses such a pair at admission. It
-needs such a subject name and such a domain pair, and it is accepted as
-documented.
+Known residual ([#260](https://github.com/kdex-tech/host-manager/issues/260)):
+two allowlisted audiences whose triples still collide. Its exact
+precondition is all of:
+
+- the host lists both `h` and `h:port` in `spec.routing.domains` (any two
+  entries where one is the other plus a `:suffix`: a port such as `h` and
+  `h:8443`, or an IPv6 literal such as `[::1]` and `[::1]:80`), so both
+  `https://h` and `https://h:port` are allowlisted; and
+- a subject is literally named `port:y` (here `8443:y`), next to a subject
+  `y`.
+
+Then `(https://h, "8443:y", ACT)` and `(https://h:8443, "y", ACT)` both hash
+`https://h:8443:y:ACT`, so a metadata revoke by `8443:y` names `y`'s key on
+`https://h:8443`. Only `spec.routing.domains` entries can form such a pair
+(a basePath cannot hold `:`), and the CRD does not validate those entries
+as hostnames, so nothing refuses such a pair at admission. Since every
+revoke takes `apitokens:<sub>:revoke` or `revoke-any` (see "Who may
+revoke"), the collision is no longer reachable through
+`/-/apitokens/revoke`: the entitlement check refuses a subject id that
+holds `:`, so `8443:y` can neither revoke nor mint there, and that
+endpoint is the only writer of metadata revocations. It stays documented,
+and accepted, in case a future path writes one without that check.
 
 How the `aud` is matched:
 
@@ -279,10 +317,28 @@ Upgrading: a client that minted with a free-form `aud`, an empty `act`, or
 an `act` holding other characters now gets `400`. Mint with an audience
 above and an `act` the rule accepts.
 
+### Who may revoke
+
+Every form of `POST /-/apitokens/revoke` (metadata, `token` and `all`)
+takes an entitlement for the subject whose tokens it revokes, checked the
+same way for each: `apitokens:<sub>:revoke` for your own subject (the
+self-service grant `{resources: [apitokens], verbs: [revoke]}` gives it),
+`apitokens:<sub>:revoke-any` for another's. A self-service revoke spends
+the subject's revocation cap (below), so a credential of the subject that
+may not revoke (an OAuth token consented only `openid`, a narrow client
+token) can no longer fill it and lock the subject out of minting. A user
+JWT whose OAuth `scope` withholds any of `roles`, `entitlements`, `email`
+or `profile` is refused a self-service revoke with the same `403` that
+refuses it a mint. Upgrading: a caller that revoked its own keys without
+`apitokens:revoke` now gets `403`; bind it the self-service grant. A
+subject whose id holds `:` gets `403` too, as it already did at mint: the
+entitlement check refuses such an id.
+
 ### The per-subject revocation cap
 
 Every per-key revocation is an entry that lasts at least the revocation
-horizon (10 years, or the host's `maxTTL` if longer), so a subject holds at
+horizon (10 years, or the host's `maxTTL` if longer, and at most 100
+years, whatever `ttl` the revoke asks for), so a subject holds at
 most **256** self-service ones
 ([#261](https://github.com/kdex-tech/host-manager/issues/261)). Only a
 subject's own revocations count; another principal's revocations of its
@@ -341,15 +397,30 @@ and answers `503` with `Retry-After: 1` and
 a `500`; retry it. Past the bound, a `revoke-any` is still a
 revocation but is no longer counted, so `all` does not compact it; a
 self-service revoke within the cap takes the place of the oldest
-`revoke-any` entry instead. A count written by the first release of the
-counter (no self flag) reads as all `revoke-any`, so it never locks anyone
-out.
+`revoke-any` entry instead.
 
 Mint now reads the revocation store (the subject's count and the key's own
 entry), where before it needed only the signing key. A store outage
 therefore fails every mint: `500` (`server_error` at the token endpoint),
 or the `503` of the subject-revocation check that a self-mint at
 `/-/apitokens/mint` already made before this release.
+
+The revoke and mint endpoints, and the token endpoint's resource-PAT check
+before it redeems a grant, give the revocation store at most **5 s** per
+request. A store that hangs past that refuses the request with `503`,
+`Retry-After: 1` and reason `revocation_store_timeout`
+(`{"reason": "revocation_store_timeout", ...}`, or
+`{"error": "revocation_store_timeout", ...}` at the token endpoint).
+Nothing is minted and the grant is not spent. A revoke that timed out may
+still have landed, so retry it; revoking is idempotent. A store that hangs
+holds the host's lock for at most those 5 s, rather than until the
+connection gives up
+([#338](https://github.com/kdex-tech/host-manager/issues/338) tracks
+releasing the lock before store I/O).
+
+A subject id containing `:` cannot use self-service revoke (including
+`all`) or mint: the entitlements check refuses such names. Revoke such a
+subject's tokens by token, or rotate the signing key.
 
 Mixed versions: a replica on v0.41.x or earlier does not maintain the
 count, so revocations it serves during a rollout are not counted, and
@@ -392,7 +463,12 @@ token for. It is not a validation rule
   the over-long ones. To retire single keys, revoke them.
 - A revocation entry lasts `RevocationTTL() = max(horizon, maxTTL)` (the
   horizon is 10 years), so it always outlives every token the host mints
-  under the current `maxTTL`.
+  under the current `maxTTL`. It lasts at most **100 years**, whatever
+  `ttl` a revoke asks for, the `exp` a revoked token carries, or `maxTTL`
+  is: a longer lifetime overflowed the revocation count and escaped the
+  per-subject cap ([#261](https://github.com/kdex-tech/host-manager/issues/261)).
+  A token minted for longer than 100 years (on a host with no `maxTTL`)
+  is valid again once its revocation expires; set a `maxTTL`.
 
 An opt-in that also enforces `maxTTL` on existing tokens is not
 implemented; ask on #240 if you need it.
@@ -702,14 +778,18 @@ Until then:
   `devMode` host: `DEPRECATED: devMode enables the Request Sniffer, which is
   deprecated and will be removed in the next minor release
   (kdex-tech/host-manager#335). ...`
-- Every `/-/sniffer/*` response, and the 303 that announces a draft
-  `KDexFunction`, carries `Deprecation: @1797984000` (an RFC 9745 date,
-  2026-12-23T00:00:00Z, when the sniffer was deprecated) and
+- Every `/-/sniffer/*` response, the 303 that announces a draft
+  `KDexFunction`, and the `404` a caller without `functions:create` gets
+  where the sniffer would have answered (the one that carries
+  `X-KDex-Sniffer-Suppressed`), carries `Deprecation: @1797984000` (an RFC
+  9745 date, 2026-12-23T00:00:00Z, when the sniffer was deprecated) and
   `Link: <https://github.com/kdex-tech/host-manager/issues/335>; rel="deprecation"`.
 - The workbench and docs pages carry the same browser security headers as
   every host page (`X-Frame-Options: SAMEORIGIN`,
   `Content-Security-Policy: frame-ancestors 'self'`, `nosniff`,
-  `Referrer-Policy`) (#253).
+  `Referrer-Policy`) (#253). The workbench HTML-escapes every value it
+  shows from the analysed request (its method and path, quotes included),
+  the lint messages and the spec fragment.
 
 ## Contributing
 // TODO(user): Add detailed information on how you would like others to contribute to this project

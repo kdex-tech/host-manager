@@ -91,12 +91,9 @@ type revocationPair struct {
 // 8-byte times and the self flag's byte.
 const revocationPairBytes = sha256.Size + 8 + 8 + 1
 
-// legacyRevocationPairBytes is a pair's size in the unversioned format the
-// first counter release wrote, which had no self flag.
-const legacyRevocationPairBytes = sha256.Size + 8 + 8
-
-// revocationSetVersion prefixes every value encode writes. ':' is outside
-// the base64 alphabet, so a value without it is the legacy format.
+// revocationSetVersion prefixes every value encode writes, so the next
+// format change can tell its values apart. A value without it is
+// unreadable.
 const revocationSetVersion = "v2:"
 
 // revocationID is a jti's 32 bytes. Every jti is GenerateJTI's sha256 hex;
@@ -138,27 +135,26 @@ func (s revocationSet) encode() string {
 	return revocationSetVersion + base64.RawStdEncoding.EncodeToString(buf)
 }
 
-// decodeRevocationSet reads a counter's value. One that cannot be read
-// counts as empty: the counter bounds storage, and refusing every revoke of
-// the subject over a bad value would be worse than an undercount. A value
-// in the legacy format (no version, no flag) decodes as all revoke-any, so
-// it bounds the set but never refuses the subject anything.
+// decodeRevocationSet reads a counter's value. One that cannot be read,
+// including one without revocationSetVersion, counts as empty: the counter
+// bounds storage, and refusing every revoke of the subject over a bad value
+// would be worse than an undercount.
 func decodeRevocationSet(value string) revocationSet {
-	size := legacyRevocationPairBytes
-	if rest, ok := strings.CutPrefix(value, revocationSetVersion); ok {
-		value, size = rest, revocationPairBytes
-	}
-	buf, err := base64.RawStdEncoding.DecodeString(value)
-	if err != nil || len(buf)%size != 0 {
+	rest, ok := strings.CutPrefix(value, revocationSetVersion)
+	if !ok {
 		return nil
 	}
-	set := make(revocationSet, 0, len(buf)/size)
-	for rec := range slices.Chunk(buf, size) {
+	buf, err := base64.RawStdEncoding.DecodeString(rest)
+	if err != nil || len(buf)%revocationPairBytes != 0 {
+		return nil
+	}
+	set := make(revocationSet, 0, len(buf)/revocationPairBytes)
+	for rec := range slices.Chunk(buf, revocationPairBytes) {
 		var p revocationPair
 		copy(p.id[:], rec)
 		p.at = int64(binary.BigEndian.Uint64(rec[sha256.Size:]))
 		p.exp = int64(binary.BigEndian.Uint64(rec[sha256.Size+8:]))
-		p.self = size == revocationPairBytes && rec[sha256.Size+16] == 1
+		p.self = rec[sha256.Size+16] == 1
 		set = append(set, p)
 	}
 	return set
@@ -215,7 +211,7 @@ func (tm *TokenManager) updateRevocationSet(ctx context.Context, sub string, gue
 	key := revocationCountKey(sub)
 	deadline := guess
 	for range revocationSetAttempts {
-		now := time.Now().UnixNano()
+		now := tm.clock().UnixNano()
 		var stale bool
 		var need int64
 		_, err := tm.revocationCache.Update(ctx, key, func(current string, _ bool) (string, bool) {
@@ -299,7 +295,7 @@ func (tm *TokenManager) revocationCount(ctx context.Context, sub string) (int, e
 	if !found {
 		return 0, nil
 	}
-	return decodeRevocationSet(current).live(time.Now().UnixNano()).selfCount(), nil
+	return decodeRevocationSet(current).live(tm.clock().UnixNano()).selfCount(), nil
 }
 
 // refuseMintAtRevocationCap refuses, with ErrRevocationLimit, a mint for a
@@ -378,7 +374,7 @@ func (tm *TokenManager) compactRevocations(ctx context.Context, sub string, cuto
 	if err != nil || !found {
 		return err
 	}
-	snapshot := decodeRevocationSet(current).live(time.Now().UnixNano())
+	snapshot := decodeRevocationSet(current).live(tm.clock().UnixNano())
 
 	var mu sync.Mutex
 	gone := make(map[[sha256.Size]byte]bool, len(snapshot))

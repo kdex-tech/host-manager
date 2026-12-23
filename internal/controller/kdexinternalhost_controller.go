@@ -883,8 +883,8 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			msg,
 		)
 		// Runs AFTER the SetConditions above so it has the last word on
-		// Degraded specifically -- see setRouteCollisionCondition.
-		r.setRouteCollisionCondition(&internalHost, degradedCauses)
+		// Degraded specifically -- see setDegradedCondition.
+		r.setDegradedCondition(&internalHost, degradedCauses)
 		log.V(1).Info("reconciled; packages image pending")
 		if grantRetry.RequeueAfter > 0 && grantRetry.RequeueAfter < packagesRequeue.RequeueAfter {
 			return grantRetry, nil
@@ -903,8 +903,8 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		"Reconciliation successful",
 	)
 	// Runs AFTER the SetConditions above so it has the last word on Degraded
-	// specifically -- see setRouteCollisionCondition.
-	r.setRouteCollisionCondition(&internalHost, degradedCauses)
+	// specifically -- see setDegradedCondition.
+	r.setDegradedCondition(&internalHost, degradedCauses)
 
 	log.V(1).Info("reconciled")
 
@@ -2287,9 +2287,9 @@ func objectStatusEqual(a, b *kdexv1alpha1.KDexObjectStatus) bool {
 	return equality.Semantic.DeepEqual(ac, bc)
 }
 
-// routeCollisionConditionReason is the Degraded condition's Reason when
-// setRouteCollisionCondition finds a route collision: page-vs-page, or a
-// refused KDexFunction route.
+// routeCollisionConditionReason is the Degraded condition's Reason for a
+// route collision (setDegradedCondition): page-vs-page, or a refused
+// KDexFunction route.
 // ConditionReason has no fixed enum in the CRD schema (see kdex-crds's
 // conditions.go: it is a bare string type checked only against the
 // Kubernetes API convention regex on Reason), so this is a controller-local
@@ -2297,12 +2297,11 @@ func objectStatusEqual(a, b *kdexv1alpha1.KDexObjectStatus) bool {
 // mean a kdex-crds release for a reason string this controller alone emits.
 const routeCollisionConditionReason kdexv1alpha1.ConditionReason = "RouteCollision"
 
-// setRouteCollisionCondition surfaces the HostHandler's most recently
-// detected route collisions (host.RouteCollision -- collected
-// during rebuildMuxSnapshot, see internal/host/host.go and handlers.go) as
-// the KDexInternalHost's Degraded condition, so an operator sees the
-// authoring conflict without having to go find the Error-level host-manager
-// log line (registerIfNew, internal/host/handlers.go).
+// setDegradedCondition is the host's single Degraded computation: causes
+// holds the ones the reconcile found (an empty ingressPath, #187), the
+// HostHandler's route collisions are added first, its unbindable page
+// requirements last (#196), and setDegradedCauses renders them all into one
+// condition. None of them fails the reconcile or blocks Ready.
 //
 // Call this AFTER the caller's own kdexv1alpha1.SetConditions for this
 // reconcile outcome (the packagesRequeue branch or the final success branch
@@ -2310,17 +2309,7 @@ const routeCollisionConditionReason kdexv1alpha1.ConditionReason = "RouteCollisi
 // Progressing/Ready untouched (SetConditions skips any "" status), so this
 // call always has the last word on Degraded specifically without disturbing
 // whichever Ready/Progressing state the caller just set.
-//
-// A collision does not fail the reconcile or block Ready: the host is still
-// up and serving every route except the refused loser's page, so Ready
-// continues to reflect that. Degraded is the independent, additional signal
-// that something needs an operator's attention.
-//
-// It is the host's single Degraded computation: causes holds the ones the
-// reconcile found (an empty ingressPath, #187), route collisions are added
-// first, the HostHandler's unbindable page requirements last (#196), and
-// setDegradedCauses renders them all into one condition.
-func (r *KDexInternalHostReconciler) setRouteCollisionCondition(internalHost *kdexv1alpha1.KDexInternalHost, causes []degradedCause) {
+func (r *KDexInternalHostReconciler) setDegradedCondition(internalHost *kdexv1alpha1.KDexInternalHost, causes []degradedCause) {
 	if collisions := r.HostHandler.RouteCollisions(); len(collisions) > 0 {
 		causes = append([]degradedCause{routeCollisionCause(collisions)}, causes...)
 	}
@@ -2469,7 +2458,7 @@ func setDegradedCauses(conditions *[]metav1.Condition, causes []degradedCause) {
 			conditions,
 			kdexv1alpha1.ConditionStatuses{Degraded: metav1.ConditionFalse},
 			kdexv1alpha1.ConditionReasonReconcileSuccess,
-			"no route collisions or misconfigured backends",
+			"no degraded causes",
 		)
 		return
 	}
@@ -2534,13 +2523,6 @@ func backendLabels(backends []resolvedBackend) []string {
 		labels = append(labels, rb.Kind+"/"+rb.Namespace+"/"+rb.Name)
 	}
 	return labels
-}
-
-// formatRouteCollisions renders collisions as a single Degraded-condition
-// message naming every refused pattern, the route it lost to, and the page or
-// function whose registration was refused.
-func formatRouteCollisions(collisions []host.RouteCollision) string {
-	return routeCollisionCause(collisions).message()
 }
 
 // routeCollisionCause is the RouteCollision cause: one name per collision,

@@ -117,7 +117,10 @@ func TestApitokenOpenAPI_DocumentsTheRevocationContended503(t *testing.T) {
 		t.Fatal("503 documents no JSON body")
 	}
 	reason := content.Schema.Value.Properties["reason"].Value
-	if len(reason.Enum) != 1 || reason.Enum[0] != "revocation_contended" {
-		t.Fatalf("503 reason enum = %v, want [revocation_contended]", reason.Enum)
+	if len(reason.Enum) != 2 || reason.Enum[0] != "revocation_contended" || reason.Enum[1] != "revocation_store_timeout" {
+		t.Fatalf("503 reason enum = %v, want [revocation_contended revocation_store_timeout]", reason.Enum)
+	}
+	if d := *resp.Value.Description; !strings.Contains(d, "revocation_store_timeout") {
+		t.Fatalf("503 description = %q, want revocation_store_timeout", d)
 	}
 }

@@ -116,6 +116,53 @@ func TestCompaction_APanicInTheCompactionGoroutineIsRecovered(t *testing.T) {
 	requireCount(t, tm, "alice", 0)
 }
 
+// A panicking compaction frees its concurrency slot: more subjects than
+// maxConcurrentCompactions compact with a panic, and a subject after them
+// still compacts, rather than waiting forever on a slot a panic leaked.
+func TestCompaction_APanicFreesItsSlot(t *testing.T) {
+	panicking := map[string]bool{}
+	for i := range maxConcurrentCompactions + 1 {
+		panicking[revocationCountKey(fmt.Sprintf("user-%d", i))] = true
+	}
+	var panics atomic.Int32
+	fc := &faultCache{get: func(key string) {
+		if panicking[key] {
+			panics.Add(1)
+			panic("a nil store")
+		}
+	}}
+	tm := capBackends["memory"](t)
+	last := fmt.Sprintf("user-%d", maxConcurrentCompactions+1)
+	fillRevocations(t, tm, last, 1)
+	tm.now = func() time.Time { return time.Now().Add(revocationSkewMargin + time.Second) }
+	fc.Cache = tm.revocationCache
+	tm.revocationCache = fc
+
+	for i := range maxConcurrentCompactions + 1 {
+		require.NoError(t, tm.RevokeSubject(t.Context(), fmt.Sprintf("user-%d", i), 0))
+	}
+	waitForCompactions(t, tm)
+	require.Equal(t, int32(maxConcurrentCompactions+1), panics.Load(), "every one of them panicked")
+
+	require.NoError(t, tm.RevokeSubject(t.Context(), last, 0))
+	waitForCompactions(t, tm)
+	time.Sleep(5 * time.Millisecond)
+	requireCount(t, tm, last, 0)
+}
+
+// waitForCompactions is WaitForCompactions that fails the test, rather than
+// hang it, when a compaction never ends.
+func waitForCompactions(t *testing.T, tm *TokenManager) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { tm.WaitForCompactions(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a compaction never ended: a slot leaked")
+	}
+}
+
 // A failed entry Update leaves the other entries compacted, and the counter
 // keeps the failed pair.
 func TestCompaction_APartialFailureKeepsTheFailedPairs(t *testing.T) {

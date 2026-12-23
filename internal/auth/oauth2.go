@@ -813,30 +813,35 @@ func (o *OAuth2) writeResourcePATResponse(ctx context.Context, w http.ResponseWr
 	return true, nil
 }
 
-// writeResourcePATRefusal answers a resource-PAT mint that err refuses, and
-// reports whether it wrote: the subject at its revocation cap (429
-// revocation_limit, #261) or the key inside a fresh revocation's skew
-// margin (503 revocation_settling with Retry-After, #250). Any other err,
-// nil included, is left to the caller. Both the pre-redemption check
+// writeResourcePATRefusal answers a resource-PAT mint that err refuses
+// (apitoken.ClassifyRefusal), and reports whether it wrote: the subject at
+// its revocation cap (429 revocation_limit, no Retry-After, #261), the key
+// inside a fresh revocation's skew margin (503 revocation_settling with
+// Retry-After, #250), or the revocation store past
+// apitoken.RevocationStoreTimeout (503 revocation_store_timeout,
+// Retry-After 1). Each reason is an extension code (RFC 6749 8.5), the same
+// reason /-/apitokens/mint answers. Any other err, nil included, is left to
+// the caller. Both the pre-redemption check
 // (refuseResourcePATBeforeRedemption) and the mint answer through it.
 func writeResourcePATRefusal(w http.ResponseWriter, err error) bool {
-	if errors.Is(err, apitoken.ErrRevocationLimit) {
-		// No Retry-After: the cap frees up only as revocations expire or
-		// the subject is revoked with all, not on a retry (#261).
-		writeOAuthError(w, http.StatusTooManyRequests, errCodeRevocationLimit,
-			"the subject holds as many per-key API token revocations as this host keeps")
-		return true
+	refusal, ok := apitoken.ClassifyRefusal(err)
+	if !ok {
+		return false
 	}
-	if settling := (*apitoken.RevocationSettlingError)(nil); errors.As(err, &settling) {
-		// The resource PAT's key was revoked moments ago, and a PAT minted
-		// now would be revoked with it: retryable once the revocation's
-		// skew margin has passed (#250).
-		w.Header().Set("Retry-After", strconv.Itoa(settling.RetryAfterSeconds()))
-		writeOAuthError(w, http.StatusServiceUnavailable, errCodeRevocationSettling,
-			"the API token's key was revoked moments ago; retry after Retry-After")
-		return true
+	if refusal.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(refusal.RetryAfter))
 	}
-	return false
+	writeOAuthError(w, refusal.Status, refusal.Reason, resourcePATRefusalDescriptions[refusal.Reason])
+	return true
+}
+
+// resourcePATRefusalDescriptions are the error_description of each
+// writeResourcePATRefusal reason.
+var resourcePATRefusalDescriptions = map[string]string{
+	apitoken.ReasonRevocationLimit:        "the subject holds as many per-key API token revocations as this host keeps",
+	apitoken.ReasonRevocationSettling:     "the API token's key was revoked moments ago; retry after Retry-After",
+	apitoken.ReasonRevocationContended:    "the subject's API token revocations kept changing; retry after Retry-After",
+	apitoken.ReasonRevocationStoreTimeout: "the API token revocation store did not answer in time; retry after Retry-After",
 }
 
 // TokenResponse represents the OAuth2 token response.

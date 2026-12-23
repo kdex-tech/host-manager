@@ -80,7 +80,7 @@ func parentPageProblem(
 // setParentPageDegraded marks a served page Degraded for a parentPageRef
 // problem. It sets only Degraded, so it must run after the reconcile's final
 // SetConditions: the page stays Ready, as a host with a route collision does
-// (see setRouteCollisionCondition). Ready=False would drop the page from the
+// (see setDegradedCondition). Ready=False would drop the page from the
 // page store and stop serving a route that works.
 func setParentPageDegraded(page *kdexv1alpha1.KDexPage, reason kdexv1alpha1.ConditionReason, msg string) {
 	if reason == "" {

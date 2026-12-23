@@ -25,8 +25,8 @@ import (
 // revokeTTLDescription is the OpenAPI description of RevokeRequest.TTL. The
 // revocation lifetime is built from apitoken.RevocationHorizon so the document
 // cannot drift from the constant.
-var revokeTTLDescription = fmt.Sprintf("Go duration that can lengthen a metadata revocation beyond its lifetime, max(%d years, the host's max_ttl); it never shortens one, and an unusable value is ignored. A revocation revokes the tokens issued up to it, so a key re-minted afterwards under the same name is valid.",
-	apitoken.RevocationHorizon/(365*24*time.Hour))
+var revokeTTLDescription = fmt.Sprintf("Go duration that can lengthen a metadata revocation beyond its lifetime, max(%d years, the host's max_ttl), up to %d years; it never shortens one, and an unusable value is ignored. A revocation revokes the tokens issued up to it, so a key re-minted afterwards under the same name is valid.",
+	apitoken.RevocationHorizon/(365*24*time.Hour), apitoken.MaxRevocationLifetime/(365*24*time.Hour))
 
 // maxAPITokenRequestBytes caps API-token request bodies (mint, verify,
 // revoke). These payloads are short metadata-only documents.
@@ -43,6 +43,9 @@ const (
 	// re-resolves THAT subject's roles on every request, so this is
 	// impersonation, not a lesser key-management right.
 	apitokenVerbImpersonate = "impersonate"
+	// apitokenVerbRevoke revokes the caller's own tokens. A self-service
+	// revoke spends the subject's revocation cap, so it is not free (#261).
+	apitokenVerbRevoke = "revoke"
 	// apitokenVerbRevokeAny revokes another subject's tokens.
 	apitokenVerbRevokeAny = "revoke-any"
 )
@@ -52,14 +55,12 @@ const (
 // exact name, so no `all` verb or wildcard apitokens grant implies it, and it
 // covers an open-ended, changing set of subjects that no instance grant
 // (apitokens:<sub>:impersonate) can name. Which subjects is decided per mint
-// by the target's provisionedByClaim, a claim only host-manager reads, so
-// its name is fixed: the site's Lookup returns it, holding the provisioning
-// client's id, for as long as the subject still belongs to that client.
+// by the target's auth.ProvisionedByClaim, a claim only host-manager reads,
+// and only from the authority lookup (the first http lookup), so its name is
+// fixed: the site's Lookup returns it, holding the provisioning client's id,
+// for as long as the subject still belongs to that client.
 // See kdex-tech/host-manager#237.
-const (
-	provisionedMintScope = "apitokens_impersonate_provisioned"
-	provisionedByClaim   = "provisioned_by"
-)
+const provisionedMintScope = "apitokens_impersonate_provisioned"
 
 type MintRequest struct {
 	// Action is the action of the tokens to mint (metadata-based revocation).
@@ -100,8 +101,9 @@ type RevokeRequest struct {
 	// Sub is the subject of the tokens to revoke (metadata-based revocation).
 	Sub string `json:"sub"`
 	// TTL lengthens a metadata revocation beyond its lifetime,
-	// max(apitoken.RevocationHorizon, maxTTL) (TokenManager.RevocationTTL);
-	// it can never shorten one. An unusable value is ignored.
+	// max(apitoken.RevocationHorizon, maxTTL) (TokenManager.RevocationTTL),
+	// up to apitoken.MaxRevocationLifetime; it can never shorten one. An
+	// unusable value is ignored.
 	TTL string `json:"ttl"`
 	// Token is the full signed token to revoke.
 	Token string `json:"token"`
@@ -114,8 +116,8 @@ type RevokeResponse struct {
 }
 
 // apitokenRevokeHandler handles token revocation requests.
-// It allows users to revoke their own tokens, and callers holding
-// apitokens:<target>:revoke-any to revoke another subject's tokens.
+// A caller holding apitokens:<self>:revoke revokes its own tokens, and one
+// holding apitokens:<target>:revoke-any another subject's.
 func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Request) {
 	log := logf.FromContext(r.Context())
 
@@ -155,6 +157,11 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// The store work below runs under hh.mu.RLock, so it is bounded: a hung
+	// store fails this request (revocation_store_timeout), not the host.
+	storeCtx, cancel := context.WithTimeout(r.Context(), apitoken.RevocationStoreTimeout)
+	defer cancel()
+
 	targetSub := ""
 	if req.All {
 		// An aud would read as "this audience only", which all is not.
@@ -169,7 +176,12 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		// audience it was minted for — the token is being inspected,
 		// not used for authentication on the current request. Skip the
 		// audience check by passing "". See kdex-tech/host-manager#69.
-		data, err := hh.authConfig.TokenManager.ValidateToken(r.Context(), req.Token, "")
+		data, err := hh.authConfig.TokenManager.ValidateToken(storeCtx, req.Token, "")
+		if errors.Is(err, context.DeadlineExceeded) {
+			log.Info("revoke refused: the revocation store timed out", "subject", requestingSub)
+			writeRevocationRefusal(w, err)
+			return
+		}
 		if err != nil {
 			log.Error(err, "Invalid token provided for revocation")
 			http.Error(w, "Invalid token", http.StatusBadRequest)
@@ -184,47 +196,8 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if targetSub != requestingSub {
-		// Keyed on the TARGET subject. It was keyed on requestingSub, so a
-		// grant scoped to the caller's own name -- or the blanket
-		// self-service revoke grant -- revoked anyone's tokens.
-		requirement := kdexv1alpha1.SecurityRequirement{
-			"bearer": []string{"apitokens:" + apitokenVerbRevokeAny},
-		}
-
-		authorized, err := hh.authChecker.CheckAccess(
-			r.Context(),
-			"apitokens",
-			targetSub,
-			[]kdexv1alpha1.SecurityRequirement{requirement},
-			apitokenVerbRevokeAny,
-		)
-		if err != nil || !authorized {
-			// The V(1) is right for the POLICY case: an under-entitled
-			// caller is expected traffic, not a fault (#181). It is wrong
-			// for the ERROR case -- a checker outage at an auth gate would
-			// otherwise leave no V(0) trace and render silently as a policy
-			// 403. Same split the function proxy makes.
-			if err != nil {
-				log.Error(err, "revoke authorization check failed",
-					"subject", requestingSub, "target", targetSub)
-			} else {
-				log.V(1).Info("revoke denied: caller may not revoke for another subject",
-					"subject", requestingSub, "target", targetSub)
-			}
-			// Derived once, on the denial path only. This gate runs through
-			// CheckAccess, which parses its own copy internally, so there is
-			// nothing in scope to hand Classify.
-			denial.Write(w, r, denial.Opts{
-				Outcome: denial.Classify(
-					r.Context(), hh.authChecker,
-					hh.authChecker.GetParsedEntitlements(r.Context()),
-					"apitokens", targetSub, apitokenVerbRevokeAny),
-				// Locked: hh.mu.RLock is held from above.
-				Issuer: hh.issuerAddressLocked(),
-			})
-			return
-		}
+	if !hh.authorizeRevokeLocked(w, r, log, ac, requestingSub, targetSub) {
+		return
 	}
 
 	if refusal := hh.revokeMetadataRefusalLocked(req, targetSub == requestingSub); refusal != nil {
@@ -241,17 +214,15 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 	if targetSub != requestingSub {
 		opts = append(opts, apitoken.RevokeAny())
 	}
-	err = hh.revokeLocked(r.Context(), log, req, opts)
-	if errors.Is(err, apitoken.ErrRevocationLimit) {
-		log.V(1).Info("revoke refused: the subject is at its revocation cap",
-			"subject", requestingSub, "target", targetSub, "cap", apitoken.RevocationCap)
-		writeRevocationLimit(w)
-		return
-	}
-	if errors.Is(err, apitoken.ErrRevocationContended) {
-		log.Info("revoke refused: the subject's revocation count stayed contended",
-			"subject", requestingSub, "target", targetSub)
-		writeRevocationContended(w)
+	err = hh.revokeLocked(storeCtx, log, req, opts)
+	if refusal, refused := writeRevocationRefusal(w, err); refused {
+		// The cap is policy, expected traffic (#181); the 503s are not.
+		l := log
+		if refusal.Reason == apitoken.ReasonRevocationLimit {
+			l = log.V(1)
+		}
+		l.Info("revoke refused", "subject", requestingSub, "target", targetSub,
+			"reason", refusal.Reason, "cap", apitoken.RevocationCap)
 		return
 	}
 	if err != nil {
@@ -270,6 +241,72 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
 		return
 	}
+}
+
+// authorizeRevokeLocked decides whether the caller (requestingSub, ac) may
+// revoke targetSub's tokens, and writes the refusal when it may not. Every
+// form takes an entitlement for the TARGET subject: revoke for the caller's
+// own keys, revoke-any for another subject's. A self-service revoke spends
+// the subject's revocation cap (#261), so a credential of the subject that
+// may not revoke (an OAuth token consented only openid, a narrow client
+// token) cannot lock the subject out of minting. Caller holds hh.mu.RLock.
+func (hh *HostHandler) authorizeRevokeLocked(w http.ResponseWriter, r *http.Request, log logr.Logger, ac auth.AuthContext, requestingSub, targetSub string) bool {
+	// Keyed on the TARGET subject. It was keyed on requestingSub, so a
+	// grant scoped to the caller's own name -- or the blanket self-service
+	// revoke grant -- revoked anyone's tokens.
+	verb := apitokenVerbRevoke
+	if targetSub != requestingSub {
+		verb = apitokenVerbRevokeAny
+	}
+	requirement := kdexv1alpha1.SecurityRequirement{
+		"bearer": []string{"apitokens:" + verb},
+	}
+	authorized, err := hh.authChecker.CheckAccess(
+		r.Context(),
+		"apitokens",
+		targetSub,
+		[]kdexv1alpha1.SecurityRequirement{requirement},
+		verb,
+	)
+	if err != nil || !authorized {
+		// The V(1) is right for the POLICY case: an under-entitled
+		// caller is expected traffic, not a fault (#181). It is wrong
+		// for the ERROR case -- a checker outage at an auth gate would
+		// otherwise leave no V(0) trace and render silently as a policy
+		// 403. Same split the function proxy makes.
+		if err != nil {
+			log.Error(err, "revoke authorization check failed",
+				"subject", requestingSub, "target", targetSub, "verb", verb)
+		} else {
+			log.V(1).Info("revoke denied: caller lacks the entitlement",
+				"subject", requestingSub, "target", targetSub, "verb", verb)
+		}
+		// Derived once, on the denial path only. This gate runs through
+		// CheckAccess, which parses its own copy internally, so there is
+		// nothing in scope to hand Classify.
+		denial.Write(w, r, denial.Opts{
+			Outcome: denial.Classify(
+				r.Context(), hh.authChecker,
+				hh.authChecker.GetParsedEntitlements(r.Context()),
+				"apitokens", targetSub, verb),
+			// Locked: the caller holds hh.mu.RLock.
+			Issuer: hh.issuerAddressLocked(),
+		})
+		return false
+	}
+
+	// A user host JWT whose OAuth scope withholds a family a PAT carries
+	// may not mint one, so it may not spend the mint headroom either: the
+	// self-service revoke is refused exactly as the mint is (#334, #261).
+	if targetSub == requestingSub {
+		if withheld, refused := auth.PATMintWithheldScope(ac); refused {
+			log.V(1).Info("revoke refused: the caller's OAuth scope withholds a family an API token carries",
+				"subject", requestingSub, "withheld", withheld)
+			denial.Write(w, r, denial.Opts{Outcome: denial.InsufficientScope, Issuer: hh.issuerAddressLocked()})
+			return false
+		}
+	}
+	return true
 }
 
 // revokeLocked writes the revocation req asks for: of its token, of its
@@ -326,7 +363,7 @@ const (
 //   - The target must not itself name a client, or the token would carry that
 //     client's KDexRoleBindings: the PAT paths resolve roles by sub, and the
 //     mint records a sub naming a client as a Client (#243, #255).
-//   - Ownership is the target's provisionedByClaim, resolved live so that
+//   - Ownership is the target's auth.ProvisionedByClaim, resolved live so that
 //     claiming the account ends the client's right on the next mint.
 //
 // Callers must not hold hh.mu: it is taken here only to read the checker and
@@ -352,7 +389,7 @@ func (hh *HostHandler) checkProvisioned(ctx context.Context, ac auth.AuthContext
 			"client", caller, "subject", target)
 		return provisionedUnknown
 	}
-	if provisionedBy, _ := claims[provisionedByClaim].(string); provisionedBy == caller {
+	if provisionedBy, _ := claims[auth.ProvisionedByClaim].(string); provisionedBy == caller {
 		return provisionedByCaller
 	}
 	return notProvisioned
@@ -533,13 +570,23 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// The store work below runs under hh.mu.RLock, so it is bounded: a hung
+	// store fails this request (revocation_store_timeout), not the host.
+	storeCtx, cancel := context.WithTimeout(r.Context(), apitoken.RevocationStoreTimeout)
+	defer cancel()
+
 	// A subject revoked on this host (revoke with all) cannot mint itself a
 	// key with a credential that authenticated before the revocation: a live
 	// session would otherwise outlast the cutoff and hand its keys to a
 	// re-signup. Minting for another subject is that principal's own act and
 	// is decided above. kdex-tech/host-manager#257.
 	if subject == requestingSub {
-		if refused, status := hh.mintFromRevokedCredential(r.Context(), ac); refused {
+		if refused, status := hh.mintFromRevokedCredential(storeCtx, ac); refused {
+			if errors.Is(storeCtx.Err(), context.DeadlineExceeded) {
+				log.Info("mint refused: the revocation store timed out", "subject", subject)
+				writeRevocationRefusal(w, storeCtx.Err())
+				return
+			}
 			log.V(1).Info("mint refused: the subject was revoked after this credential authenticated", "subject", subject)
 			http.Error(w, http.StatusText(status), status)
 			return
@@ -597,7 +644,7 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	token, expires, err := hh.authConfig.TokenManager.MintStatelessKeyExpiring(r.Context(), audience, subject, kind, req.Action, req.Scope, ttl)
+	token, expires, err := hh.authConfig.TokenManager.MintStatelessKeyExpiring(storeCtx, audience, subject, kind, req.Action, req.Scope, ttl)
 	if writeMintRefusal(w, log, err, requestingSub, subject) {
 		return
 	}
@@ -636,28 +683,28 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 
 // writeMintRefusal answers a mint the TokenManager refused for a reason the
 // caller can act on, and reports whether it did: a ttl above the host
-// maximum (400), the subject at its revocation cap (429 revocation_limit,
-// #261), or the key's revocation inside its skew margin (503
-// revocation_settling with a Retry-After, #250). Its log lines carry the
-// caller (subject) and the token's subject (target).
+// maximum (400), or a revocation refusal (writeRevocationRefusal: the cap's
+// 429, the settling, contended and store-timeout 503s). Its log lines carry
+// the caller (subject) and the token's subject (target).
 func writeMintRefusal(w http.ResponseWriter, log logr.Logger, err error, subject, target string) bool {
-	var settling *apitoken.RevocationSettlingError
-	switch {
-	case errors.Is(err, apitoken.ErrTTLExceedsMax):
+	if errors.Is(err, apitoken.ErrTTLExceedsMax) {
 		log.V(1).Info("mint refused: ttl above the host maximum",
 			"subject", subject, "target", target, "error", err.Error())
 		http.Error(w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, apitoken.ErrRevocationLimit):
-		log.V(1).Info("mint refused: the subject is at its revocation cap",
-			"subject", subject, "target", target, "cap", apitoken.RevocationCap)
-		writeRevocationLimit(w)
-	case errors.As(err, &settling):
-		log.V(1).Info("mint refused: the key's revocation is inside its skew margin",
-			"subject", subject, "target", target, "retryAfter", settling.RetryAfter.String())
-		writeRevocationSettling(w, settling)
-	default:
+		return true
+	}
+	refusal, refused := writeRevocationRefusal(w, err)
+	if !refused {
 		return false
 	}
+	// The cap and the margin are policy, expected traffic (#181); a
+	// store timeout is not.
+	l := log.V(1)
+	if refusal.Reason == apitoken.ReasonRevocationStoreTimeout {
+		l = log
+	}
+	l.Info("mint refused", "subject", subject, "target", target,
+		"reason", refusal.Reason, "retryAfter", refusal.RetryAfter, "cap", apitoken.RevocationCap)
 	return true
 }
 
@@ -937,7 +984,7 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 								Ref: ko.RespRefInternalServerError,
 							}),
 							openapi.WithStatus(503, revocationSettlingResponse(
-								"Retry after Retry-After (seconds). A re-mint of a key (the same aud, sub and act) inside the 2 s skew margin of its fresh per-key revocation is refused with this JSON body and reason revocation_settling: the token would be revoked on arrival (#250). The other 503s are plain text: the Lookup that attributes a provisioned subject, or the revocation store, could not be read.")),
+								"Retry after Retry-After (seconds). A re-mint of a key (the same aud, sub and act) inside the 2 s skew margin of its fresh per-key revocation is refused with this JSON body and reason revocation_settling: the token would be revoked on arrival (#250). A revocation store that does not answer within 5 s is refused with reason revocation_store_timeout and Retry-After 1; nothing was minted. The other 503s are plain text: the Lookup that attributes a provisioned subject, or the revocation store, could not be read.")),
 						),
 						// Alternatives: mint for yourself, impersonate to mint
 						// for another subject, or mint as a client for a
@@ -1109,7 +1156,7 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 								Ref: ko.RespRefInternalServerError,
 							}),
 							openapi.WithStatus(503, revocationContendedResponse(
-								"Retry after Retry-After (1 second). A per-key revoke (metadata or token form, self-service or revoke-any) whose update of the subject's revocation count kept losing to concurrent revokes of the same subject is refused with this JSON body and reason revocation_contended; nothing was revoked.")),
+								"Retry after Retry-After (1 second). A per-key revoke (metadata or token form, self-service or revoke-any) whose update of the subject's revocation count kept losing to concurrent revokes of the same subject is refused with this JSON body and reason revocation_contended; nothing was revoked. A revocation store that does not answer within 5 s is refused with reason revocation_store_timeout; nothing was revoked.")),
 						),
 						// Alternatives: revoke your own tokens, or
 						// revoke-any for another subject's.

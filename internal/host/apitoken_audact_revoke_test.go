@@ -131,13 +131,15 @@ func TestApitokenRevoke_Issue260CrossSubjectCollisionIsRefused(t *testing.T) {
 	}
 }
 
-// The residual Ray accepted: with routing domains h and h:8443, the
+// The residual Ray accepted (#260): with routing domains h and h:8443, the
 // allowlisted auds "https://h" and "https://h:8443" differ by a ':' suffix,
 // so (https://h, "8443:x", ACT) and (https://h:8443, "x", ACT) both hash
-// "https://h:8443:x:ACT". A subject named "8443:x" can therefore revoke
-// subject x's key on https://h:8443 by a self-service metadata revoke. This
-// test records that the collision is reachable; it is documented, not
-// engineered around.
+// "https://h:8443:x:ACT". It took a subject named "8443:x" revoking by
+// self-service metadata. Since the self-service revoke takes
+// apitokens:<sub>:revoke (#261), it is no longer reachable here: the
+// entitlement check refuses every subject whose name holds a ':', as it
+// already refused that subject's mint. This test records both halves; if
+// the revoke ever succeeds again, update the README and this test.
 func TestApitokenRevoke_PortQualifiedDomainResidualCollision(t *testing.T) {
 	hh, tm := audActHost(t, "h", "h:8443")
 	rr := mintReqAs(t, hh, "x", selfServiceGrant, MintRequest{Audience: "https://h:8443", Sub: "x", Action: "ACT"})
@@ -147,10 +149,12 @@ func TestApitokenRevoke_PortQualifiedDomainResidualCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	expectStatus(t, mintReqAs(t, hh, "8443:x", selfServiceGrant,
+		MintRequest{Audience: "https://h", Sub: "8443:x", Action: "ACT"}), http.StatusForbidden)
 	expectStatus(t, revokeAs(t, hh, "8443:x", selfServiceGrant,
-		RevokeRequest{Audience: "https://h", Sub: "8443:x", Action: "ACT"}), http.StatusOK)
-	if _, err := tm.ValidateToken(t.Context(), resp.Token, "https://h:8443"); err == nil {
-		t.Fatal("the residual collision no longer reaches: update the README and this test")
+		RevokeRequest{Audience: "https://h", Sub: "8443:x", Action: "ACT"}), http.StatusForbidden)
+	if _, err := tm.ValidateToken(t.Context(), resp.Token, "https://h:8443"); err != nil {
+		t.Fatalf("the residual collision revoked x's key: %v", err)
 	}
 }
 

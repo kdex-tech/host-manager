@@ -46,7 +46,9 @@ func (e *RevocationSettlingError) RetryAfterSeconds() int {
 // refuseMint runs the store checks every mint takes, concurrently (valkey-go
 // pipelines them into about one round trip): the subject's revocation cap
 // (refuseMintAtRevocationCap) and the key's skew margin
-// (refuseMintInsideRevocationMargin), for a mint at `at` of jti.
+// (refuseMintInsideRevocationMargin), for a mint at `at` of jti. When both
+// refuse, the joined error carries both; ClassifyRefusal answers the cap,
+// which every caller maps through it.
 func (tm *TokenManager) refuseMint(ctx context.Context, sub, jti string, at time.Time) error {
 	var capErr, settlingErr error
 	var wg sync.WaitGroup

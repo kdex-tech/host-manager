@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	entitlements "github.com/kdex-tech/entitlements/go"
 	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
@@ -165,7 +166,8 @@ func TestHostHandler_ApitokenRevokeHandler_AuthorizedOwner(t *testing.T) {
 	c := cm.GetCache("revocation", cache.CacheOptions{})
 	tm, _ := apitoken.NewTokenManager("issuer", apitoken.GenerateDevmodeKeyPair(), c)
 	hh := &HostHandler{
-		authConfig: &auth.Config{TokenManager: tm},
+		authConfig:  &auth.Config{TokenManager: tm},
+		authChecker: auth.NewAuthorizationChecker(nil, logr.Discard()),
 	}
 
 	// Token for 'test-user'
@@ -175,8 +177,9 @@ func TestHostHandler_ApitokenRevokeHandler_AuthorizedOwner(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/-/apitokens/revoke", bytes.NewBuffer(reqBody))
 	rr := httptest.NewRecorder()
 
-	// AuthContext for 'test-user'
-	ac := auth.AuthContext{"sub": "test-user"}
+	// AuthContext for 'test-user', holding the self-service revoke grant
+	// a self revoke takes (#261).
+	ac := auth.AuthContext{"sub": "test-user", "entitlements": []any{"apitokens::revoke"}}
 	req = req.WithContext(auth.SetAuthContext(req.Context(), ac))
 
 	hh.apitokenRevokeHandler(rr, req)
@@ -221,7 +224,8 @@ func TestHostHandler_ApitokenRevokeHandler_SuccessToken(t *testing.T) {
 	c := cm.GetCache("revocation", cache.CacheOptions{})
 	tm, _ := apitoken.NewTokenManager("issuer", apitoken.GenerateDevmodeKeyPair(), c)
 	hh := &HostHandler{
-		authConfig: &auth.Config{TokenManager: tm},
+		authConfig:  &auth.Config{TokenManager: tm},
+		authChecker: auth.NewAuthorizationChecker(nil, logr.Discard()),
 	}
 
 	// Token for 'test-user'
@@ -231,8 +235,9 @@ func TestHostHandler_ApitokenRevokeHandler_SuccessToken(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/-/apitokens/revoke", bytes.NewBuffer(reqBody))
 	rr := httptest.NewRecorder()
 
-	// AuthContext for 'test-user'
-	ac := auth.AuthContext{"sub": "test-user"}
+	// AuthContext for 'test-user', holding the self-service revoke grant
+	// a self revoke takes (#261).
+	ac := auth.AuthContext{"sub": "test-user", "entitlements": []any{"apitokens::revoke"}}
 	req = req.WithContext(auth.SetAuthContext(req.Context(), ac))
 
 	hh.apitokenRevokeHandler(rr, req)
@@ -254,9 +259,10 @@ func TestHostHandler_ApitokenRevokeHandler_SuccessMetadata(t *testing.T) {
 	c := cm.GetCache("revocation", cache.CacheOptions{})
 	tm, _ := apitoken.NewTokenManager("issuer", apitoken.GenerateDevmodeKeyPair(), c)
 	hh := &HostHandler{
-		authConfig: &auth.Config{TokenManager: tm},
-		host:       &kdexv1alpha1.KDexHostSpec{Routing: kdexv1alpha1.Routing{Domains: []string{crossSubjectDomain}}},
-		scheme:     schemeHTTPS,
+		authConfig:  &auth.Config{TokenManager: tm},
+		authChecker: auth.NewAuthorizationChecker(nil, logr.Discard()),
+		host:        &kdexv1alpha1.KDexHostSpec{Routing: kdexv1alpha1.Routing{Domains: []string{crossSubjectDomain}}},
+		scheme:      schemeHTTPS,
 	}
 
 	// Token for 'test-user'
@@ -272,8 +278,9 @@ func TestHostHandler_ApitokenRevokeHandler_SuccessMetadata(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/-/apitokens/revoke", bytes.NewBuffer(reqBody))
 	rr := httptest.NewRecorder()
 
-	// AuthContext for 'test-user'
-	ac := auth.AuthContext{"sub": "test-user"}
+	// AuthContext for 'test-user', holding the self-service revoke grant
+	// (#261).
+	ac := auth.AuthContext{"sub": "test-user", "entitlements": []any{"apitokens::revoke"}}
 	req = req.WithContext(auth.SetAuthContext(req.Context(), ac))
 
 	hh.apitokenRevokeHandler(rr, req)

@@ -1,6 +1,8 @@
 package apitoken
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"testing"
 	"time"
 
@@ -20,11 +22,14 @@ func TestDecodeRevocationSet_UnreadableValuesAreEmpty(t *testing.T) {
 		newRevocationPair(GenerateJTI(capAud, "alice", "a"), now, now.Add(time.Hour), true),
 		newRevocationPair(GenerateJTI(capAud, "alice", "b"), now, now.Add(time.Hour), false),
 	}.encode()
-	legacy := encodeLegacyRevocationSet([]string{GenerateJTI(capAud, "alice", "a")}, now, now.Add(time.Hour))
+	// An unversioned value (no revocationSetVersion) is unreadable too: the
+	// unversioned format was never released.
+	unversioned := base64.RawStdEncoding.EncodeToString(make([]byte, 2*(sha256.Size+8+8)))
 
 	for name, value := range map[string]string{
 		"truncated":                valid[:len(valid)-3],
-		"truncated legacy":         legacy[:len(legacy)-3],
+		"unversioned":              unversioned,
+		"unversioned v2 payload":   valid[len(revocationSetVersion):],
 		"garbage":                  "!!! not base64 at all \x00\xff",
 		"garbage after the prefix": revocationSetVersion + "@@@@",
 		"bare prefix":              revocationSetVersion,

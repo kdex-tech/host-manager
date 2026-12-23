@@ -17,9 +17,11 @@ import (
 )
 
 // kdex-tech/host-manager#261 (c): a subject holds at most RevocationCap
-// per-key revocation entries. The count is kept in one counter key per
-// subject, a set of (jti, revokedAt, expiry) the revoke paths maintain
-// through the cache's atomic Update.
+// self-service per-key revocation entries. The count is kept in one counter
+// key per subject: revocationSetVersion ("v2:"), then a set of (jti,
+// revokedAt, expiry, self flag) the revoke paths maintain through the
+// cache's atomic Update. Only self pairs count; revoke-any pairs are
+// recorded for compaction.
 
 const capAud = "https://host.example"
 

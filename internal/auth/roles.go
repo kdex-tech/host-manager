@@ -290,12 +290,13 @@ func (rp *scopeProvider) ResolveClaims(subject string) jwt.MapClaims {
 	}
 	var merged jwt.MapClaims
 	var setBy map[string]int
+	authority := rp.authorityLookup()
 	for i, lookup := range rp.lookups {
 		claims, err := lookup.ResolveClaims(subject)
 		if err != nil || len(claims) == 0 {
 			continue
 		}
-		merged, setBy = rp.mergeClaims(merged, setBy, i, claims)
+		merged, setBy = rp.mergeClaims(merged, setBy, i, authority, claims)
 	}
 	// Diagnostic: the merged backend claims the wired
 	// lookup(s) resolved for this subject on the token-bridge path, before they
@@ -315,6 +316,7 @@ func (rp *scopeProvider) ResolveClaimsWithError(subject string) (jwt.MapClaims, 
 	}
 	var merged jwt.MapClaims
 	var setBy map[string]int
+	authority := rp.authorityLookup()
 	for i, lookup := range rp.lookups {
 		claims, err := lookup.ResolveClaims(subject)
 		if err != nil {
@@ -323,21 +325,45 @@ func (rp *scopeProvider) ResolveClaimsWithError(subject string) (jwt.MapClaims, 
 		if len(claims) == 0 {
 			continue
 		}
-		merged, setBy = rp.mergeClaims(merged, setBy, i, claims)
+		merged, setBy = rp.mergeClaims(merged, setBy, i, authority, claims)
 	}
 	return merged, nil
+}
+
+// ProvisionedByClaim names the client that provisioned a subject: a client
+// holding the provisioned-mint scope may mint API tokens for the subjects
+// it names it in (#237). Only host-manager reads it, and only from the
+// authority lookup (authorityLookup).
+const ProvisionedByClaim = "provisioned_by"
+
+// authorityClaims are the backend claims host-manager reads to authorize
+// something. Each is honoured only from the authority lookup, never merged
+// from another: there, a lookup that omits one is authoritative, and a
+// later lookup (another tenant's, a stale mirror) that still answers it
+// must not resurrect it (#235, #237).
+var authorityClaims = []string{ProvisionedByClaim}
+
+// authorityLookup is the index of the first http lookup in the chain, the
+// one that vouches for a password by name order (#235), or -1 when none is
+// wired.
+func (rp *scopeProvider) authorityLookup() int {
+	return slices.IndexFunc(rp.lookups, func(l Lookup) bool { return l.Type() == HTTP })
 }
 
 // mergeClaims adds the claims lookup i answered to merged, first writer
 // wins per key (setBy records which lookup set each key). A later lookup
 // answering a key already set with a different value is a collision: it is
-// dropped and logged (logClaimCollision). Both resolve loops share it.
-func (rp *scopeProvider) mergeClaims(merged jwt.MapClaims, setBy map[string]int, i int, claims jwt.MapClaims) (jwt.MapClaims, map[string]int) {
+// dropped and logged (logClaimCollision). An authorityClaims key is taken
+// from lookup authority only. Both resolve loops share it.
+func (rp *scopeProvider) mergeClaims(merged jwt.MapClaims, setBy map[string]int, i, authority int, claims jwt.MapClaims) (jwt.MapClaims, map[string]int) {
 	if merged == nil {
 		merged = jwt.MapClaims{}
 		setBy = map[string]int{}
 	}
 	for k, v := range claims {
+		if i != authority && slices.Contains(authorityClaims, k) {
+			continue
+		}
 		if kept, exists := merged[k]; exists {
 			if !reflect.DeepEqual(kept, v) {
 				rp.logClaimCollision(k, setBy[k], i)

@@ -2,8 +2,10 @@ package host
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/kdex-tech/host-manager/internal/auth"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,4 +42,29 @@ func TestSnifferDeprecationHeaders_Inspect(t *testing.T) {
 	missing := compressGet(t, hh, "/-/sniffer/inspect/no-such-id", nil)
 	require.Equal(t, http.StatusNotFound, missing.Code)
 	requireSnifferDeprecationHeaders(t, missing.Header())
+}
+
+// The 404 a caller without functions:create gets where the sniffer would
+// have answered names the suppressed sniffer (X-KDex-Sniffer-Suppressed), so
+// it is a sniffer response too, and carries the deprecation (#335), for an
+// HTML caller (whose error page is re-rendered) and any other.
+func TestSnifferDeprecationHeaders_SuppressedNotFound(t *testing.T) {
+	notFound := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	for _, accept := range []string{"text/html", ""} {
+		t.Run("accept="+accept, func(t *testing.T) {
+			hh, ctx := newSnifferTestHandler(t, &snifferGateChecker{allow: false})
+			req := httptest.NewRequest(http.MethodGet, "/v2/sniffer", nil)
+			if accept != "" {
+				req.Header.Set("Accept", accept)
+			}
+			req = req.WithContext(auth.SetAuthContext(ctx, auth.AuthContext{"sub": "alice"}))
+			w := httptest.NewRecorder()
+
+			hh.DesignMiddleware(notFound).ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusNotFound, w.Code)
+			require.Equal(t, "functions:create", w.Header().Get("X-KDex-Sniffer-Suppressed"))
+			requireSnifferDeprecationHeaders(t, w.Header())
+		})
+	}
 }

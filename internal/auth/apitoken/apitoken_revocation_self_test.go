@@ -1,13 +1,9 @@
 package apitoken
 
 import (
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
 	"testing"
 	"time"
 
-	"github.com/kdex-tech/host-manager/internal/cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -143,45 +139,4 @@ func TestRevocationCap_SelfServiceIsCountedInAFullSet(t *testing.T) {
 	requireSetLen(t, tm, "alice", revocationSetMax)
 	assert.True(t, entryFound(t, tm, GenerateJTI(capAud, "alice", capAct(0))),
 		"the displaced revoke-any pair's entry still revokes")
-}
-
-// encodeLegacyRevocationSet writes a counter value in 135aa1c's format:
-// 48-byte pairs (jti, revokedAt, expiry), base64, with no flag and no
-// version prefix.
-func encodeLegacyRevocationSet(jtis []string, at, exp time.Time) string {
-	buf := make([]byte, 0, len(jtis)*(sha256.Size+16))
-	for _, jti := range jtis {
-		id := revocationID(jti)
-		buf = append(buf, id[:]...)
-		buf = binary.BigEndian.AppendUint64(buf, uint64(at.UnixNano()))
-		buf = binary.BigEndian.AppendUint64(buf, uint64(exp.UnixNano()))
-	}
-	return base64.RawStdEncoding.EncodeToString(buf)
-}
-
-// A counter written by 135aa1c (no flag) decodes as all revoke-any, so it
-// never locks anyone out: a full legacy set refuses neither a mint nor a
-// self-service revoke, and its pairs are kept.
-func TestRevocationCap_LegacyCounterDecodesAsRevokeAny(t *testing.T) {
-	for name, newTM := range capBackends {
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			tm := newTM(t)
-			now := time.Now()
-			jtis := make([]string, RevocationCap)
-			for i := range jtis {
-				jtis[i] = GenerateJTI(capAud, "alice", capAct(i))
-			}
-			legacy := encodeLegacyRevocationSet(jtis, now, now.Add(RevocationHorizon))
-			require.NoError(t, tm.revocationCache.Set(ctx, revocationCountKey("alice"), legacy, cache.WithTTL(RevocationHorizon)))
-			requireSetLen(t, tm, "alice", RevocationCap)
-			requireCount(t, tm, "alice", 0)
-
-			_, err := tm.MintStatelessKey(capAud, "alice", "User", "fresh", "", time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, tm.RevokeByMetadata(ctx, capAud, "alice", "fresh", 0))
-			requireCount(t, tm, "alice", 1)
-			requireSetLen(t, tm, "alice", RevocationCap+1)
-		})
-	}
 }

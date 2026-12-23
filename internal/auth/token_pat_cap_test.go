@@ -38,12 +38,23 @@ type capTokenEndpoint struct {
 // resource capTestResource oauth2-protected.
 func newCapTokenEndpoint(t *testing.T) *capTokenEndpoint {
 	t.Helper()
+	return newCapTokenEndpointOn(t, nil)
+}
+
+// newCapTokenEndpointOn is newCapTokenEndpoint with its revocation store
+// wrapped by wrap (none when nil).
+func newCapTokenEndpointOn(t *testing.T, wrap func(cache.Cache) cache.Cache) *capTokenEndpoint {
+	t.Helper()
 	keyPairs := keys.GenerateECDSAKeyPair()
 	signer, err := sign.NewSigner("aud", time.Hour, "iss", &keyPairs.ActiveKey().Private, keyPairs.ActiveKey().KeyId, nil)
 	require.NoError(t, err)
 	cm, err := cache.NewCacheManager("", "test-host", nil)
 	require.NoError(t, err)
-	tm, err := apitoken.NewTokenManager("test-issuer", apitoken.GenerateDevmodeKeyPair(), cm.GetCache("revocation", cache.CacheOptions{}))
+	revocations := cm.GetCache("revocation", cache.CacheOptions{})
+	if wrap != nil {
+		revocations = wrap(revocations)
+	}
+	tm, err := apitoken.NewTokenManager("test-issuer", apitoken.GenerateDevmodeKeyPair(), revocations)
 	require.NoError(t, err)
 
 	client := func(id string) AuthClient {

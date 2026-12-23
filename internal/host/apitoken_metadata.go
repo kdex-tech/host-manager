@@ -26,22 +26,19 @@ const (
 	apitokenMaxActBytes = 128
 )
 
-// The machine-readable reasons of a metadata refusal (a 400), of the
-// revocation cap's refusal (a 429), and of a mint inside a revocation's skew
-// margin (a 503), and of a revoke whose counter update stayed contended (a
-// 503).
+// The machine-readable reasons of a metadata refusal (a 400). The
+// revocation refusals' reasons are apitoken's (apitoken.ClassifyRefusal),
+// shared with the token endpoint.
 const (
-	refusalInvalidAud          = "invalid_aud"
-	refusalInvalidAct          = "invalid_act"
-	refusalInvalidSub          = "invalid_sub"
-	refusalRevocationLimit     = "revocation_limit"
-	refusalRevocationSettling  = "revocation_settling"
-	refusalRevocationContended = "revocation_contended"
+	refusalInvalidAud = "invalid_aud"
+	refusalInvalidAct = "invalid_act"
+	refusalInvalidSub = "invalid_sub"
 )
 
-// metadataRefusal is a refused aud, sub or act, or a refusal at the
-// revocation cap: its reason and a message for a person.
-type metadataRefusal struct {
+// apiRefusal is the JSON body of every refusal of the API token endpoints
+// that carries a reason: a refused aud, sub or act, and the revocation
+// refusals (writeRevocationRefusal). Its reason, and a message for a person.
+type apiRefusal struct {
 	Reason  string `json:"reason"`
 	Message string `json:"message"`
 }
@@ -66,15 +63,15 @@ func validAPITokenAction(act string) bool {
 
 // checkTokenMetadataLengths is the length-only check the revoke-any path
 // takes. It does not refuse an empty field: each handler requires its own.
-func checkTokenMetadataLengths(aud, sub, act string) *metadataRefusal {
+func checkTokenMetadataLengths(aud, sub, act string) *apiRefusal {
 	if len(aud) > apitokenMaxAudBytes {
-		return &metadataRefusal{refusalInvalidAud, fmt.Sprintf("aud is longer than %d bytes", apitokenMaxAudBytes)}
+		return &apiRefusal{refusalInvalidAud, fmt.Sprintf("aud is longer than %d bytes", apitokenMaxAudBytes)}
 	}
 	if len(sub) > apitokenMaxSubBytes {
-		return &metadataRefusal{refusalInvalidSub, fmt.Sprintf("sub is longer than %d bytes", apitokenMaxSubBytes)}
+		return &apiRefusal{refusalInvalidSub, fmt.Sprintf("sub is longer than %d bytes", apitokenMaxSubBytes)}
 	}
 	if len(act) > apitokenMaxActBytes {
-		return &metadataRefusal{refusalInvalidAct, fmt.Sprintf("act is longer than %d bytes", apitokenMaxActBytes)}
+		return &apiRefusal{refusalInvalidAct, fmt.Sprintf("act is longer than %d bytes", apitokenMaxActBytes)}
 	}
 	return nil
 }
@@ -83,16 +80,16 @@ func checkTokenMetadataLengths(aud, sub, act string) *metadataRefusal {
 // metadata revoke share: the length caps, an act that validAPITokenAction
 // accepts, and an aud the host issues tokens for (issuesAudienceLocked).
 // Caller must hold hh.mu.
-func (hh *HostHandler) checkTokenMetadataLocked(aud, sub, act string) *metadataRefusal {
+func (hh *HostHandler) checkTokenMetadataLocked(aud, sub, act string) *apiRefusal {
 	if refusal := checkTokenMetadataLengths(aud, sub, act); refusal != nil {
 		return refusal
 	}
 	if !validAPITokenAction(act) {
-		return &metadataRefusal{refusalInvalidAct,
+		return &apiRefusal{refusalInvalidAct,
 			fmt.Sprintf("act must be 1 to %d bytes of A-Z, a-z, 0-9, '.', '_' or '-'", apitokenMaxActBytes)}
 	}
 	if !hh.issuesAudienceLocked(aud) {
-		return &metadataRefusal{refusalInvalidAud,
+		return &apiRefusal{refusalInvalidAud,
 			"aud must be an audience this host issues tokens for: scheme://domain of one of its routing domains, or one of its oauth2 resources"}
 	}
 	return nil
@@ -127,7 +124,7 @@ func (hh *HostHandler) issuesAudienceLocked(aud string) bool {
 //     cross-subject ambiguity. User-approved (#261, Ray Q8).
 //
 // Caller must hold hh.mu.
-func (hh *HostHandler) revokeMetadataRefusalLocked(req RevokeRequest, self bool) *metadataRefusal {
+func (hh *HostHandler) revokeMetadataRefusalLocked(req RevokeRequest, self bool) *apiRefusal {
 	if req.All || req.Token != "" {
 		return nil
 	}
@@ -138,50 +135,51 @@ func (hh *HostHandler) revokeMetadataRefusalLocked(req RevokeRequest, self bool)
 }
 
 // writeMetadataRefusal answers a refused aud, sub or act with a 400 whose
-// JSON body carries the reason. The other refusals of the API token
-// endpoints stay plain text, except the revocation cap's
-// (writeRevocationLimit), which takes this shape.
-func writeMetadataRefusal(w http.ResponseWriter, refusal *metadataRefusal) {
+// JSON body carries the reason. The revocation refusals take the same shape
+// (writeRevocationRefusal); the other refusals of the API token endpoints
+// stay plain text.
+func writeMetadataRefusal(w http.ResponseWriter, refusal *apiRefusal) {
 	writeRefusal(w, http.StatusBadRequest, refusal)
 }
 
-// writeRevocationLimit answers a revoke or mint refused at the subject's
-// revocation cap (apitoken.ErrRevocationLimit) with a 429 and the reason
-// revocation_limit. It sets no Retry-After: the cap frees up only when
-// entries expire or a revoke-all compacts them, not on a retry (#261).
-func writeRevocationLimit(w http.ResponseWriter) {
-	writeRefusal(w, http.StatusTooManyRequests, &metadataRefusal{refusalRevocationLimit,
-		fmt.Sprintf("the subject holds %d per-key revocations, the most this host keeps; they free up as they expire, or when the subject is revoked with all", apitoken.RevocationCap)})
+// revocationRefusalMessages are the messages of the revocation refusals, by
+// reason.
+var revocationRefusalMessages = map[string]string{
+	apitoken.ReasonRevocationLimit: fmt.Sprintf("the subject holds %d per-key revocations, the most this host keeps; they free up as they expire, or when the subject is revoked with all",
+		apitoken.RevocationCap),
+	apitoken.ReasonRevocationSettling:     "the key was revoked moments ago, and a token minted now would be revoked with it; retry after Retry-After",
+	apitoken.ReasonRevocationContended:    "the subject's revocations kept changing under concurrent revokes, and nothing was revoked; retry after Retry-After",
+	apitoken.ReasonRevocationStoreTimeout: "the revocation store did not answer in time, and nothing was revoked or minted; retry after Retry-After",
 }
 
-// writeRevocationSettling answers a mint refused inside a fresh per-key
-// revocation's skew margin (apitoken.ErrRevocationSettling) with a 503, a
-// Retry-After of the time left (RetryAfterSeconds: whole seconds, rounded
-// up, at least 1), and the reason revocation_settling (#250).
-func writeRevocationSettling(w http.ResponseWriter, settling *apitoken.RevocationSettlingError) {
-	w.Header().Set("Retry-After", strconv.Itoa(settling.RetryAfterSeconds()))
-	writeRefusal(w, http.StatusServiceUnavailable, &metadataRefusal{refusalRevocationSettling,
-		"the key was revoked moments ago, and a token minted now would be revoked with it; retry after Retry-After"})
+// writeRevocationRefusal answers a revoke or mint that err refuses
+// (apitoken.ClassifyRefusal), and reports whether it did: the subject at
+// its revocation cap (429 revocation_limit, no Retry-After: the cap frees
+// up only as entries expire or a revoke-all compacts them, #261), the key
+// inside a fresh revocation's skew margin (503 revocation_settling, #250),
+// the subject's counter contended (503 revocation_contended), or the store
+// past apitoken.RevocationStoreTimeout (503 revocation_store_timeout). Any
+// other err, nil included, is left to the caller.
+func writeRevocationRefusal(w http.ResponseWriter, err error) (apitoken.Refusal, bool) {
+	refusal, ok := apitoken.ClassifyRefusal(err)
+	if !ok {
+		return refusal, false
+	}
+	if refusal.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(refusal.RetryAfter))
+	}
+	writeRefusal(w, refusal.Status, &apiRefusal{refusal.Reason, revocationRefusalMessages[refusal.Reason]})
+	return refusal, true
 }
 
-// writeRevocationContended answers a revoke whose counter update lost every
-// retry to concurrent revokes of the same subject
-// (apitoken.ErrRevocationContended) with a 503, Retry-After: 1 and the
-// reason revocation_contended. Nothing was written; a retry succeeds once
-// the burst passes.
-func writeRevocationContended(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", "1")
-	writeRefusal(w, http.StatusServiceUnavailable, &metadataRefusal{refusalRevocationContended,
-		"the subject's revocations kept changing under concurrent revokes, and nothing was revoked; retry after Retry-After"})
-}
-
-// revocationContendedResponse is the OpenAPI 503 of revoke
-// (writeRevocationContended).
+// revocationContendedResponse is the OpenAPI 503 of revoke: the JSON
+// refusal of a contended counter (revocation_contended) or of a revocation
+// store past its timeout (revocation_store_timeout).
 func revocationContendedResponse(description string) *openapi.ResponseRef {
-	return refusalResponse(description, refusalRevocationContended)
+	return refusalResponse(description, apitoken.ReasonRevocationContended, apitoken.ReasonRevocationStoreTimeout)
 }
 
-func writeRefusal(w http.ResponseWriter, status int, refusal *metadataRefusal) {
+func writeRefusal(w http.ResponseWriter, status int, refusal *apiRefusal) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
@@ -205,9 +203,9 @@ func metadataRefusalResponse(description string) *openapi.ResponseRef {
 }
 
 // revocationLimitResponse is the OpenAPI 429 of mint and revoke
-// (writeRevocationLimit).
+// (revocation_limit).
 func revocationLimitResponse(description string) *openapi.ResponseRef {
-	return refusalResponse(description, refusalRevocationLimit)
+	return refusalResponse(description, apitoken.ReasonRevocationLimit)
 }
 
 // revocationLimitDescription is what the 429 of mint and revoke shares,
@@ -216,10 +214,11 @@ var revocationLimitDescription = fmt.Sprintf("A subject holds at most %d self-se
 	apitoken.RevocationCap)
 
 // revocationSettlingResponse is the OpenAPI 503 of mint: the JSON refusal of
-// a re-mint inside a revocation's skew margin (writeRevocationSettling),
-// beside the plain-text 503s of the same endpoint, named in description.
+// a re-mint inside a revocation's skew margin (revocation_settling) or of a
+// revocation store past its timeout (revocation_store_timeout), beside the
+// plain-text 503s of the same endpoint, named in description.
 func revocationSettlingResponse(description string) *openapi.ResponseRef {
-	return refusalResponse(description, refusalRevocationSettling)
+	return refusalResponse(description, apitoken.ReasonRevocationSettling, apitoken.ReasonRevocationStoreTimeout)
 }
 
 // refusalResponse is a JSON refusal response whose reason is one of reasons.
