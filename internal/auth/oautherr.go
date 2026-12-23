@@ -72,6 +72,11 @@ const (
 	// errCodeInvalidTarget is RFC 8693 2.2.2's error code for a token-exchange
 	// request whose `resource` does not resolve to a known target audience.
 	errCodeInvalidTarget = "invalid_target"
+	// errCodeRevocationLimit is an extension code (RFC 6749 8.5), sent with
+	// a 429: the subject is at its per-key revocation cap
+	// (apitoken.ErrRevocationLimit), so no API token is minted for it, the
+	// same refusal /-/apitokens/mint answers. See kdex-tech/host-manager#261.
+	errCodeRevocationLimit = "revocation_limit"
 )
 
 // genericServerErrorDescription is what an unauthenticated caller sees when

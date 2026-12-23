@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -86,15 +87,16 @@ func TestRevocationCap_TokenFormCounts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			tm := newTM(t)
-			fillRevocations(t, tm, "alice", RevocationCap-1)
-
+			// Minted first: a subject at the cap can mint no more.
 			last, err := tm.MintStatelessKey(capAud, "alice", "User", "last", "", time.Hour)
 			require.NoError(t, err)
+			over, err := tm.MintStatelessKey(capAud, "alice", "User", "over", "", time.Hour)
+			require.NoError(t, err)
+			fillRevocations(t, tm, "alice", RevocationCap-1)
+
 			require.NoError(t, tm.RevokeToken(ctx, last), "the 256th revocation succeeds")
 			requireCount(t, tm, "alice", RevocationCap)
 
-			over, err := tm.MintStatelessKey(capAud, "alice", "User", "over", "", time.Hour)
-			require.NoError(t, err)
 			require.ErrorIs(t, tm.RevokeToken(ctx, over), ErrRevocationLimit)
 			_, err = tm.ValidateToken(ctx, over, capAud)
 			assert.NoError(t, err, "the refused token is not revoked")
@@ -112,13 +114,13 @@ func TestRevocationCap_RevokeAnyIsRecordedButNotCapped(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			tm := newTM(t)
+			token, err := tm.MintStatelessKey(capAud, "alice", "User", "by-token", "", time.Hour)
+			require.NoError(t, err)
 			fillRevocations(t, tm, "alice", RevocationCap)
 
 			require.NoError(t, tm.RevokeByMetadata(ctx, capAud, "alice", "by-metadata", 0, RevokeAny()))
 			requireCount(t, tm, "alice", RevocationCap+1)
 
-			token, err := tm.MintStatelessKey(capAud, "alice", "User", "by-token", "", time.Hour)
-			require.NoError(t, err)
 			require.NoError(t, tm.RevokeToken(ctx, token, RevokeAny()))
 			requireCount(t, tm, "alice", RevocationCap+2)
 			_, err = tm.ValidateToken(ctx, token, capAud)
@@ -196,6 +198,49 @@ func TestRevocationSet_IsBounded(t *testing.T) {
 	_, found, _, err := tm.revocationCache.Get(ctx, GenerateJTI(capAud, "alice", capAct(revocationSetMax)))
 	require.NoError(t, err)
 	assert.True(t, found, "the uncounted revoke-any still revokes")
+}
+
+// Every mint refuses a subject AT the cap, so a client whose mint fails
+// after it succeeded can always revoke the key it got (eum's cleanup): a
+// mint succeeds at 255, and the cleanup revoke is the 256th.
+func TestMint_RefusesASubjectAtItsRevocationCap(t *testing.T) {
+	for name, newTM := range capBackends {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			tm := newTM(t)
+			fillRevocations(t, tm, "alice", RevocationCap-1)
+
+			_, err := tm.MintStatelessKey(capAud, "alice", "User", "cleanup", "", time.Hour)
+			require.NoError(t, err, "a mint below the cap succeeds")
+			require.NoError(t, tm.RevokeByMetadata(ctx, capAud, "alice", "cleanup", 0), "its cleanup revoke fits")
+
+			_, err = tm.MintStatelessKey(capAud, "alice", "User", "next", "", time.Hour)
+			require.ErrorIs(t, err, ErrRevocationLimit)
+			_, _, err = tm.MintStatelessKeyExpiring(capAud, "alice", "User", "next", "", time.Hour)
+			require.ErrorIs(t, err, ErrRevocationLimit)
+			_, err = tm.MintClientKey(capAud, "alice", "User", "mcp", "", "client", time.Hour)
+			require.ErrorIs(t, err, ErrRevocationLimit, "the resource-PAT mint takes the cap too")
+
+			_, err = tm.MintStatelessKey(capAud, "bob", "User", "next", "", time.Hour)
+			require.NoError(t, err, "the cap is per subject")
+		})
+	}
+}
+
+// A mint whose revocation count cannot be read fails rather than mints.
+func TestMint_FailsWhenTheRevocationCountCannotBeRead(t *testing.T) {
+	tm := capBackends["memory"](t)
+	tm.revocationCache = failingGetCache{tm.revocationCache}
+
+	_, err := tm.MintStatelessKey(capAud, "alice", "User", "laptop", "", time.Hour)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrRevocationLimit)
+}
+
+type failingGetCache struct{ cache.Cache }
+
+func (failingGetCache) Get(context.Context, string) (string, bool, bool, error) {
+	return "", false, false, errors.New("store unavailable")
 }
 
 // orderedCache records the keys Update writes, in order.

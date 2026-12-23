@@ -228,6 +228,28 @@ func TestOAuth2TokenHandlerMintsPATForResource(t *testing.T) {
 		require.NoError(t, err)
 		assert.EqualValues(t, 1800, data.Expiration-data.IssuedAt)
 	})
+
+	// A subject at its revocation cap gets no resource PAT: the same 429
+	// revocation_limit as /-/apitokens/mint, in the RFC 6749 5.2 shape.
+	// Runs last: it fills the subject's revocations (#261).
+	t.Run("a subject at its revocation cap is refused", func(t *testing.T) {
+		for i := range apitoken.RevocationCap {
+			require.NoError(t, tm.RevokeByMetadata(context.Background(), resource, "alice@example.com", fmt.Sprintf("key-%d", i), 0))
+		}
+		w := post(url.Values{
+			"grant_type":    {"authorization_code"},
+			"client_id":     {"valid-client"},
+			"client_secret": {"valid-secret"},
+			"code":          {newCode()},
+			"redirect_uri":  {"http://localhost/cb"},
+			"resource":      {resource},
+		})
+		require.Equal(t, http.StatusTooManyRequests, w.Result().StatusCode, w.Body.String())
+		var resp map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, "revocation_limit", resp["error"])
+		assert.Empty(t, w.Header().Get("Retry-After"))
+	})
 }
 
 // TestOAuth2TokenHandlerMintsPATForResourceOnRefresh proves the refresh_token

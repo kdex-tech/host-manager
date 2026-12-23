@@ -220,3 +220,23 @@ func (tm *TokenManager) revocationCount(ctx context.Context, sub string) (int, e
 	}
 	return len(decodeRevocationSet(current).live(time.Now().UnixNano())), nil
 }
+
+// refuseMintAtRevocationCap refuses, with ErrRevocationLimit, a mint for a
+// subject AT RevocationCap. The headroom is the point: a client that drops a
+// key it was just handed (eum's mint-failure cleanup) can always revoke it,
+// since a mint succeeds only below the cap. A count that cannot be read fails
+// the mint. mintKey's callers take no context, so the read runs on
+// context.Background(), bounded by the store client's own timeouts.
+func (tm *TokenManager) refuseMintAtRevocationCap(sub string) error {
+	if tm.revocationCache == nil {
+		return nil
+	}
+	count, err := tm.revocationCount(context.Background(), sub)
+	if err != nil {
+		return err
+	}
+	if count >= RevocationCap {
+		return ErrRevocationLimit
+	}
+	return nil
+}

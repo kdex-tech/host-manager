@@ -53,22 +53,22 @@ func TestApitokenRevoke_SelfServiceMetadataOverTheCapIs429(t *testing.T) {
 
 func TestApitokenRevoke_SelfServiceTokenOverTheCapIs429(t *testing.T) {
 	hh, tm := audActHost(t)
-	fillSubjectRevocations(t, tm, "alice", apitoken.RevocationCap)
 	over, err := tm.MintStatelessKey(audActAudA, "alice", kdexv1alpha1.SubjectKindUser, "over", "", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
+	fillSubjectRevocations(t, tm, "alice", apitoken.RevocationCap)
 
 	expectRevocationLimit(t, revokeAs(t, hh, "alice", selfServiceGrant, RevokeRequest{Token: over}))
 }
 
 func TestApitokenRevoke_RevokeAnyIsNotCapped(t *testing.T) {
 	hh, tm := audActHost(t)
-	fillSubjectRevocations(t, tm, "alice", apitoken.RevocationCap)
 	token, err := tm.MintStatelessKey(audActAudA, "alice", kdexv1alpha1.SubjectKindUser, "by-token", "", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
+	fillSubjectRevocations(t, tm, "alice", apitoken.RevocationCap)
 
 	expectStatus(t, revokeAs(t, hh, "root", revokeAnyGrant,
 		RevokeRequest{Audience: audActAudA, Sub: "alice", Action: "by-metadata"}), http.StatusOK)
@@ -84,4 +84,26 @@ func TestApitokenRevoke_AllIsNotCapped(t *testing.T) {
 	fillSubjectRevocations(t, tm, "alice", apitoken.RevocationCap)
 
 	expectStatus(t, revokeAs(t, hh, "alice", selfServiceGrant, RevokeRequest{All: true, Sub: "alice"}), http.StatusOK)
+}
+
+// Mint refuses a subject AT the cap, self-service and impersonated alike.
+func TestApitokenMint_SubjectAtTheRevocationCapIs429(t *testing.T) {
+	for name, caller := range map[string]struct {
+		sub          string
+		entitlements []any
+	}{
+		"self-service": {"alice", selfServiceGrant},
+		"impersonate":  {"ops", []any{"apitokens::impersonate"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hh, tm := audActHost(t)
+			fillSubjectRevocations(t, tm, "alice", apitoken.RevocationCap-1)
+			expectStatus(t, mintReqAs(t, hh, caller.sub, caller.entitlements,
+				MintRequest{Audience: audActAudA, Sub: "alice", Action: "below"}), http.StatusOK)
+
+			fillSubjectRevocations(t, tm, "alice", apitoken.RevocationCap)
+			expectRevocationLimit(t, mintReqAs(t, hh, caller.sub, caller.entitlements,
+				MintRequest{Audience: audActAudA, Sub: "alice", Action: "at"}))
+		})
+	}
 }

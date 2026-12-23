@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kdex-tech/host-manager/internal/auth/apitoken"
 	kdexhttp "github.com/kdex-tech/host-manager/internal/http"
 	"github.com/kdex-tech/host-manager/internal/sign"
 	"golang.org/x/oauth2"
@@ -764,6 +765,13 @@ func (o *OAuth2) writeResourcePATResponse(w http.ResponseWriter, grantType, reso
 	}
 
 	pat, ttl, err := o.AuthExchanger.MintResourcePAT(resource, ts.Subject, clientID, ts.Scope, o.AccessTokenTTL)
+	if errors.Is(err, apitoken.ErrRevocationLimit) {
+		// No Retry-After: the cap frees up only as revocations expire or
+		// the subject is revoked with all, not on a retry (#261).
+		writeOAuthError(w, http.StatusTooManyRequests, errCodeRevocationLimit,
+			"the subject holds as many per-key API token revocations as this host keeps")
+		return true, fmt.Errorf("failed to mint resource PAT: %w", err)
+	}
 	if err != nil {
 		// This is the SAME token response MCP clients receive from the
 		// standard-JWT path just below — the exact client class #168 was

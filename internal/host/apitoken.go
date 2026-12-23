@@ -596,6 +596,12 @@ func (hh *HostHandler) apitokenMintHandler(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if errors.Is(err, apitoken.ErrRevocationLimit) {
+		log.V(1).Info("mint refused: the subject is at its revocation cap",
+			"subject", requestingSub, "target", subject, "cap", apitoken.RevocationCap)
+		writeRevocationLimit(w)
+		return
+	}
 	if err != nil {
 		log.Error(err, "Failed to mint token")
 		http.Error(w, "Failed to mint token", http.StatusInternalServerError)

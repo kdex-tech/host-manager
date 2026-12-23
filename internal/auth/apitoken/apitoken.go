@@ -569,6 +569,12 @@ func (tm *TokenManager) mintKey(aud, sub string, kind kdexv1alpha1.SubjectKind, 
 		return "", time.Time{}, fmt.Errorf("%w: requested %s, maximum %s", ErrTTLExceedsMax, ttl, tm.maxTTL)
 	}
 
+	// Every mint path signs here, so the revocation cap holds whichever one
+	// mints, the resource-PAT mint included (#261).
+	if err := tm.refuseMintAtRevocationCap(sub); err != nil {
+		return "", time.Time{}, err
+	}
+
 	now := time.Now()
 	exp := now.Add(ttl)
 
