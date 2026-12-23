@@ -35,7 +35,6 @@ import (
 	"github.com/kdex-tech/host-manager/internal/keys"
 
 	ko "github.com/kdex-tech/host-manager/internal/openapi"
-	"github.com/kdex-tech/host-manager/internal/sniffer"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -107,6 +106,10 @@ type KDexInternalHostReconciler struct {
 		mu    sync.Mutex
 		since time.Time
 	}
+
+	// snifferDeprecation logs the Request Sniffer's deprecation once per
+	// process; see requestSniffer (#335).
+	snifferDeprecation sync.Once
 
 	// grantTables is the grant-input digest the last host swap installed;
 	// see grantTablesDigest (#319).
@@ -809,28 +812,7 @@ func (r *KDexInternalHostReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	log.V(3).Info("collected initial paths", "paths", initialPaths)
 
-	var snif *sniffer.RequestSniffer
-	if internalHost.Spec.DevMode {
-		snif = &sniffer.RequestSniffer{
-			BasePathRegex: (&kdexv1alpha1.API{}).BasePathRegex(),
-			CreateFunc: func(obj client.Object, f controllerutil.MutateFn) (controllerutil.OperationResult, error) {
-				return controllerutil.CreateOrUpdate(ctx, r.Client, obj, f)
-			},
-			Functions: func() []kdexv1alpha1.KDexFunction {
-				return functions.Items
-			},
-			HostName:      internalHost.Name,
-			ItemPathRegex: (&kdexv1alpha1.API{}).ItemPathRegex(),
-			OpenAPIBuilder: func() *ko.Builder {
-				return r.HostHandler.GetOpenAPIBuilder()
-			},
-			Namespace:     internalHost.Namespace,
-			ReconcileTime: reconcileTime,
-			SecuritySchemes: func() *openapi.SecuritySchemes {
-				return r.HostHandler.SecuritySchemes()
-			},
-		}
-	}
+	snif := r.requestSniffer(ctx, log, &internalHost, &functions, reconcileTime)
 
 	translationOrder := make([]string, 0, len(internalHost.Spec.InternalTranslationRefs))
 	for _, ref := range internalHost.Spec.InternalTranslationRefs {

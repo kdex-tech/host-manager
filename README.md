@@ -602,6 +602,33 @@ lags to the next refresh.)
   `ok: false` response) is logged and logout proceeds regardless of
   `failure-mode`. Advisory `logout` hooks fire async afterward.
 
+## Request Sniffer (deprecated)
+
+The Request Sniffer is a development aid: on a `devMode` host, a request to
+an API path no function serves, from a caller allowed to create functions,
+is analysed and turned into a draft
+`KDexFunction` (with a 303 to the "API Workbench" at
+`/-/sniffer/inspect/{uuid}`, which shows the inferred OpenAPI fragment), and
+`/-/sniffer/docs` documents the headers it understands.
+
+`KDexHost.spec.devMode: true` enables it. The sniffer is **deprecated** and
+will be removed in the next minor release
+([#335](https://github.com/kdex-tech/host-manager/issues/335)). `devMode`
+itself stays: its dev keys and dev OIDC are unaffected by the removal.
+
+Until then:
+
+- The controller logs one line per process when it first reconciles a
+  `devMode` host: `DEPRECATED: devMode enables the Request Sniffer, which is
+  deprecated and will be removed in the next minor release
+  (kdex-tech/host-manager#335). ...`
+- Every `/-/sniffer/*` response carries `Deprecation: true` and
+  `Link: <https://github.com/kdex-tech/host-manager/issues/335>; rel="deprecation"`.
+- The workbench and docs pages carry the same browser security headers as
+  every host page (`X-Frame-Options: SAMEORIGIN`,
+  `Content-Security-Policy: frame-ancestors 'self'`, `nosniff`,
+  `Referrer-Policy`) (#253).
+
 ## Contributing
 // TODO(user): Add detailed information on how you would like others to contribute to this project
 

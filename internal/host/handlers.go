@@ -1307,10 +1307,25 @@ func (hh *HostHandler) schemaHandler(mux *http.ServeMux, registeredPaths map[str
 	}, registeredPaths)
 }
 
+// snifferDeprecationLink is the Link a Request Sniffer response carries to
+// the issue that removes it in the next minor release.
+const snifferDeprecationLink = `<https://github.com/kdex-tech/host-manager/issues/335>; rel="deprecation"`
+
+// snifferDeprecated marks every Request Sniffer response deprecated, in the
+// RFC 9745 style: the headers are set before the handler runs, so a 304, a
+// 404 and every format carry them (#335).
+func snifferDeprecated(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Deprecation", "true")
+		w.Header().Add("Link", snifferDeprecationLink)
+		next(w, r)
+	}
+}
+
 func (hh *HostHandler) snifferHandler(mux *http.ServeMux, registeredPaths map[string]ko.PathInfo) {
 	if hh.sniffer != nil {
 		const inspectPath = "/-/sniffer/inspect/{uuid}"
-		mux.HandleFunc("GET "+inspectPath, hh.InspectHandler)
+		mux.HandleFunc("GET "+inspectPath, snifferDeprecated(hh.InspectHandler))
 
 		hh.registerPath(inspectPath, ko.PathInfo{
 			API: ko.OpenAPI{
@@ -1365,7 +1380,7 @@ func (hh *HostHandler) snifferHandler(mux *http.ServeMux, registeredPaths map[st
 
 		const docsPath = "/-/sniffer/docs"
 		docs := hh.sniffer.DocsHandler
-		mux.HandleFunc("GET "+docsPath, func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("GET "+docsPath, snifferDeprecated(func(w http.ResponseWriter, r *http.Request) {
 			// The docs page is host HTML too (#253). The sniffer package
 			// cannot reach hh, so the headers are set here, before
 			// DocsHandler runs, which keeps them on its 304 as well.
@@ -1373,7 +1388,7 @@ func (hh *HostHandler) snifferHandler(mux *http.ServeMux, registeredPaths map[st
 			hh.setPageSecurityHeadersLocked(w)
 			hh.mu.RUnlock()
 			docs(w, r)
-		})
+		}))
 
 		hh.registerPath(docsPath, ko.PathInfo{
 			API: ko.OpenAPI{
