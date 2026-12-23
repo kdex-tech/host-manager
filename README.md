@@ -153,6 +153,13 @@ short `shared-secret`, bad `timeout-ms`) still fails the host's reconcile,
 as it did before
 ([#235](https://github.com/kdex-tech/host-manager/issues/235)).
 
+Password login is different: only the first http-lookup Secret in that
+order can vouch for it. That lookup's rejection (wrong password, unknown
+user, or the backend unreachable, which fails the login with a `500`) ends
+the chain, so a user known only to a later http lookup cannot log in with
+a password. The later Secrets only add backend claims on the token-bridge
+path (token exchange, PATs, JWTs and cookies at the proxy).
+
 If the host cannot write the new grant generation to the shared cache, it
 retries on its next reconcile, which it requeues; until then, cached grants
 expire within the grant TTL (60 s).
@@ -244,12 +251,29 @@ Where the rule applies:
   the host may no longer route and treats any non-2xx as fatal, and a
   caller who may revoke any subject gains nothing from the ambiguity.
 
-Known residual: two routing domains that differ by a `:` suffix, such as
-`h` and `h:8443`, give allowlisted audiences whose triples still collide:
-`(https://h, "8443:x", ACT)` and `(https://h:8443, "x", ACT)` both hash
-`https://h:8443:x:ACT`, so a subject named `8443:x` can revoke subject
-`x`'s key on `https://h:8443`. It needs such a subject name and such a
-domain pair, and it is accepted as documented.
+Known residual: any two routing domains where one is the other plus a
+`:suffix` (a port such as `h` and `h:8443`, or an IPv6 literal such as
+`[::1]` and `[::1]:80`) give allowlisted audiences whose triples still
+collide: `(https://h, "8443:x", ACT)` and `(https://h:8443, "x", ACT)` both
+hash `https://h:8443:x:ACT`, so a subject named `8443:x` can revoke subject
+`x`'s key on `https://h:8443`. Only `spec.routing.domains` entries can form
+such a pair (a basePath cannot hold `:`), and the CRD does not validate
+those entries as hostnames, so nothing refuses such a pair at admission. It
+needs such a subject name and such a domain pair, and it is accepted as
+documented.
+
+How the `aud` is matched:
+
+- Exactly, byte for byte, against `scheme://` plus the domain as written in
+  `spec.routing.domains`, the same way the issuer is built from the first
+  entry. There is no case folding and no trailing-dot or port
+  normalisation: for a domain listed as `Host.Example` or `host.example.`,
+  only that spelling is a valid `aud`, and a client that lowercases it or
+  strips the dot gets `400 invalid_aud`. The self-service metadata revoke
+  has the same limit; revoke-any does not check the allowlist.
+- A wildcard entry such as `*.example.com` matches only literally: the
+  allowlist holds `https://*.example.com`, which is never a real origin,
+  and refuses `https://a.example.com`, although the host serves it.
 
 Upgrading: a client that minted with a free-form `aud`, an empty `act`, or
 an `act` holding other characters now gets `400`. Mint with an audience
@@ -350,6 +374,29 @@ answers `503` with `Retry-After` and `{"error": "revocation_settling", ...}`.
 The subject-wide revocation (`all`) gets no margin, so a re-login right
 after it is a valid session.
 
+### Lifetime: maxTTL applies at mint
+
+`spec.auth.apiToken.maxTTL` bounds the lifetime the host **mints** an API
+token for. It is not a validation rule
+([#240](https://github.com/kdex-tech/host-manager/issues/240)):
+
+- A token minted before `maxTTL` was set, or before it was lowered, stays
+  valid until its own `exp`. Setting `maxTTL: 2160h` does not shorten a
+  token minted earlier for a year.
+- `ValidateToken` checks the issuer, the expiry, the audience and the
+  revocations. It does not compare a token's `exp - iat` with `maxTTL`.
+- The kill switch for older, longer-lived tokens is rotating the API-key
+  signing key ([#236](https://github.com/kdex-tech/host-manager/issues/236)):
+  once the `api-key` Secret that signed them is gone, every token carrying
+  its `kid` is refused. That retires every token the key signed, not only
+  the over-long ones. To retire single keys, revoke them.
+- A revocation entry lasts `RevocationTTL() = max(horizon, maxTTL)` (the
+  horizon is 10 years), so it always outlives every token the host mints
+  under the current `maxTTL`.
+
+An opt-in that also enforces `maxTTL` on existing tokens is not
+implemented; ask on #240 if you need it.
+
 ## Token exchange: which functions may exchange into a function
 
 A function holding a caller's function access token (FAT) may trade it at
@@ -375,6 +422,28 @@ bounded by each client's allowed resources. Every token exchange is decided
 in one place (`Exchanger.ExchangeForSubject`): the `from` allowlist, the
 grant check and the backend-claim consent rule, so no exchange path skips
 any of them.
+
+## Tokens that reach a function without the read gate
+
+The host gate requires `functions:<basePath>:read` on every request it
+proxies to a function, on top of the operation's own requirements. Two
+kinds of token reach a function without passing that gate
+([#276](https://github.com/kdex-tech/host-manager/issues/276)):
+
+- an RFC 8693 exchanged function access token (function to function,
+  above);
+- a `client_credentials` token minted with a `resource` (direct in-cluster
+  calls, such as eum calling blobsqlite, or a load test against a store).
+
+On those paths the control is the operation-level grant check
+(`VerifyResourceParsedEntitlements`): the token must hold the entitlements
+the called operation's `security` requires, so a caller without them is
+refused. The host does not require the target's `functions:<basePath>:read`
+when it mints such a token. Generated functions deliberately add no
+identity check of their own either: it would refuse existing callers whose
+client holds no such grant (eum's blobsqlite client, with resource
+`/db/v1`, is one). Give an operation the requirements it needs; do not rely
+on the read gate to protect it from these callers.
 
 ## Per-function ingress NetworkPolicy (off by default)
 
@@ -468,8 +537,15 @@ still denies every caller, as before. The host's `Degraded` condition now
 also turns `True` with reason `UnbindablePageRequirement`, naming each page
 whose own requirement is unbindable. An unbindable host-level requirement
 (the fallback of every page without its own security) is reported once, as
-host-level, rather than page by page
+host-level, rather than page by page, and only while at least one page
+inherits it: with every page declaring its own security, the host-level
+requirement denies no one and is not reported, until a page without its
+own security is added
 ([#196](https://github.com/kdex-tech/host-manager/issues/196)).
+
+The condition follows page edits: a KDexPage create, update or delete
+reconciles the host, which rebuilds its routes before it reads them, so
+fixing a page clears its entry.
 
 ## Auth Event Hooks (`http-event-hook` Secret)
 
