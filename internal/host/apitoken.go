@@ -835,16 +835,16 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 										Schema: &openapi.SchemaRef{
 											Value: &openapi.Schema{
 												Properties: openapi.Schemas{
-													"act": &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
-													"aud": &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
+													"act": &openapi.SchemaRef{Value: &openapi.Schema{Description: apitokenActDescription, Type: &openapi.Types{openapi.TypeString}}},
+													"aud": &openapi.SchemaRef{Value: &openapi.Schema{Description: apitokenAudDescription, Type: &openapi.Types{openapi.TypeString}}},
 													"scp": &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
-													"sub": &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
+													"sub": &openapi.SchemaRef{Value: &openapi.Schema{Description: apitokenSubDescription, Type: &openapi.Types{openapi.TypeString}}},
 													"ttl": &openapi.SchemaRef{Value: &openapi.Schema{
 														Description: "Token lifetime as a Go duration. Defaults to 24h, capped at the host's max_ttl (see /.well-known/pks.json). A ttl that is unparseable (Go has no day unit: send 2160h, not 90d), not positive, or above max_ttl is refused with 400.",
 														Type:        &openapi.Types{openapi.TypeString},
 													}},
 												},
-												Required: []string{"aud", "sub"},
+												Required: []string{"act", "aud", "sub"},
 												Type:     &openapi.Types{openapi.TypeObject},
 											},
 										},
@@ -866,9 +866,8 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 								),
 								Description: new("Minted PASETO Token"),
 							}),
-							openapi.WithStatus(400, &openapi.ResponseRef{
-								Ref: ko.RespRefBadRequest,
-							}),
+							openapi.WithStatus(400, metadataRefusalResponse(
+								"Bad request. An aud, act or sub outside the rule is refused with this JSON body and a machine-readable reason (invalid_aud, invalid_act or invalid_sub); the other refusals (an unreadable body, a missing aud or sub, an unusable ttl, a sub that cannot hold a token) are plain text.")),
 							// An anonymous caller now gets 401 + a challenge,
 							// not the 403 this endpoint used to answer for
 							// every denial. /-/openapi is the denial
@@ -1009,14 +1008,17 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 										Schema: &openapi.SchemaRef{
 											Value: &openapi.Schema{
 												Properties: openapi.Schemas{
-													"act": &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
+													"act": &openapi.SchemaRef{Value: &openapi.Schema{Description: apitokenActDescription, Type: &openapi.Types{openapi.TypeString}}},
 													revokeAllField: &openapi.SchemaRef{Value: &openapi.Schema{
 														Description: "Revoke sub on this host as of now: every API token issued for it on any audience, whatever its act, including keys that were never recorded; a refresh token or session that authenticated before it can no longer mint or refresh. Takes sub only. A credential from a later authentication (a re-signup, or a re-login, including a silent one through the upstream IdP, whose session this does not end) is valid. Authorized like a metadata revoke: your own subject, or apitokens:<sub>:revoke-any. Enforced by host-manager v0.28.0 or later; a replica on an earlier version ignores it.",
 														Type:        &openapi.Types{openapi.TypeBoolean},
 													}},
-													"aud":   &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
-													"sub":   &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
-													"token": &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
+													"aud": &openapi.SchemaRef{Value: &openapi.Schema{Description: apitokenAudDescription, Type: &openapi.Types{openapi.TypeString}}},
+													"sub": &openapi.SchemaRef{Value: &openapi.Schema{Description: apitokenSubDescription, Type: &openapi.Types{openapi.TypeString}}},
+													"token": &openapi.SchemaRef{Value: &openapi.Schema{
+														Description: "The full signed token to revoke. It is not checked against the aud and act rule: it names a token the caller already holds.",
+														Type:        &openapi.Types{openapi.TypeString},
+													}},
 													"ttl": &openapi.SchemaRef{Value: &openapi.Schema{
 														Description: revokeTTLDescription,
 														Type:        &openapi.Types{openapi.TypeString},
@@ -1043,9 +1045,8 @@ func (hh *HostHandler) apitokensHandler(mux *http.ServeMux, registeredPaths map[
 								),
 								Description: new("Revocation Confirmation"),
 							}),
-							openapi.WithStatus(400, &openapi.ResponseRef{
-								Ref: ko.RespRefBadRequest,
-							}),
+							openapi.WithStatus(400, metadataRefusalResponse(
+								"Bad request. In the metadata form {aud, sub, act}, an aud, act or sub outside the rule is refused with this JSON body and a machine-readable reason (invalid_aud, invalid_act or invalid_sub): a revoke of your own subject takes the mint rule, so it accepts every aud and act a mint accepted; a revoke of another subject (revoke-any) takes the length caps only. The other refusals (an unreadable body, an invalid token, an incomplete form) are plain text.")),
 							// 401 for an anonymous caller, same as mint
 							// above -- pre-existing omission, same reason.
 							openapi.WithStatus(401, &openapi.ResponseRef{

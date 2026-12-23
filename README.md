@@ -169,6 +169,64 @@ the expiry and the jti; never the token or the identity claims. `subject`
 and `target` are subject ids: if your IdP's `sub` is an email address, it
 appears in this log, as it does in the mint's refusal lines.
 
+## API tokens: the audience and act rule
+
+An API token's `aud`, `sub` and `act` name its revocation key, the jti,
+`sha256("aud:sub:act")`. `POST /-/apitokens/mint` and the metadata form of
+`POST /-/apitokens/revoke` (`{aud, sub, act}`) check them with one shared
+rule, so a revoke is never refused for an `aud` or `act` a mint accepted
+([#261](https://github.com/kdex-tech/host-manager/issues/261)):
+
+- `aud` must be an audience the host issues tokens for: `scheme://domain`
+  for every entry of the host's `spec.routing.domains` (the first is the
+  host audience), or one of its oauth2 resource audiences (a Ready,
+  oauth2-protected function's issuer + basePath, or the basePath alone).
+  The set follows the host: after a domain or function is removed, a key
+  minted for it is no longer revocable by self-service metadata, only by
+  the `token` form or by revoke-any.
+- `act` must be 1 to 128 bytes of `A-Z`, `a-z`, `0-9`, `.`, `_` or `-`.
+  It excludes `:`. A UUID and the resource-PAT act `mcp` pass.
+- `sub` is at most 1024 bytes; its characters are unchanged.
+
+A refusal is a `400` whose JSON body carries a machine-readable `reason`,
+`invalid_aud`, `invalid_act` or `invalid_sub`, and a `message`:
+`{"reason": "invalid_act", "message": "..."}`. These are the only JSON error
+bodies of the API token endpoints; their other refusals stay plain text.
+
+Why: the jti encoding is unescaped, so `(A, "x", "y:ACT")` and
+`(A, "x:y", "ACT")` both hashed `A:x:y:ACT`, and subject `x` could revoke
+subject `x:y`'s key with a self-service metadata revoke
+([#260](https://github.com/kdex-tech/host-manager/issues/260)). With `:`
+out of `act` and `aud` from the allowlist, the triple is unambiguous, and a
+caller can no longer write revocation entries for arbitrary audiences. The
+jti encoding is unchanged, so every live token keeps its key.
+
+Where the rule applies:
+
+- every mint, for yourself or for another subject (`impersonate`, or a
+  client minting for a subject it provisioned);
+- a metadata revoke of your own subject;
+- not the `token` form, which revokes a token the caller already holds, so
+  an old token whose `act` holds `:` stays revocable that way;
+- not `all`, which takes `sub` only;
+- a metadata revoke of another subject (`apitokens:<sub>:revoke-any`) gets
+  length caps only: `aud` at most 2048 bytes, `act` at most 128, `sub` at
+  most 1024, with no audience allowlist and no `act` charset. A revoker of
+  stored keys (knowdrive-site's apikey-revoker) revokes keys whose `aud`
+  the host may no longer route and treats any non-2xx as fatal, and a
+  caller who may revoke any subject gains nothing from the ambiguity.
+
+Known residual: two routing domains that differ by a `:` suffix, such as
+`h` and `h:8443`, give allowlisted audiences whose triples still collide:
+`(https://h, "8443:x", ACT)` and `(https://h:8443, "x", ACT)` both hash
+`https://h:8443:x:ACT`, so a subject named `8443:x` can revoke subject
+`x`'s key on `https://h:8443`. It needs such a subject name and such a
+domain pair, and it is accepted as documented.
+
+Upgrading: a client that minted with a free-form `aud`, an empty `act`, or
+an `act` holding other characters now gets `400`. Mint with an audience
+above and an `act` the rule accepts.
+
 ## Token exchange: which functions may exchange into a function
 
 A function holding a caller's function access token (FAT) may trade it at

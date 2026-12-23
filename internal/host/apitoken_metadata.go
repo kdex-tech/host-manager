@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+
+	openapi "github.com/getkin/kin-openapi/openapi3"
 )
 
 // The metadata of an API token -- {aud, sub, act} -- names its revocation
@@ -135,4 +137,33 @@ func writeMetadataRefusal(w http.ResponseWriter, refusal *metadataRefusal) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusBadRequest)
 	_ = json.NewEncoder(w).Encode(refusal)
+}
+
+// The OpenAPI descriptions of the metadata fields, built from the limits so
+// the document cannot drift from them.
+var (
+	apitokenAudDescription = fmt.Sprintf("An audience this host issues tokens for: scheme://domain of any of its routing domains, or an oauth2 resource audience (issuer + basePath, or basePath). Anything else is refused with 400 invalid_aud. A revoke of another subject (revoke-any) accepts any aud of at most %d bytes.",
+		apitokenMaxAudBytes)
+	apitokenActDescription = fmt.Sprintf("1 to %d bytes of A-Z, a-z, 0-9, '.', '_' or '-' (no ':'), else 400 invalid_act. A revoke of another subject (revoke-any) accepts any act of at most %d bytes.",
+		apitokenMaxActBytes, apitokenMaxActBytes)
+	apitokenSubDescription = fmt.Sprintf("At most %d bytes, else 400 invalid_sub.", apitokenMaxSubBytes)
+)
+
+// metadataRefusalResponse is the OpenAPI 400 of mint and revoke: the JSON
+// refusal of an aud, act or sub, beside their plain-text 400s.
+func metadataRefusalResponse(description string) *openapi.ResponseRef {
+	return &openapi.ResponseRef{Value: &openapi.Response{
+		Description: &description,
+		Content: openapi.NewContentWithSchema(&openapi.Schema{
+			Properties: openapi.Schemas{
+				"reason": &openapi.SchemaRef{Value: &openapi.Schema{
+					Description: "Machine-readable reason of the refusal.",
+					Enum:        []any{refusalInvalidAud, refusalInvalidAct, refusalInvalidSub},
+					Type:        &openapi.Types{openapi.TypeString},
+				}},
+				"message": &openapi.SchemaRef{Value: &openapi.Schema{Type: &openapi.Types{openapi.TypeString}}},
+			},
+			Type: &openapi.Types{openapi.TypeObject},
+		}, []string{"application/json"}),
+	}}
 }
