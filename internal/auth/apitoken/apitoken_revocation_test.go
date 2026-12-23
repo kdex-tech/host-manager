@@ -58,6 +58,29 @@ func TestValidateToken_LegacyRevocationStillRevokes(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// Re-revoking a key whose entry carries no time replaces it with a timed one,
+// so the key can be minted again afterwards: an untimed entry revokes every
+// token, forever, and a fresh revocation revokes no fewer.
+func TestRevokeByMetadata_ReplacesAnUntimedEntrySoTheKeyCanBeReminted(t *testing.T) {
+	ctx := context.Background()
+	tm := subjectlessTokenManager(t)
+	jti := GenerateJTI("aud", "alice", "laptop")
+	require.NoError(t, tm.revocationCache.Set(ctx, jti, "revoked"))
+
+	require.NoError(t, tm.RevokeByMetadata(ctx, "aud", "alice", "laptop", 0))
+	stored, found, _, err := tm.revocationCache.Get(ctx, jti)
+	require.NoError(t, err)
+	require.True(t, found)
+	_, perr := time.Parse(time.RFC3339Nano, stored)
+	require.NoError(t, perr, "the untimed entry is replaced by a timed one")
+
+	time.Sleep(time.Millisecond)
+	token, err := tm.MintStatelessKey("aud", "alice", "User", "laptop", "", time.Hour)
+	require.NoError(t, err)
+	_, err = tm.ValidateToken(ctx, token, "aud")
+	assert.NoError(t, err, "a key re-minted after the re-revocation is valid")
+}
+
 func TestRevocationTTL(t *testing.T) {
 	tm := subjectlessTokenManager(t)
 	assert.Equal(t, RevocationHorizon, tm.RevocationTTL(), "an unbounded host revokes for the horizon")

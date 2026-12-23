@@ -42,6 +42,22 @@ func TestRevocation_SurvivesHostReconfigurations(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// The stored key is the jti under the revocation class's surviving prefix: a
+// change to either strands every revocation already written.
+func TestRevokeByMetadata_StoresTheJTIUnderTheRevocationClass(t *testing.T) {
+	ctx := context.Background()
+	s := miniredis.RunT(t)
+	cm, err := cache.NewCacheManager(s.Addr(), "host-a", nil)
+	require.NoError(t, err)
+	tm, err := NewTokenManager("test-issuer", GenerateDevmodeKeyPair(), RevocationCache(cm))
+	require.NoError(t, err)
+
+	require.NoError(t, tm.RevokeByMetadata(ctx, "aud", "alice", "laptop", 0))
+
+	want := "{host-a:" + RevocationClass + ":" + cache.SurvivingGeneration + "}:" + GenerateJTI("aud", "alice", "laptop")
+	assert.Contains(t, s.Keys(), want)
+}
+
 func TestRevokeSubject_RevokesEveryTokenIssuedUpToIt(t *testing.T) {
 	ctx := context.Background()
 	tm, _ := valkeyTokenManager(t)
