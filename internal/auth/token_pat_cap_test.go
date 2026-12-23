@@ -190,6 +190,7 @@ func TestTokenEndpointCap_RefreshTokenIsStillOnRecordAfterARevokeAll(t *testing.
 	// compacts them all and the cap is free.
 	time.Sleep(2050 * time.Millisecond)
 	require.NoError(t, e.tm.RevokeSubject(t.Context(), capTestSubject, 0))
+	e.tm.WaitForCompactions()
 	require.NoError(t, e.tm.RefuseMint(t.Context(), capTestResource, capTestSubject, ResourcePATAction), "the revoke-all freed the cap")
 
 	w := e.post(refreshForm(token, capTestResource))
@@ -209,6 +210,7 @@ func TestTokenEndpointCap_AFreedCapMintsAgain(t *testing.T) {
 
 	time.Sleep(2050 * time.Millisecond)
 	require.NoError(t, e.tm.RevokeSubject(t.Context(), capTestSubject, 0))
+	e.tm.WaitForCompactions()
 	time.Sleep(1100 * time.Millisecond) // a later authentication than the revoke-all, in whole seconds
 
 	w := e.post(refreshForm(e.refreshToken(t, "valid-client"), capTestResource))

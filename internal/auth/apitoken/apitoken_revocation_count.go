@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kdex-tech/host-manager/internal/cache"
+	"golang.org/x/sync/errgroup"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -332,6 +334,10 @@ func (tm *TokenManager) RefuseMint(ctx context.Context, aud, sub, act string) er
 	return tm.refuseMint(ctx, sub, GenerateJTI(aud, sub, act), tm.clock())
 }
 
+// compactionConcurrency bounds the per-key Updates one compaction has in
+// flight.
+const compactionConcurrency = 8
+
 // compactRevocations deletes sub's per-key revocations that a subject-wide
 // revocation stored at cutoff supersedes, and drops them from sub's set.
 //
@@ -340,6 +346,12 @@ func (tm *TokenManager) RefuseMint(ctx context.Context, aud, sub, act string) er
 // issuedNoLaterThan rule, and a token issued at or before its entry's time
 // was issued at or before cutoff. An entry stored after cutoff revokes
 // tokens the subject key does not, and is kept.
+//
+// It all runs on the background context compactInBackground gives it, with
+// at most compactionConcurrency entry Updates in flight, and rewrites the
+// set once at the end. A failed entry Update does not stop the others: the
+// pairs whose entries were confirmed superseded are still dropped, and the
+// errors are returned together.
 //
 // Each entry is expired through its own atomic Update, which writes only
 // when the entry it reads is superseded, so a concurrent re-revoke (a newer
@@ -355,18 +367,27 @@ func (tm *TokenManager) compactRevocations(ctx context.Context, sub string, cuto
 	}
 	snapshot := decodeRevocationSet(current).live(time.Now().UnixNano())
 
+	var mu sync.Mutex
 	gone := make(map[[sha256.Size]byte]bool, len(snapshot))
+	var g errgroup.Group
+	g.SetLimit(compactionConcurrency)
 	for _, p := range snapshot {
-		superseded, err := tm.expireSupersededRevocation(ctx, p.jti(), cutoff)
-		if err != nil {
-			return err
-		}
-		if superseded {
-			gone[p.id] = true
-		}
+		g.Go(func() error {
+			superseded, err := tm.expireSupersededRevocation(ctx, p.jti(), cutoff)
+			if err != nil {
+				return err
+			}
+			if superseded {
+				mu.Lock()
+				gone[p.id] = true
+				mu.Unlock()
+			}
+			return nil
+		})
 	}
+	expireErr := g.Wait()
 	if len(gone) == 0 {
-		return nil
+		return expireErr
 	}
 
 	drop := func(set revocationSet) (revocationSet, bool) {
@@ -375,7 +396,7 @@ func (tm *TokenManager) compactRevocations(ctx context.Context, sub string, cuto
 		}), true
 	}
 	guess, _ := drop(slices.Clone(snapshot))
-	return tm.updateRevocationSet(ctx, sub, guess.latest(), drop)
+	return errors.Join(expireErr, tm.updateRevocationSet(ctx, sub, guess.latest(), drop))
 }
 
 // expireSupersededRevocation expires jti's entry at once when a subject-wide

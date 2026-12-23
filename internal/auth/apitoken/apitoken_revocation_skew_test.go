@@ -181,12 +181,14 @@ func TestRevokeSubject_KeepsAnEntryInsideItsMargin(t *testing.T) {
 
 	ca.t = base.Add(time.Second)
 	require.NoError(t, a.RevokeSubject(t.Context(), "alice", 0))
+	a.WaitForCompactions()
 	settle(nil)
 	assert.True(t, entryFound(t, a, jti), "stored at base+2s, after T = base+1s")
 	requireCount(t, a, "alice", 1)
 
 	ca.t = base.Add(3 * time.Second)
 	require.NoError(t, a.RevokeSubject(t.Context(), "alice", 0))
+	a.WaitForCompactions()
 	settle(nil)
 	assert.False(t, entryFound(t, a, jti), "stored at base+2s, at or before T = base+3s")
 	requireCount(t, a, "alice", 0)

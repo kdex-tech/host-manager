@@ -99,6 +99,7 @@ func TestApitokenRevoke_AllFreesTheCap(t *testing.T) {
 	// supersedes them all.
 	time.Sleep(2*time.Second + 50*time.Millisecond)
 	expectStatus(t, revokeAs(t, hh, "alice", selfServiceGrant, RevokeRequest{All: true, Sub: "alice"}), http.StatusOK)
+	tm.WaitForCompactions() // the revoke-all answers before it compacts (#261)
 	expectStatus(t, revokeAs(t, hh, "alice", selfServiceGrant, over), http.StatusOK)
 }
 

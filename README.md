@@ -264,7 +264,12 @@ keys never push it to the cap:
   those entries and frees the cap. Entries stored after it are kept,
   including any per-key revocation still inside its skew margin (see
   below). This is also the way out for a subject at the cap: entries
-  otherwise free up only as they expire.
+  otherwise free up only as they expire. `all` answers once the
+  subject-wide revocation is written; the compaction runs after it in the
+  background (at most 8 entry updates at a time, 30 s at most, unaffected
+  by the client hanging up), so the cap frees up moments after the `200`.
+  A failed compaction is logged and not retried; a later `all` compacts
+  what it left.
 
 The count is kept in one key per subject, `revcount:<sha256(sub)>`, in the
 revocation cache class: a set of (jti, revocation time, expiry, self or

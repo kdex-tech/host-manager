@@ -145,6 +145,16 @@ type TokenManager struct {
 	// on one store with different clocks are two replicas with clock skew.
 	now         func() time.Time
 	tokenPrefix string
+	// compactions tracks the background compactions RevokeSubject starts,
+	// for WaitForCompactions.
+	compactions sync.WaitGroup
+}
+
+// WaitForCompactions blocks until every compaction RevokeSubject has
+// started in the background has finished. Tests use it to observe a
+// compacted store deterministically; a shutdown may use it to let them end.
+func (tm *TokenManager) WaitForCompactions() {
+	tm.compactions.Wait()
 }
 
 // clock is the TokenManager's current time: time.Now, or the now seam.
@@ -392,8 +402,9 @@ func (tm *TokenManager) RevokeByMetadata(ctx context.Context, aud, sub, act stri
 // count; a per-key entry still inside its skew margin is stored after it and
 // survives until a later revoke-all. Unlike a per-key revocation it stores
 // now with no skew margin, or a re-login right after it would read as a
-// revoked session (#250). A failed compaction is logged, not returned: the
-// revocation itself was recorded. See kdex-tech/host-manager#257, #261.
+// revoked session (#250). It answers once the subject-wide key is written;
+// the compaction runs after, in the background (compactInBackground), so a
+// failed one is logged, not returned. See kdex-tech/host-manager#257, #261.
 func (tm *TokenManager) RevokeSubject(ctx context.Context, sub string, ttl time.Duration) error {
 	if tm.revocationCache == nil {
 		return fmt.Errorf("revocation cache not configured")
@@ -403,10 +414,31 @@ func (tm *TokenManager) RevokeSubject(ctx context.Context, sub string, ttl time.
 	if err != nil {
 		return err
 	}
-	if err := tm.compactRevocations(ctx, sub, cutoff); err != nil {
-		logf.FromContext(ctx).Error(err, "the subject is revoked, but its per-key revocations were not compacted")
-	}
+	tm.compactInBackground(ctx, sub, cutoff)
 	return nil
+}
+
+// compactionTimeout bounds one background compaction (compactInBackground).
+const compactionTimeout = 30 * time.Second
+
+// compactInBackground runs compactRevocations for a revoke-all after the
+// revoke-all has answered: it costs a store transaction per per-key entry
+// (up to revocationSetMax), which the caller should not wait on, and a
+// client that hangs up must not abort it halfway. It runs on a context
+// detached from ctx (keeping its values, so its logger) with its own
+// compactionTimeout, tracked by tm.compactions (WaitForCompactions). A
+// failure is logged and not retried: the subject-wide revocation is
+// recorded either way; what is left uncompacted stays counted until it
+// expires or a later revoke-all compacts it. See kdex-tech/host-manager#261.
+func (tm *TokenManager) compactInBackground(ctx context.Context, sub string, cutoff time.Time) {
+	log := logf.FromContext(ctx)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compactionTimeout)
+	tm.compactions.Go(func() {
+		defer cancel()
+		if err := tm.compactRevocations(ctx, sub, cutoff); err != nil {
+			log.Error(err, "the subject is revoked, but its per-key revocations were not compacted")
+		}
+	})
 }
 
 // SubjectRevokedSince reports whether sub was revoked (RevokeSubject) at or

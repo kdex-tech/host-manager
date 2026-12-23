@@ -66,6 +66,7 @@ func TestRevokeSubject_CompactsTheEntriesItSupersedes(t *testing.T) {
 			// (#250), so it supersedes them all; the clock stays there.
 			tm.now = func() time.Time { return time.Now().Add(revocationSkewMargin + time.Second) }
 			require.NoError(t, tm.RevokeSubject(ctx, "alice", 0))
+			tm.WaitForCompactions()
 			settle(s)
 
 			requireCount(t, tm, "alice", 0)
@@ -111,6 +112,7 @@ func TestRevokeSubject_KeepsAnEntryStoredAfterIt(t *testing.T) {
 			jti := seedRevocation(t, tm, "alice", "later", later.Format(time.RFC3339Nano), later)
 
 			require.NoError(t, tm.RevokeSubject(t.Context(), "alice", 0))
+			tm.WaitForCompactions()
 			settle(s)
 
 			assert.True(t, entryFound(t, tm, jti))
@@ -129,6 +131,7 @@ func TestRevokeSubject_CompactsAnUntimedEntry(t *testing.T) {
 			jti := seedRevocation(t, tm, "alice", "legacy", "revoked", time.Now().Add(-time.Hour))
 
 			require.NoError(t, tm.RevokeSubject(t.Context(), "alice", 0))
+			tm.WaitForCompactions()
 			settle(s)
 
 			assert.False(t, entryFound(t, tm, jti))
@@ -193,6 +196,7 @@ func TestRevokeSubject_ConcurrentReRevokeOfASupersededKeyIsKept(t *testing.T) {
 	}}
 
 	require.NoError(t, a.RevokeSubject(ctx, "alice", 0))
+	a.WaitForCompactions()
 	settle(s)
 
 	require.NotEmpty(t, between, "the hook ran inside the compaction's Update")
@@ -218,6 +222,7 @@ func TestRevokeSubject_ConcurrentRevokeDuringTheCounterRewriteIsCounted(t *testi
 	}}
 
 	require.NoError(t, a.RevokeSubject(ctx, "alice", 0))
+	a.WaitForCompactions()
 	settle(s)
 
 	require.True(t, fired, "the hook ran inside the counter's Update")
