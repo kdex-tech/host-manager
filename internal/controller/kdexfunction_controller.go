@@ -467,6 +467,9 @@ func (r *KDexFunctionReconciler) reconcileServiceBacked(ctx context.Context, fn 
 		Message: fmt.Sprintf("Backend Service %s/%s resolved to %s", ns, svcRef.Name, url),
 	})
 	meta.RemoveStatusCondition(&fn.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))
+	// A Progressing=True left by an earlier NoEndpoints is retracted once the
+	// backend resolves, as Degraded is above (#330).
+	meta.RemoveStatusCondition(&fn.Status.Conditions, string(kdexv1alpha1.ConditionTypeProgressing))
 	if !equality.Semantic.DeepEqual(*oldStatus, fn.Status) {
 		if err := r.Status().Update(ctx, fn); err != nil {
 			return ctrl.Result{}, err
@@ -537,6 +540,9 @@ func (r *KDexFunctionReconciler) markBackendUnready(ctx context.Context, fn *kde
 			Reason:  reason,
 			Message: msg,
 		})
+		// A hard failure is not progress: a Progressing=True left by an
+		// earlier NoEndpoints is removed, not kept beside Degraded (#330).
+		meta.RemoveStatusCondition(&fn.Status.Conditions, string(kdexv1alpha1.ConditionTypeProgressing))
 	}
 	// A service-backed function gets no policy, so a NetworkPolicyFailed
 	// Degraded from when it was Knative-served is stale: removed, as the

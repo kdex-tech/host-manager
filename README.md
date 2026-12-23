@@ -398,6 +398,20 @@ allow already in the namespace still admits what this policy does not, and
 a caller that reaches the ingress controller can still name a function by
 its Knative host; the token layer covers that path.
 
+## Service-backed function conditions
+
+A service-backed `KDexFunction` (`spec.backend.type: Service`) reports:
+
+- `Ready=False` and `Progressing=True` with reason `NoEndpoints` while its
+  Service has no ready endpoint; `Status.URL` is kept, so callers get `503`
+  rather than `404`.
+- `Ready=True` with reason `BackendResolved` once it resolves; `Progressing`
+  and `Degraded` are removed.
+- `Ready=False` and `Degraded=True` on a hard failure (`ServiceNotFound`,
+  `InvalidPort`, `NamespaceNotReferenceable`); `Status.URL` is cleared and
+  `Progressing` is removed
+  ([#330](https://github.com/kdex-tech/host-manager/issues/330)).
+
 ## Auth Event Hooks (`http-event-hook` Secret)
 
 The host-manager can notify (advisory) or gate (enforcing) external HTTP

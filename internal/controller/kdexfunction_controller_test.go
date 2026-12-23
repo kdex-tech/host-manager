@@ -1864,7 +1864,84 @@ var _ = Describe("Service-backed KDexFunction", func() {
 			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(cond.Reason).To(Equal("NoEndpoints"))
 			g.Expect(fetched.Status.URL).NotTo(BeEmpty(), "URL must be retained on transient drop")
+			g.Expect(meta.IsStatusConditionTrue(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeProgressing))).To(BeTrue())
 		}, "10s", "500ms").Should(Succeed())
+
+		// Restore the endpoint: once Ready=True/BackendResolved, the
+		// Progressing=True/NoEndpoints written during the drop is retracted
+		// (#330), not left standing beside Ready.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(es), es)).To(Succeed())
+		es.Endpoints[0].Conditions.Ready = &ready
+		Expect(k8sClient.Update(ctx, es)).To(Succeed())
+
+		var settledRV string
+		Eventually(func(g Gomega) {
+			fetched := &kdexv1alpha1.KDexFunction{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fn.Name, Namespace: namespace}, fetched)).NotTo(HaveOccurred())
+			cond := meta.FindStatusCondition(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeReady))
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(cond.Reason).To(Equal("BackendResolved"))
+			g.Expect(meta.FindStatusCondition(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeProgressing))).
+				To(BeNil(), "Progressing must be retracted once the backend resolves")
+			settledRV = fetched.ResourceVersion
+		}, "10s", "500ms").Should(Succeed())
+
+		// The retraction is one status write; after it the status is
+		// byte-stable (the oldStatus guard, #102).
+		Consistently(func(g Gomega) {
+			fetched := &kdexv1alpha1.KDexFunction{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fn.Name, Namespace: namespace}, fetched)).NotTo(HaveOccurred())
+			g.Expect(fetched.ResourceVersion).To(Equal(settledRV))
+		}, "2s", "250ms").Should(Succeed())
+	})
+
+	It("removes a stale Progressing when NoEndpoints turns into ServiceNotFound", func() {
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc-noeps-gone", Namespace: namespace},
+			Spec: corev1.ServiceSpec{
+				Ports:    []corev1.ServicePort{{Name: "http", Port: 8080}},
+				Selector: map[string]string{"app": "x"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		// No EndpointSlice: the function goes NoEndpoints first.
+
+		fn := makeServiceBacked("fn-noeps-gone", "svc-noeps-gone", "")
+		Expect(k8sClient.Create(ctx, fn)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			fetched := &kdexv1alpha1.KDexFunction{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fn.Name, Namespace: namespace}, fetched)).NotTo(HaveOccurred())
+			cond := meta.FindStatusCondition(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeProgressing))
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(cond.Reason).To(Equal("NoEndpoints"))
+		}, "10s", "500ms").Should(Succeed())
+
+		// The Service is deleted: a hard failure. Degraded=True, and the
+		// Progressing left by NoEndpoints is removed (#330 sibling branch).
+		Expect(k8sClient.Delete(ctx, svc)).To(Succeed())
+
+		var settledRV string
+		Eventually(func(g Gomega) {
+			fetched := &kdexv1alpha1.KDexFunction{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fn.Name, Namespace: namespace}, fetched)).NotTo(HaveOccurred())
+			cond := meta.FindStatusCondition(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeReady))
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Reason).To(Equal("ServiceNotFound"))
+			g.Expect(meta.IsStatusConditionTrue(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeDegraded))).To(BeTrue())
+			g.Expect(meta.FindStatusCondition(fetched.Status.Conditions, string(kdexv1alpha1.ConditionTypeProgressing))).
+				To(BeNil(), "a hard failure must not leave a stale Progressing=True")
+			settledRV = fetched.ResourceVersion
+		}, "10s", "500ms").Should(Succeed())
+
+		// One status write, then byte-stable across the requeues.
+		Consistently(func(g Gomega) {
+			fetched := &kdexv1alpha1.KDexFunction{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fn.Name, Namespace: namespace}, fetched)).NotTo(HaveOccurred())
+			g.Expect(fetched.ResourceVersion).To(Equal(settledRV))
+		}, "2s", "250ms").Should(Succeed())
 	})
 
 	It("clears Status.URL when the Service is deleted after Ready", func() {
