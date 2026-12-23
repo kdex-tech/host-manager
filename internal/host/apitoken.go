@@ -227,6 +227,13 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	if refusal := hh.revokeMetadataRefusalLocked(req, targetSub == requestingSub); refusal != nil {
+		log.V(1).Info("revoke refused: metadata outside the rule",
+			"subject", requestingSub, "target", targetSub, "reason", refusal.Reason)
+		writeMetadataRefusal(w, refusal)
+		return
+	}
+
 	if req.Token != "" {
 		if err := hh.authConfig.TokenManager.RevokeToken(r.Context(), req.Token); err != nil {
 			log.Error(err, "Failed to revoke token")
@@ -238,14 +245,7 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		// caller can lengthen a revocation but never shorten one. An unusable
 		// ttl could only have lengthened it, so it is ignored rather than
 		// allowed to fail a security action.
-		var ttl time.Duration
-		if req.TTL != "" {
-			if parsed, err := time.ParseDuration(req.TTL); err == nil && parsed > 0 {
-				ttl = parsed
-			} else {
-				log.V(1).Info("ignoring an unusable revocation ttl", "ttl", req.TTL)
-			}
-		}
+		ttl := revokeTTL(log, req.TTL)
 
 		var err error
 		if req.All {
@@ -266,6 +266,21 @@ func (hh *HostHandler) apitokenRevokeHandler(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
 		return
 	}
+}
+
+// revokeTTL is a revoke's requested ttl: zero (the revocation's own
+// lifetime) when requested is empty or not a positive Go duration, which is
+// logged and ignored.
+func revokeTTL(log logr.Logger, requested string) time.Duration {
+	if requested == "" {
+		return 0
+	}
+	parsed, err := time.ParseDuration(requested)
+	if err != nil || parsed <= 0 {
+		log.V(1).Info("ignoring an unusable revocation ttl", "ttl", requested)
+		return 0
+	}
+	return parsed
 }
 
 // provisionedVerdict is the outcome of the provisioned-subject check.

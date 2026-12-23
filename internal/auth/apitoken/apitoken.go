@@ -815,6 +815,16 @@ func optionalStringClaim(token *paseto.Token, name string) (value string, presen
 	return value, true, nil
 }
 
+// GenerateJTI is a key's revocation key, sha256("aud:sub:act") in hex. The
+// encoding is not escaped, so it names one (aud, sub, act) only because the
+// API token endpoints bound what reaches it: act excludes ':' and aud is one
+// the host issues (host.checkTokenMetadataLocked, on mint and on the
+// self-service metadata revoke). kdex-tech/host-manager#260 is closed by
+// that check, not by a change to this encoding, so a jti every live token
+// carries stays valid. An old token whose act holds ':' is revocable by the
+// token form only. Two allowlisted auds that differ by a ':' suffix (routing
+// domains h and h:8443) can still collide; that residual is documented in
+// the README.
 func GenerateJTI(aud, sub, act string) string {
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s", aud, sub, act)))
 

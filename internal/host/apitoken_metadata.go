@@ -104,6 +104,29 @@ func (hh *HostHandler) issuesAudienceLocked(aud string) bool {
 	return hh.oauth2ResourceAudiences()[aud]
 }
 
+// revokeMetadataRefusalLocked checks a revoke's metadata form {aud, sub,
+// act}. The token and all forms are not checked: a token revoke names a
+// token the caller already holds, and all takes sub only.
+//   - self (the caller revokes its own keys): the mint rule,
+//     checkTokenMetadataLocked, so a revoke is never refused for what a mint
+//     accepted, and subject x cannot name x:y's key (#260).
+//   - revoke-any (another subject, authorized by apitokens:<sub>:revoke-any):
+//     the length caps only. knowdrive-site's apikey-revoker revokes stored
+//     keys whose aud the host may no longer route and treats any non-2xx as
+//     fatal; a caller who may revoke any subject gains nothing from the
+//     cross-subject ambiguity. User-approved (#261, Ray Q8).
+//
+// Caller must hold hh.mu.
+func (hh *HostHandler) revokeMetadataRefusalLocked(req RevokeRequest, self bool) *metadataRefusal {
+	if req.All || req.Token != "" {
+		return nil
+	}
+	if self {
+		return hh.checkTokenMetadataLocked(req.Audience, req.Sub, req.Action)
+	}
+	return checkTokenMetadataLengths(req.Audience, req.Sub, req.Action)
+}
+
 // writeMetadataRefusal answers a refused aud, sub or act with a 400 whose
 // JSON body carries the reason. The other refusals of the API token
 // endpoints stay plain text; this is the only JSON error shape they have.

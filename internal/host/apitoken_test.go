@@ -255,13 +255,15 @@ func TestHostHandler_ApitokenRevokeHandler_SuccessMetadata(t *testing.T) {
 	tm, _ := apitoken.NewTokenManager("issuer", apitoken.GenerateDevmodeKeyPair(), c)
 	hh := &HostHandler{
 		authConfig: &auth.Config{TokenManager: tm},
+		host:       &kdexv1alpha1.KDexHostSpec{Routing: kdexv1alpha1.Routing{Domains: []string{crossSubjectDomain}}},
+		scheme:     schemeHTTPS,
 	}
 
 	// Token for 'test-user'
-	token, _ := tm.MintStatelessKey("aud", "test-user", "User", "act", "scope", time.Hour)
+	token, _ := tm.MintStatelessKey(crossSubjectAud, "test-user", "User", "act", "scope", time.Hour)
 
 	reqBody, _ := json.Marshal(RevokeRequest{
-		Audience: "aud",
+		Audience: crossSubjectAud,
 		Sub:      "test-user",
 		Action:   "act",
 		// No ttl: the revocation lasts its full lifetime. An unusable ttl is
