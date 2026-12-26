@@ -2,7 +2,7 @@ module github.com/kdex-tech/host-manager
 
 go 1.26.0
 
-replace kdex.dev/crds => github.com/kdex-tech/kdex-crds v0.14.268
+replace kdex.dev/crds => github.com/kdex-tech/kdex-crds v0.14.269-0.20261225032103-72c37696bcc7
 
 require (
 	aidanwoods.dev/go-paseto v1.6.0

@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	kdexv1alpha1 "kdex.dev/crds/api/v1alpha1"
+	crdsopenapi "kdex.dev/crds/openapi"
 	"kdex.dev/crds/render"
 )
 
@@ -1263,93 +1264,15 @@ func (hh *HostHandler) RemoveUtilityPage(name string) {
 	}
 }
 
-// oauthFlowScopes is the scope map advertised for every OAuth flow in the
-// generated document. The three flows advertise the same set, so it is built
-// once -- three verbatim copies could drift a description without anything
-// noticing.
-func oauthFlowScopes() map[string]string {
-	return map[string]string{
-		"openid":  "standard oidc scope",
-		"profile": "user profile info",
-	}
-}
-
+// SecuritySchemes is the registry of schemes this host defines: the shared
+// kdex.dev/crds/openapi registry when auth is enabled, none otherwise. Client-side
+// codegen renders a function's one-off document from the same registry.
 func (hh *HostHandler) SecuritySchemes() *openapi.SecuritySchemes {
-	req := &openapi.SecuritySchemes{}
-
 	if !hh.IsAuthEnabled() {
-		return req
+		return &openapi.SecuritySchemes{}
 	}
 
-	(*req)["apiKeyCookie"] = &openapi.SecuritySchemeRef{
-		Value: &openapi.SecurityScheme{
-			Description: "Stateless API Token in '" + apiTokenName + "' cookie",
-			Type:        "apiKey",
-			In:          "cookie",
-			Name:        apiTokenName,
-		},
-	}
-
-	(*req)["apiKeyHeader"] = &openapi.SecuritySchemeRef{
-		Value: &openapi.SecurityScheme{
-			Description: "Stateless API Token in '" + apiTokenName + "' header",
-			Type:        "apiKey",
-			In:          "header",
-			Name:        apiTokenName,
-		},
-	}
-
-	(*req)["apiKeyQuery"] = &openapi.SecuritySchemeRef{
-		Value: &openapi.SecurityScheme{
-			Description: "Stateless API Token in '" + apiTokenQueryParam + "' query parameter",
-			Type:        "apiKey",
-			In:          "query",
-			Name:        apiTokenQueryParam,
-		},
-	}
-
-	(*req)[auth.SchemeBearer] = &openapi.SecuritySchemeRef{
-		Value: &openapi.SecurityScheme{
-			Description: "Bearer token on the Authorization header - the default scheme. Admits every host-issued credential: a host JWT or a PASETO API token (PAT)",
-			Type:        "http",
-			Scheme:      "bearer",
-			// A hint only (OpenAPI 3: free-form): the credential is either
-			// token type, so a client must not insist on a JWT.
-			BearerFormat: "JWT or PASETO",
-		},
-	}
-
-	(*req)[auth.SchemeOAuth2] = &openapi.SecuritySchemeRef{
-		Value: &openapi.SecurityScheme{
-			Description: "OAuth2 authentication using Password, Authorization Code, or Client Credentials Flow",
-			Flows: &openapi.OAuthFlows{
-				AuthorizationCode: &openapi.OAuthFlow{
-					AuthorizationURL: auth.OAuthAuthorizePath,
-					Scopes:           oauthFlowScopes(),
-					TokenURL:         "/-/token",
-				},
-				ClientCredentials: &openapi.OAuthFlow{
-					Scopes:   oauthFlowScopes(),
-					TokenURL: "/-/token",
-				},
-				Password: &openapi.OAuthFlow{
-					Scopes:   oauthFlowScopes(),
-					TokenURL: "/-/token",
-				},
-			},
-			Type: "oauth2",
-		},
-	}
-
-	(*req)["oidc"] = &openapi.SecuritySchemeRef{
-		Value: &openapi.SecurityScheme{
-			Description:      "OpenID Connect discovery",
-			OpenIdConnectUrl: "/.well-known/openid-configuration",
-			Type:             "openIdConnect",
-		},
-	}
-
-	return req
+	return crdsopenapi.SecuritySchemes()
 }
 
 func (hh *HostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
